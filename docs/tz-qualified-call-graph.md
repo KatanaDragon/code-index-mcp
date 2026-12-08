@@ -126,3 +126,30 @@ Unit-тесты в `storage/mod.rs`, на той же in-memory фикстуре
 Тег `v1.0.1-ka.10`, бинарник для контура через `install/update_code_index.py`. После поставки в
 скилле `1c-code-index` можно снять оговорку «`Модуль.Имя` видит лишь вызовы с префиксом», которую
 сейчас вносит правка скилла в ветке `claude/code-index-qualified-name-a2c259` контура.
+
+## Выполнено (08.12.2026)
+
+Коммит `2e4ecf6` (ветка `build/ka-combined`, тег `v1.0.1-ka.10`, pre-release в форке `KatanaDragon/code-index-mcp`,
+сборка GitHub Actions с тестами); доставка в контур — `280e7b5` «bin: bsl-indexer 1.0.1-ka.10», `update_code_index.py`
+на машине (прежний exe — `bsl-indexer-20261208-1232.exe.bak`, установленный совпадает с `bin/` по sha256, 52 пути
+`ready`; 13 `error` — пути без каталога, как до обновления). Запись — `CHANGELOG.md` и `CHANGELOG_EN.md`, `[Unreleased]`.
+
+- п. 2.1 — `Storage::resolve_qualified` и `qualifier_module_paths` (обратная к `manager_qualifiers`); нет определений —
+  буквальный поиск.
+- п. 2.2–2.4 — `get_callers`, `get_callees`, `get_call_tree` (якорь первого уровня; в `tree` узлы первого уровня — дети
+  корня), `find_call_path` (`from` — как 2.3, `to` — как 2.2; последнее ребро хранится отдельно от `parent`).
+- п. 2.5 — `HINT_CALL_GRAPH_EMPTY` без совета про `Модуль.Имя`; добавка «процедуры `X` в модуле `M` в индексе нет»
+  (`qualified_missing_hint`) в `get_callers`, `get_callees`, `get_call_tree`, `find_path`; описания инструментов в
+  `mcp/mod.rs`, doc-комментарий `Storage::get_callers`, строка `get_callers` в `README_RU.md`/`README_EN.md`.
+- п. 2.6 — `crates/bsl-indexer/tests/qualified_call_graph_cli.rs`: `bsl-indexer get-callers` отдельным процессом.
+- п. 4 — юнит-тесты 1–6 в `storage/mod.rs` на общей фикстуре (утверждение «ровно оно» заменено), тесты подсказки и
+  дерева в `mcp/tools.rs`. `cargo test --workspace` — 889 пройдено, 1 пропущен (`#[ignore]`, как до правки).
+- Живая проверка — все пять строк таблицы п. 1 на рабочем демоне `v1.0.1-ka.10`: строка КА — на
+  `ka-upr-ka-upr-repo-1` (1, стр. 7771), строки ship — на `ship-module-repo-1` (2, 3, 2 ребра, 3 ребра; на
+  `v1.0.1-ka.9` — 0); голое имя отвечает как раньше. Замер на КА: экспортные процедуры без вызывающих по
+  `get_callers(M.X)` совпали с SQL-шаблоном контура поимённо — `КРБ_ЗакупочныеПроцедурыСервер` 4 из 168, `КРБ_ГСМ`
+  0 из 25, `ПродажиСервер` 6 из 97 (на `v1.0.1-ka.9` — 51, 1, 16).
+- п. 5 — оговорка в скилле `1c-code-index` снята в ветке `claude/code-index-qualified-name-a2c259` (`f8d0480`, кейс
+  evals `#1` принимает обе стратегии; evals PASS 12 из 12, регрессий 0 — `1235b85`), ветка влита в master контура
+  (`84f3f13`) и запушена.
+- Не входило (п. 3): `proc_call_graph` и `find_path_bsl` не трогались, на ту же ошибку не проверялись.
