@@ -78,12 +78,38 @@ pub(crate) const HINT_GET_EMPTY: &str = "0 символов с таким ТОЧ
 /// get_callers / get_callees вернул 0 рёбер.
 pub(crate) const HINT_CALL_GRAPH_EMPTY: &str = "0 рёбер в графе вызовов. Имя должно быть ТОЧНЫМ \
 (без скобок) — проверьте через get_function/find_symbol. Голое имя процедуры общего или \
-менеджер-модуля 1С ищется и как `Модуль.Имя` / `Справочники.X.Имя`; чтобы спросить про процедуру \
-ОДНОГО модуля, отсекая одноимённые, передайте квалифицированное имя `Модуль.Имя`. \
-Пусто также когда функцию реально никто не вызывает / она ничего не вызывает. \
+менеджер-модуля 1С ищется и как `Модуль.Имя` / `Справочники.X.Имя`; одноимённые процедуры \
+других модулей отсекаются по `path` в ответе. Квалифицированное `Модуль.Имя` — процедура этого \
+модуля, включая её вызовы без префикса изнутри модуля. Пусто также когда функцию реально никто не вызывает / она ничего не вызывает. \
 ВАЖНО: 0 вызовов ≠ мёртвый код — функция может вызываться ДИНАМИЧЕСКИ \
 (Выполнить/Вычислить со сборкой имени из строк, типовой паттерн диспетчеров) — \
 проверьте grep_code по фрагменту имени: он найдёт и строковые литералы.";
+
+/// Добавка к подсказке графа вызовов: имя квалифицировано (`M.X`), но
+/// процедуры `X` в модуле `M` в индексе нет, и ответ дан по буквальной записи
+/// вызова. `None` — имя не квалифицировано либо определение есть.
+pub(crate) fn qualified_missing_hint(
+    storage: &crate::storage::Storage,
+    name: &str,
+) -> Option<String> {
+    if !storage.qualified_definition_missing(name).unwrap_or(false) {
+        return None;
+    }
+    let (module, short) = name.rsplit_once('.')?;
+    Some(format!(
+        "Процедуры `{short}` в модуле `{module}` в индексе нет — проверьте имя модуля \
+         (find_symbol('{short}')); ответ дан по буквальной записи вызова `{name}`."
+    ))
+}
+
+/// Подсказка пустого графа вызовов для имени `name`: общая часть плюс
+/// добавка о квалифицированном имени без определения.
+pub(crate) fn call_graph_empty_hint(storage: &crate::storage::Storage, name: &str) -> String {
+    match qualified_missing_hint(storage, name) {
+        Some(extra) => format!("{} {}", HINT_CALL_GRAPH_EMPTY, extra),
+        None => HINT_CALL_GRAPH_EMPTY.to_string(),
+    }
+}
 
 /// get_callers вернул декларативные привязки — записи с полем `kind`.
 pub(crate) const HINT_DECLARATIVE_CALLERS: &str = "Часть записей — декларативные привязки \
@@ -1058,7 +1084,16 @@ pub async fn get_callers(
                 }
             } else if r.is_empty() {
                 // На пустом результате — hint (модель повторяет тот же вызов).
-                extra.insert("hint".into(), serde_json::json!(HINT_CALL_GRAPH_EMPTY));
+                extra.insert(
+                    "hint".into(),
+                    serde_json::json!(call_graph_empty_hint(&storage, &function_name)),
+                );
+            } else if !extra.contains_key("hint") {
+                // Квалифицированное имя без определения: рёбра по буквальной
+                // записи есть, но модуль, возможно, назван неверно.
+                if let Some(h) = qualified_missing_hint(&storage, &function_name) {
+                    extra.insert("hint".into(), serde_json::json!(h));
+                }
             }
             let extra = (!extra.is_empty()).then(|| serde_json::Value::Object(extra));
             wrap_with_meta_extra(&storage, &enriched, deps, extra)
@@ -1152,7 +1187,7 @@ pub async fn get_callees(
                     "hint": "Показаны первые N вызываемых. Уточните limit= для большего числа или сузьте language=.",
                 }))
             } else if r.is_empty() {
-                Some(serde_json::json!({ "hint": HINT_CALL_GRAPH_EMPTY }))
+                Some(serde_json::json!({ "hint": call_graph_empty_hint(&storage, &function_name) }))
             } else {
                 None
             };
@@ -1200,8 +1235,17 @@ pub async fn find_path(
                 }
             }
             // На пустом результате — hint (модель часто повторяет тот же вызов).
+            // Квалифицированный конец без определения — добавка о модуле.
+            let qualified_missing: Vec<String> = if found {
+                Vec::new()
+            } else {
+                [&from, &to]
+                    .into_iter()
+                    .filter_map(|n| qualified_missing_hint(&storage, n))
+                    .collect()
+            };
             let hint = (!found).then(|| {
-                if outcome.nodes_capped {
+                let base = if outcome.nodes_capped {
                     "Обход остановлен на потолке узлов графа — «пути нет» отсюда НЕ следует. \
                      Сузьте поиск: задайте language= или возьмите более специфичный конец пути."
                 } else if outcome.depth_exhausted {
@@ -1210,9 +1254,13 @@ pub async fn find_path(
                 } else {
                     "Путь не найден: обход исчерпал достижимый подграф целиком (не обрывался). \
                      Проверьте точные имена функций (get_function) или снимите language=."
-                }
+                };
+                std::iter::once(base.to_string())
+                    .chain(qualified_missing.iter().cloned())
+                    .collect::<Vec<_>>()
+                    .join(" ")
             });
-            wrap_with_meta_hint(&storage, &result, deps, hint)
+            wrap_with_meta_hint(&storage, &result, deps, hint.as_deref())
         }
         Err(e) => format!("{{\"error\": \"find_path: {}\"}}", e),
     }
@@ -1253,9 +1301,12 @@ pub async fn get_call_tree(
                     "hint": "Дерево обрезано по max_nodes. Уменьшите max_depth или увеличьте max_nodes.",
                 }))
             } else if empty {
-                Some(serde_json::json!({
-                    "hint": "Дерево пустое: у корня нет рёбер в этом направлении. Проверьте точное имя (get_function) или смените direction.",
-                }))
+                let base = "Дерево пустое: у корня нет рёбер в этом направлении. Проверьте точное имя (get_function) или смените direction.";
+                let hint = match qualified_missing_hint(&storage, &root) {
+                    Some(extra) => format!("{} {}", base, extra),
+                    None => base.to_string(),
+                };
+                Some(serde_json::json!({ "hint": hint }))
             } else {
                 None
             };
@@ -1279,11 +1330,18 @@ fn build_call_tree_json(
     // by_depth: глубина → родитель → отсортированное множество (ребёнок, line).
     let mut by_depth: HashMap<i64, HashMap<&str, BTreeSet<(&str, i64)>>> = HashMap::new();
     for e in edges {
-        let (parent, child) = if down {
+        let (mut parent, child) = if down {
             (e.caller.as_str(), e.callee.as_str())
         } else {
             (e.callee.as_str(), e.caller.as_str())
         };
+        // Рёбра первого уровня — дети корня по определению якоря. Имя в ребре
+        // с корнем совпадает не всегда: у квалифицированного корня `M.X`
+        // caller записан голым `X`, а вызывающие зовут его и `X`, и
+        // `Catalogs.C.X`.
+        if e.depth == 1 {
+            parent = root;
+        }
         by_depth
             .entry(e.depth)
             .or_default()
@@ -2800,5 +2858,72 @@ mod tests {
         let out = compact_listed_files(&files);
         assert_eq!(out[0], serde_json::json!("src/foo.rs | rust | 724 lines | 28504"));
         assert_eq!(out[1], serde_json::json!("bar.md | markdown | 3 lines | ?"));
+    }
+
+    /// ТЗ tz-qualified-call-graph п. 2.5: подсказка пустого графа больше не
+    /// советует `Модуль.Имя` для отсечения одноимённых; квалифицированное имя
+    /// без определения получает добавку «процедуры X в модуле M нет».
+    #[test]
+    fn call_graph_hint_для_квалифицированного_имени() {
+        assert!(!HINT_CALL_GRAPH_EMPTY.contains("отсекая одноимённые"));
+        assert!(HINT_CALL_GRAPH_EMPTY.contains("отсекаются по `path`"));
+        let storage = Storage::open_in_memory().unwrap();
+        let common = storage
+            .upsert_file(&file_record("CommonModules/ПродажиСервер/Ext/Module.bsl", "bsl"))
+            .unwrap();
+        storage
+            .insert_functions(&[crate::storage::models::FunctionRecord {
+                file_id: common,
+                name: "ЗаполнитьАдрес".into(),
+                line_start: 1,
+                line_end: 2,
+                ..Default::default()
+            }])
+            .unwrap();
+        let missing = call_graph_empty_hint(&storage, "ДругойМодуль.ЗаполнитьАдрес");
+        assert!(missing.starts_with(HINT_CALL_GRAPH_EMPTY));
+        assert!(
+            missing.contains("Процедуры `ЗаполнитьАдрес` в модуле `ДругойМодуль` в индексе нет"),
+            "{}",
+            missing
+        );
+        assert!(missing.contains("find_symbol('ЗаполнитьАдрес')"));
+        // Определение есть, имя голое — общая подсказка без добавки.
+        assert_eq!(call_graph_empty_hint(&storage, "ПродажиСервер.ЗаполнитьАдрес"), HINT_CALL_GRAPH_EMPTY);
+        assert_eq!(call_graph_empty_hint(&storage, "ЗаполнитьАдрес"), HINT_CALL_GRAPH_EMPTY);
+        assert!(qualified_missing_hint(&storage, "Справочники.Контрагенты.ПолучитьАдрес")
+            .is_some_and(|h| h.contains("в модуле `Справочники.Контрагенты`")));
+    }
+
+    /// Дерево квалифицированного корня: рёбра первого уровня — дети корня,
+    /// хотя caller в них голый `X`, а вызывающие зовут его и `X`, и `M.X`.
+    #[test]
+    fn call_tree_json_квалифицированный_корень() {
+        use crate::storage::models::CallTreeEdge;
+        let edge = |caller: &str, callee: &str, depth: i64| CallTreeEdge {
+            caller: caller.into(),
+            callee: callee.into(),
+            line: 5,
+            depth,
+            path: None,
+        };
+        let down = build_call_tree_json(
+            "ПродажиСервер.ЗаполнитьАдрес",
+            true,
+            &[edge("ЗаполнитьАдрес", "СтрНайти", 1), edge("ЗаполнитьАдрес", "ПолучитьАдрес", 1),
+              edge("ПолучитьАдрес", "Сообщить", 2)],
+        );
+        assert_eq!(down["name"], "ПродажиСервер.ЗаполнитьАдрес");
+        let kids: Vec<&str> =
+            down["children"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+        assert_eq!(kids, vec!["ПолучитьАдрес", "СтрНайти"]);
+        assert_eq!(down["children"][0]["children"][0]["name"], "Сообщить");
+        let up = build_call_tree_json(
+            "ПродажиСервер.ЗаполнитьАдрес",
+            false,
+            &[edge("ЗаполнитьВсё", "ЗаполнитьАдрес", 1),
+              edge("ПриСозданииНаСервере", "ПродажиСервер.ЗаполнитьАдрес", 1)],
+        );
+        assert_eq!(up["children"].as_array().unwrap().len(), 2);
     }
 }

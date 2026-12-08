@@ -1854,8 +1854,17 @@ impl Storage {
         scored.into_iter().map(|(_, c)| c).collect()
     }
 
-    /// Найти все вызовы, где данная функция является caller
+    /// Найти все вызовы, где данная функция является caller.
+    ///
+    /// Квалифицированное имя `M.X` — процедура `X` модуля `M`: в `calls.caller`
+    /// модуля в имени нет никогда, поэтому берутся рёбра `caller = X` из файлов
+    /// её определения (см. `resolve_qualified`). Определений нет — имя ищется
+    /// буквально, как раньше.
     pub fn get_callees(&self, function_name: &str, language: Option<&str>) -> Result<Vec<CallRecord>> {
+        if let Some(target) = self.resolve_qualified(function_name)? {
+            let (cond, mut bind) = target.anchor_sql(CallSide::Caller, 1);
+            return self.query_calls_where(&cond, &mut bind, language);
+        }
         match language {
             Some(lang) => {
                 let mut stmt = self.conn.prepare(
@@ -1885,9 +1894,20 @@ impl Storage {
     /// экспортная процедура общего модуля отвечала «0 вызывающих», хотя рёбра
     /// `M.X` в графе были: на конфигурации КА (08.09.2026) 53 из 210 процедур
     /// одного модуля выглядели мёртвыми, реально без вызывающих было 6.
-    /// Квалифицированное имя (`M.X`) ищется как есть — это способ спросить про
-    /// процедуру ОДНОГО модуля, отсекая одноимённые из других.
+    ///
+    /// Квалифицированное имя (`M.X`, `Справочники.C.X`) означает процедуру `X`
+    /// модуля `M`, а не строку: ответ — вызовы с префиксом в любой форме
+    /// квалификатора (`Справочники.C.X` и `Catalogs.C.X`) из любого места плюс
+    /// голые вызовы `X` изнутри файлов её определения. Голые `X` из других
+    /// файлов — одноимённые процедуры, они не берутся. До 08.12.2026 имя с
+    /// точкой искалось буквально, и процедура, которую зовут только изнутри
+    /// своего модуля, выглядела мёртвой. Определений по квалификатору нет —
+    /// прежний буквальный поиск.
     pub fn get_callers(&self, function_name: &str, language: Option<&str>) -> Result<Vec<CallRecord>> {
+        if let Some(target) = self.resolve_qualified(function_name)? {
+            let (cond, mut bind) = target.anchor_sql(CallSide::Callee, 1);
+            return self.query_calls_where(&cond, &mut bind, language);
+        }
         let names = self.callee_name_variants(function_name)?;
         let placeholders = (1..=names.len())
             .map(|i| format!("?{}", i))
@@ -1941,6 +1961,100 @@ impl Storage {
             }
         }
         Ok(names)
+    }
+
+    /// Разбор квалифицированного имени `Q.X` (по последней точке) в процедуру
+    /// `X` модуля `Q`: файлы определения — те, где `functions.name = X`, а путь
+    /// совпадает с одним из путей модуля `Q` (`qualifier_module_paths`).
+    /// `None` — имя без точки либо определений нет (квалификатор не модуль,
+    /// опечатка, внешний объект): тогда вызывающий ищет имя буквально.
+    fn resolve_qualified(&self, name: &str) -> Result<Option<QualifiedTarget>> {
+        let Some((qualifier, short)) = name.rsplit_once('.') else {
+            return Ok(None);
+        };
+        if qualifier.is_empty() || short.is_empty() {
+            return Ok(None);
+        }
+        let module_paths = qualifier_module_paths(qualifier);
+        if module_paths.is_empty() {
+            return Ok(None);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT fi.id, fi.path, fi.language FROM functions f
+               JOIN files fi ON fi.id = f.file_id
+              WHERE f.name = ?1 ORDER BY fi.id",
+        )?;
+        let rows = stmt
+            .query_map(params![short], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut target = QualifiedTarget {
+            short: short.to_string(),
+            forms: Vec::new(),
+            file_ids: Vec::new(),
+            languages: Vec::new(),
+        };
+        for (id, path, lang) in rows {
+            if !module_paths.contains(&path.replace('\\', "/")) {
+                continue;
+            }
+            target.file_ids.push(id);
+            if !target.languages.contains(&lang) {
+                target.languages.push(lang);
+            }
+            // Все формы квалификатора этого файла: `Справочники.C.X` и `Catalogs.C.X`.
+            for q in manager_qualifiers(&path) {
+                let full = format!("{}.{}", q, short);
+                if !target.forms.contains(&full) {
+                    target.forms.push(full);
+                }
+            }
+        }
+        Ok((!target.file_ids.is_empty()).then_some(target))
+    }
+
+    /// Имя квалифицировано (`M.X`), но процедуры `X` в модуле `M` в индексе
+    /// нет: граф вызовов отвечает по буквальной записи, а модели нужна
+    /// подсказка проверить имя модуля.
+    pub fn qualified_definition_missing(&self, name: &str) -> Result<bool> {
+        match name.rsplit_once('.') {
+            Some((q, x)) if !q.is_empty() && !x.is_empty() => {
+                Ok(self.resolve_qualified(name)?.is_none())
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Рёбра `calls` по готовому условию `cond` (параметры с `?1`) и
+    /// необязательному фильтру языка файла-источника, в порядке `id`.
+    fn query_calls_where(
+        &self,
+        cond: &str,
+        bind: &mut Vec<rusqlite::types::Value>,
+        language: Option<&str>,
+    ) -> Result<Vec<CallRecord>> {
+        let sql = match language {
+            Some(lang) => {
+                bind.push(lang.to_string().into());
+                format!(
+                    "SELECT c.id, c.file_id, c.caller, c.callee, c.line
+                       FROM calls c JOIN files fi ON fi.id = c.file_id
+                      WHERE ({}) AND fi.language = ?{}
+                      ORDER BY c.id",
+                    cond,
+                    bind.len()
+                )
+            }
+            None => format!(
+                "SELECT c.id, c.file_id, c.caller, c.callee, c.line
+                   FROM calls c WHERE {} ORDER BY c.id",
+                cond
+            ),
+        };
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind.iter()), row_to_call)?;
+        rows.map(|r| r.map_err(Into::into)).collect()
     }
 
     /// Кратчайший путь A→B в универсальном графе вызовов (итеративный cycle-safe BFS по `calls`).
@@ -2000,17 +2114,31 @@ impl Storage {
     ) -> Result<CallPathOutcome> {
         use std::collections::{HashMap, HashSet, VecDeque};
         let depth_limit = max_depth.clamp(1, 10);
+        // Квалифицированные концы (`M.X`) — процедура `X` модуля `M`: `from`
+        // разворачивается рёбрами `caller = X` из файлов её определения,
+        // `to` достигается вызовом с префиксом в любой форме квалификатора или
+        // голым `X` из файла определения (как в get_callees / get_callers).
+        let from_q = self.resolve_qualified(from)?;
+        let to_q = self.resolve_qualified(to)?;
         // Путь к самому себе — пустая цепочка рёбер, но только если символ
         // репозиторию известен. Без этой проверки find_path("X","X") отвечал
         // found=true для любой выдумки, то есть утверждал наличие пути между
         // символами, которых в репозитории нет.
         if from == to {
+            let known = match &from_q {
+                Some(t) => language.is_none_or(|l| t.languages.iter().any(|x| x == l)),
+                None => self.symbol_known(from, language)?,
+            };
             return Ok(CallPathOutcome {
-                path: self.symbol_known(from, language)?.then(Vec::new),
+                path: known.then(Vec::new),
                 nodes_capped: false,
                 depth_exhausted: false,
             });
         }
+        let reaches_to = |callee: &str, file_id: i64| match &to_q {
+            Some(t) => t.matches_callee(callee, file_id),
+            None => callee == to,
+        };
         // Итеративный BFS по УНИКАЛЬНЫМ узлам графа `calls`: каждый узел
         // разворачивается ровно один раз (HashSet `visited`), поэтому циклы и
         // кратные рёбра (один и тот же caller→callee на разных строках кода)
@@ -2033,7 +2161,12 @@ impl Storage {
         let mut parent: HashMap<String, (String, i64, i64)> = HashMap::new();
         let mut queue: VecDeque<(String, i64)> = VecDeque::new();
         queue.push_back((from.to_string(), 0));
-        let mut found = false;
+        // Последнее ребро найденного пути: (узел-источник, callee, строка,
+        // file_id). Хранится отдельно от `parent`: квалифицированный `to`
+        // достигается под разными записями (`M.X`, голое `X`), и голое `X`
+        // могло уже встретиться в обходе как одноимённая процедура чужого
+        // файла — перезапись его `parent` дала бы цикл в реконструкции.
+        let mut last_edge: Option<(String, String, i64, i64)> = None;
         // Признаки обрыва обхода. Без них «пути нет» неотличимо от «не
         // досмотрели»: обход мог упереться в потолок узлов или в глубину.
         let mut nodes_capped = false;
@@ -2043,7 +2176,15 @@ impl Storage {
                 depth_exhausted = true;
                 continue;
             }
-            let rows: Vec<(String, i64, i64)> = if let Some(lang) = language {
+            let rows: Vec<(String, i64, i64)> = if let (0, Some(t)) = (d, &from_q) {
+                // Первый уровень квалифицированного `from` — только рёбра
+                // процедуры из файлов её определения.
+                let (cond, mut bind) = t.anchor_sql(CallSide::Caller, 1);
+                self.query_calls_where(&cond, &mut bind, language)?
+                    .into_iter()
+                    .map(|c| (c.callee, c.line as i64, c.file_id))
+                    .collect()
+            } else if let Some(lang) = language {
                 stmt.query_map(params![node, lang], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
                 })?
@@ -2055,15 +2196,18 @@ impl Storage {
                 .collect::<rusqlite::Result<Vec<_>>>()?
             };
             for (callee, line, file_id) in rows {
+                // Цель проверяется до `visited`: голое `X` из файла определения
+                // квалифицированного `to` достижимо, даже если одноимённое `X`
+                // другого файла уже обойдено.
+                if reaches_to(&callee, file_id) {
+                    last_edge = Some((node.clone(), callee, line, file_id));
+                    break 'bfs;
+                }
                 if visited.contains(&callee) {
                     continue;
                 }
                 visited.insert(callee.clone());
                 parent.insert(callee.clone(), (node.clone(), line, file_id));
-                if callee == to {
-                    found = true;
-                    break 'bfs;
-                }
                 if visited.len() >= NODE_CAP {
                     nodes_capped = true;
                     break 'bfs;
@@ -2071,17 +2215,25 @@ impl Storage {
                 queue.push_back((callee, d + 1));
             }
         }
-        if !found {
+        let Some((last_from, last_callee, last_line, last_file)) = last_edge else {
             return Ok(CallPathOutcome {
                 path: None,
                 nodes_capped,
                 depth_exhausted,
             });
-        }
+        };
         // Реконструкция пути from→to по parent-указателям (обратный проход).
-        let mut chain: Vec<CallEdge> = Vec::new();
-        let mut cur = to.to_string();
-        while let Some((prev, line, file_id)) = parent.get(&cur) {
+        let mut chain: Vec<CallEdge> = vec![CallEdge {
+            caller: last_from.clone(),
+            callee: last_callee,
+            line: last_line,
+            path: self.get_path_by_file_id(last_file).ok().flatten(),
+        }];
+        let mut cur = last_from;
+        while cur != from {
+            let Some((prev, line, file_id)) = parent.get(&cur) else {
+                break;
+            };
             let path = self.get_path_by_file_id(*file_id).ok().flatten();
             chain.push(CallEdge {
                 caller: prev.clone(),
@@ -2089,9 +2241,6 @@ impl Storage {
                 line: *line,
                 path,
             });
-            if prev.as_str() == from {
-                break;
-            }
             cur = prev.clone();
         }
         chain.reverse();
@@ -2137,12 +2286,39 @@ impl Storage {
             ("", "", "")
         };
         let node_anchor = if down { "c.callee" } else { "c.caller" };
+        // Якорь первого уровня. Квалифицированный корень (`M.X`) — процедура
+        // `X` модуля `M`: вниз — рёбра `caller = X` из файлов её определения,
+        // вверх — вызовы с префиксом плюс голые `X` из этих файлов. Дальше
+        // обход по именам, как для голого корня. Параметры якоря — с ?5:
+        // ?1..?4 заняты корнем, глубиной, лимитом и языком.
+        let mut bind: Vec<rusqlite::types::Value> = vec![
+            root.to_string().into(),
+            depth.into(),
+            fetch.into(),
+            language.map(str::to_string).into(),
+        ];
+        let anchor_cond = match self.resolve_qualified(root)? {
+            Some(t) => {
+                let side = if down { CallSide::Caller } else { CallSide::Callee };
+                let (cond, extra) = t.anchor_sql(side, bind.len() + 1);
+                bind.extend(extra);
+                format!("({})", cond)
+            }
+            None => {
+                // Без языка и без параметров якоря ?4 в тексте нет, а число
+                // параметров у SQLite — наибольший номер: лишний бинд — ошибка.
+                if language.is_none() {
+                    bind.pop();
+                }
+                format!("c.{start_col} = ?1")
+            }
+        };
         let sql = format!(
             "
             WITH RECURSIVE tree(node, depth, caller, callee, line, file_id) AS (
                 SELECT {node_anchor}, 1, c.caller, c.callee, c.line, c.file_id
                   FROM calls c{anchor_join}
-                 WHERE c.{start_col} = ?1{lang_filter}
+                 WHERE {anchor_cond}{lang_filter}
                 UNION
                 SELECT {node_recur}, t.depth + 1, c.caller, c.callee, c.line, c.file_id
                   FROM tree t
@@ -2163,13 +2339,9 @@ impl Storage {
                 r.get::<_, i64>(4)?,
             ))
         };
-        let mut raw: Vec<(String, String, i64, i64, i64)> = if let Some(lang) = language {
-            stmt.query_map(params![root, depth, fetch, lang], map_row)?
-                .collect::<rusqlite::Result<_>>()?
-        } else {
-            stmt.query_map(params![root, depth, fetch], map_row)?
-                .collect::<rusqlite::Result<_>>()?
-        };
+        let mut raw: Vec<(String, String, i64, i64, i64)> = stmt
+            .query_map(rusqlite::params_from_iter(bind.iter()), map_row)?
+            .collect::<rusqlite::Result<_>>()?;
         let truncated = raw.len() as i64 > cap;
         if truncated {
             raw.truncate(cap as usize);
@@ -3521,6 +3693,87 @@ pub(crate) fn manager_qualifiers(path: &str) -> Vec<String> {
     }
 }
 
+/// Обратная к [`manager_qualifiers`]: пути файлов, процедуры которых
+/// вызываются с квалификатором `q`. `M` → `CommonModules/M/Ext/Module.bsl`;
+/// `Справочники.C` / `Catalogs.C` → `Catalogs/C/Ext/ManagerModule.bsl`.
+/// Не модуль (`Справочники` без имени объекта, `Объект.Реквизит`) — пусто.
+pub(crate) fn qualifier_module_paths(q: &str) -> Vec<String> {
+    match q.split_once('.') {
+        None if !q.is_empty() => vec![format!("CommonModules/{}/Ext/Module.bsl", q)],
+        Some((collection, object)) if !object.is_empty() && !object.contains('.') => MANAGER_FOLDERS
+            .iter()
+            .filter(|(en, ru)| *en == collection || *ru == collection)
+            .map(|(en, _)| format!("{}/{}/Ext/ManagerModule.bsl", en, object))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Сторона ребра `calls`, к которой привязан якорь запроса.
+#[derive(Clone, Copy)]
+enum CallSide {
+    /// Рёбра, где процедура — вызывающая (`get_callees`).
+    Caller,
+    /// Рёбра, где процедура — вызываемая (`get_callers`).
+    Callee,
+}
+
+/// Процедура `X` модуля `Q`, заданная квалифицированным именем `Q.X`
+/// (см. `Storage::resolve_qualified`).
+struct QualifiedTarget {
+    /// Голое имя `X` — так процедура записана в `functions.name` и
+    /// `calls.caller`, а также в вызовах изнутри своего модуля.
+    short: String,
+    /// Записи вызова с префиксом во всех формах квалификатора:
+    /// `Справочники.C.X` и `Catalogs.C.X`.
+    forms: Vec<String>,
+    /// Файлы определения процедуры.
+    file_ids: Vec<i64>,
+    /// Языки файлов определения (для `find_path(X, X)` с фильтром языка).
+    languages: Vec<String>,
+}
+
+impl QualifiedTarget {
+    /// Условие на рёбра `calls c` и его параметры, нумерация с `?first`.
+    /// `Caller`: `caller = X` из файлов определения. `Callee`: вызовы с
+    /// префиксом из любого места плюс голые `X` из файлов определения.
+    fn anchor_sql(&self, side: CallSide, first: usize) -> (String, Vec<rusqlite::types::Value>) {
+        use rusqlite::types::Value;
+        let mut bind: Vec<Value> = Vec::new();
+        // Добавить значения в параметры и вернуть их плейсхолдеры через запятую.
+        let mut put = |vals: Vec<Value>| -> String {
+            vals.into_iter()
+                .map(|v| {
+                    bind.push(v);
+                    format!("?{}", first + bind.len() - 1)
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let ids: Vec<Value> = self.file_ids.iter().map(|&i| i.into()).collect();
+        let cond = match side {
+            CallSide::Caller => {
+                let short = put(vec![self.short.clone().into()]);
+                let ids = put(ids);
+                format!("c.caller = {} AND c.file_id IN ({})", short, ids)
+            }
+            CallSide::Callee => {
+                let forms = put(self.forms.iter().map(|f| f.clone().into()).collect());
+                let short = put(vec![self.short.clone().into()]);
+                let ids = put(ids);
+                format!("c.callee IN ({}) OR (c.callee = {} AND c.file_id IN ({}))", forms, short, ids)
+            }
+        };
+        (cond, bind)
+    }
+
+    /// Ребро с вызываемым `callee` из файла `file_id` ведёт в эту процедуру.
+    fn matches_callee(&self, callee: &str, file_id: i64) -> bool {
+        self.forms.iter().any(|f| f == callee)
+            || (callee == self.short && self.file_ids.contains(&file_id))
+    }
+}
+
 fn row_to_call(row: &rusqlite::Row<'_>) -> rusqlite::Result<CallRecord> {
     Ok(CallRecord {
         id:      Some(row.get(0)?),
@@ -3595,36 +3848,253 @@ mod tests {
     }
 
     #[test]
-    fn get_callers_голое_имя_находит_квалифицированные_вызовы() {
+    fn qualifier_module_paths_обратна_manager_qualifiers() {
+        assert_eq!(qualifier_module_paths("ПродажиСервер"), vec!["CommonModules/ПродажиСервер/Ext/Module.bsl"]);
+        assert_eq!(
+            qualifier_module_paths("Справочники.Контрагенты"),
+            vec!["Catalogs/Контрагенты/Ext/ManagerModule.bsl"]
+        );
+        assert_eq!(
+            qualifier_module_paths("Catalogs.Контрагенты"),
+            vec!["Catalogs/Контрагенты/Ext/ManagerModule.bsl"]
+        );
+        // Для каждого квалификатора пути манифеста — ровно тот файл, что его дал.
+        for path in [
+            "CommonModules/ПродажиСервер/Ext/Module.bsl",
+            "Documents/ЗаказКлиента/Ext/ManagerModule.bsl",
+            "InformationRegisters/Цены/Ext/ManagerModule.bsl",
+        ] {
+            for q in manager_qualifiers(path) {
+                assert_eq!(qualifier_module_paths(&q), vec![path.to_string()], "{}", q);
+            }
+        }
+        // Не модуль: пусто.
+        assert!(qualifier_module_paths("").is_empty());
+        assert!(qualifier_module_paths("Справочники.").is_empty());
+        assert!(qualifier_module_paths("НеКоллекция.Объект").is_empty());
+        assert!(qualifier_module_paths("Справочники.Контрагенты.Реквизит").is_empty());
+    }
+
+    /// Фикстура графа вызовов с одноимёнными процедурами (ТЗ
+    /// `docs/tz-qualified-call-graph.md`): `ЗаполнитьАдрес` определена в общем
+    /// модуле `ПродажиСервер` и, одноимённо, в форме документа;
+    /// `ПолучитьАдрес` — в менеджер-модуле справочника `Контрагенты`.
+    struct ГрафФикстура {
+        st: Storage,
+        common: i64,
+        manager: i64,
+        form: i64,
+    }
+
+    fn граф_фикстура() -> ГрафФикстура {
         let st = Storage::open_in_memory().unwrap();
         let common = file(&st, "CommonModules/ПродажиСервер/Ext/Module.bsl");
         func(&st, common, "ЗаполнитьАдрес");
+        func(&st, common, "ЗаполнитьВсё");
         let manager = file(&st, "Catalogs/Контрагенты/Ext/ManagerModule.bsl");
         func(&st, manager, "ПолучитьАдрес");
+        func(&st, manager, "Сформировать");
         let form = file(&st, "Documents/ЗаказКлиента/Forms/ФормаДокумента/Ext/Form/Module.bsl");
-        call(&st, form, "ПриСозданииНаСервере", "ПродажиСервер.ЗаполнитьАдрес");
-        call(&st, form, "ПриОткрытии", "Справочники.Контрагенты.ПолучитьАдрес");
-        call(&st, form, "ПриОткрытии", "ЗаполнитьАдрес"); // одноимённая локальная процедура формы
-        call(&st, form, "ПриОткрытии", "ДругойМодуль.ЗаполнитьАдрес"); // чужой модуль без такого определения
+        func(&st, form, "ЗаполнитьАдрес"); // одноимённая локальная процедура формы
+        call(&st, form, "ПриСозданииНаСервере", "ПродажиСервер.ЗаполнитьАдрес"); // id 1
+        call(&st, form, "ПриОткрытии", "Справочники.Контрагенты.ПолучитьАдрес"); // id 2
+        call(&st, form, "ПриОткрытии", "ЗаполнитьАдрес"); // id 3: локальная формы
+        call(&st, form, "ПриОткрытии", "ДругойМодуль.ЗаполнитьАдрес"); // id 4: такого определения нет
+        call(&st, common, "ЗаполнитьВсё", "ЗаполнитьАдрес"); // id 5: голый изнутри модуля
+        call(&st, manager, "Сформировать", "ПолучитьАдрес"); // id 6: голый изнутри менеджера
+        call(&st, form, "ПриЗакрытии", "Catalogs.Контрагенты.ПолучитьАдрес"); // id 7: EN-форма
+        call(&st, common, "ЗаполнитьАдрес", "СтрНайти"); // id 8: тело процедуры модуля
+        call(&st, common, "ЗаполнитьАдрес", "Справочники.Контрагенты.ПолучитьАдрес"); // id 9
+        call(&st, form, "ЗаполнитьАдрес", "Сообщить"); // id 10: тело одноимённой формы
+        ГрафФикстура { st, common, manager, form }
+    }
 
+    /// Ребро графа в тестах: (file_id, caller, callee).
+    type Ребро = (i64, String, String);
+
+    fn рёбра(calls: Vec<CallRecord>) -> Vec<Ребро> {
+        calls.into_iter().map(|c| (c.file_id, c.caller, c.callee)).collect()
+    }
+
+    #[test]
+    fn get_callers_голое_имя_находит_квалифицированные_вызовы() {
+        let ГрафФикстура { st, .. } = граф_фикстура();
         // Голое имя: прямые вызовы + `Модуль.Имя` по месту определения; `ДругойМодуль.X`
-        // не берётся — процедуры X в модуле ДругойМодуль в индексе нет.
+        // не берётся — процедуры X в модуле ДругойМодуль в индексе нет. Одноимённые
+        // по-прежнему все: различаются по `path`.
         let callees: Vec<String> =
             st.get_callers("ЗаполнитьАдрес", None).unwrap().into_iter().map(|c| c.callee).collect();
-        assert_eq!(callees, vec!["ПродажиСервер.ЗаполнитьАдрес", "ЗаполнитьАдрес"]);
-        // Менеджер-модуль: русская коллекция.
+        assert_eq!(callees, vec!["ПродажиСервер.ЗаполнитьАдрес", "ЗаполнитьАдрес", "ЗаполнитьАдрес"]);
+        // Менеджер-модуль: обе коллекции.
         let callees: Vec<String> =
             st.get_callers("ПолучитьАдрес", None).unwrap().into_iter().map(|c| c.callee).collect();
-        assert_eq!(callees, vec!["Справочники.Контрагенты.ПолучитьАдрес"]);
-        // Квалифицированное имя — ровно оно, одноимённые из других мест отсечены.
-        let only: Vec<String> =
-            st.get_callers("ПродажиСервер.ЗаполнитьАдрес", None).unwrap().into_iter().map(|c| c.callee).collect();
-        assert_eq!(only, vec!["ПродажиСервер.ЗаполнитьАдрес"]);
+        assert_eq!(
+            callees,
+            vec![
+                "Справочники.Контрагенты.ПолучитьАдрес",
+                "ПолучитьАдрес",
+                "Catalogs.Контрагенты.ПолучитьАдрес",
+                "Справочники.Контрагенты.ПолучитьАдрес",
+            ]
+        );
         // Фильтр языка сохраняет семантику.
-        assert_eq!(st.get_callers("ЗаполнитьАдрес", Some("bsl")).unwrap().len(), 2);
+        assert_eq!(st.get_callers("ЗаполнитьАдрес", Some("bsl")).unwrap().len(), 3);
         assert!(st.get_callers("ЗаполнитьАдрес", Some("python")).unwrap().is_empty());
         // Имя без определений и без рёбер — пусто, без ошибки.
         assert!(st.get_callers("НетТакой", None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn get_callers_квалифицированное_имя_это_процедура_модуля() {
+        let ГрафФикстура { st, common, manager, form } = граф_фикстура();
+        // Вызов с префиксом из формы и голый вызов изнутри общего модуля; голый
+        // вызов из формы — это её одноимённая процедура, он не берётся.
+        assert_eq!(
+            рёбра(st.get_callers("ПродажиСервер.ЗаполнитьАдрес", None).unwrap()),
+            vec![
+                (form, "ПриСозданииНаСервере".into(), "ПродажиСервер.ЗаполнитьАдрес".into()),
+                (common, "ЗаполнитьВсё".into(), "ЗаполнитьАдрес".into()),
+            ]
+        );
+        // Менеджер-модуль: обе формы коллекции из любого места + голый изнутри
+        // менеджера. RU- и EN-квалификатор дают один ответ.
+        let ожидаемо = vec![
+            (form, "ПриОткрытии".into(), "Справочники.Контрагенты.ПолучитьАдрес".into()),
+            (manager, "Сформировать".into(), "ПолучитьАдрес".into()),
+            (form, "ПриЗакрытии".into(), "Catalogs.Контрагенты.ПолучитьАдрес".into()),
+            (common, "ЗаполнитьАдрес".into(), "Справочники.Контрагенты.ПолучитьАдрес".into()),
+        ];
+        assert_eq!(callers_ru_en(&st, "ПолучитьАдрес"), (ожидаемо.clone(), ожидаемо));
+        // Фильтр языка сохраняет семантику.
+        assert_eq!(st.get_callers("ПродажиСервер.ЗаполнитьАдрес", Some("bsl")).unwrap().len(), 2);
+        assert!(st.get_callers("ПродажиСервер.ЗаполнитьАдрес", Some("python")).unwrap().is_empty());
+        // Квалификатор без определений — прежний буквальный ответ.
+        assert_eq!(
+            рёбра(st.get_callers("ДругойМодуль.ЗаполнитьАдрес", None).unwrap()),
+            vec![(form, "ПриОткрытии".into(), "ДругойМодуль.ЗаполнитьАдрес".into())]
+        );
+        assert!(st.qualified_definition_missing("ДругойМодуль.ЗаполнитьАдрес").unwrap());
+        assert!(!st.qualified_definition_missing("ПродажиСервер.ЗаполнитьАдрес").unwrap());
+        assert!(!st.qualified_definition_missing("Catalogs.Контрагенты.ПолучитьАдрес").unwrap());
+        assert!(!st.qualified_definition_missing("ЗаполнитьАдрес").unwrap());
+        // Процедура есть, но в другом модуле: определений по квалификатору нет.
+        assert!(st.qualified_definition_missing("ПродажиСервер.ПолучитьАдрес").unwrap());
+        assert!(st.get_callers("ПродажиСервер.ПолучитьАдрес", None).unwrap().is_empty());
+    }
+
+    fn callers_ru_en(st: &Storage, short: &str) -> (Vec<Ребро>, Vec<Ребро>) {
+        (
+            рёбра(st.get_callers(&format!("Справочники.Контрагенты.{}", short), None).unwrap()),
+            рёбра(st.get_callers(&format!("Catalogs.Контрагенты.{}", short), None).unwrap()),
+        )
+    }
+
+    #[test]
+    fn get_callees_квалифицированное_имя_это_процедура_модуля() {
+        let ГрафФикстура { st, common, form, .. } = граф_фикстура();
+        // Рёбра процедуры общего модуля, без рёбер одноимённой процедуры формы.
+        assert_eq!(
+            рёбра(st.get_callees("ПродажиСервер.ЗаполнитьАдрес", None).unwrap()),
+            vec![
+                (common, "ЗаполнитьАдрес".into(), "СтрНайти".into()),
+                (common, "ЗаполнитьАдрес".into(), "Справочники.Контрагенты.ПолучитьАдрес".into()),
+            ]
+        );
+        // Голое имя — как раньше, рёбра обеих одноимённых.
+        assert_eq!(st.get_callees("ЗаполнитьАдрес", None).unwrap().len(), 3);
+        assert!(рёбра(st.get_callees("ЗаполнитьАдрес", None).unwrap()).contains(&(
+            form,
+            "ЗаполнитьАдрес".into(),
+            "Сообщить".into()
+        )));
+        // Фильтр языка сохраняет семантику.
+        assert_eq!(st.get_callees("ПродажиСервер.ЗаполнитьАдрес", Some("bsl")).unwrap().len(), 2);
+        assert!(st.get_callees("ПродажиСервер.ЗаполнитьАдрес", Some("python")).unwrap().is_empty());
+        // Квалификатор без определений — прежний буквальный ответ (пусто).
+        assert!(st.get_callees("ДругойМодуль.ЗаполнитьАдрес", None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn get_call_tree_квалифицированный_корень() {
+        let ГрафФикстура { st, .. } = граф_фикстура();
+        // Вниз: якорь — только процедура общего модуля; второй уровень — по именам.
+        let (down, _) = st.get_call_tree("ПродажиСервер.ЗаполнитьАдрес", true, 2, 100, None).unwrap();
+        let d1: Vec<(&str, &str)> =
+            down.iter().filter(|e| e.depth == 1).map(|e| (e.caller.as_str(), e.callee.as_str())).collect();
+        assert_eq!(
+            d1,
+            vec![
+                ("ЗаполнитьАдрес", "Справочники.Контрагенты.ПолучитьАдрес"),
+                ("ЗаполнитьАдрес", "СтрНайти"),
+            ]
+        );
+        assert!(down.iter().all(|e| e.callee != "Сообщить"), "рёбра одноимённой формы: {:?}", down);
+        // Вверх: вызов с префиксом и голый изнутри модуля, затем вызывающие ЗаполнитьВсё.
+        let (up, _) = st.get_call_tree("ПродажиСервер.ЗаполнитьАдрес", false, 2, 100, None).unwrap();
+        let mut u1: Vec<(&str, &str)> =
+            up.iter().filter(|e| e.depth == 1).map(|e| (e.caller.as_str(), e.callee.as_str())).collect();
+        u1.sort();
+        assert_eq!(
+            u1,
+            vec![
+                ("ЗаполнитьВсё", "ЗаполнитьАдрес"),
+                ("ПриСозданииНаСервере", "ПродажиСервер.ЗаполнитьАдрес"),
+            ]
+        );
+        // Менеджер-модуль вверх: обе формы коллекции и голый изнутри менеджера.
+        let (up_m, _) = st.get_call_tree("Catalogs.Контрагенты.ПолучитьАдрес", false, 1, 100, None).unwrap();
+        assert_eq!(up_m.len(), 4);
+        // Фильтр языка сохраняет семантику.
+        let (up_bsl, _) = st.get_call_tree("ПродажиСервер.ЗаполнитьАдрес", false, 1, 100, Some("bsl")).unwrap();
+        assert_eq!(up_bsl.len(), 2);
+        let (up_py, _) = st.get_call_tree("ПродажиСервер.ЗаполнитьАдрес", false, 1, 100, Some("python")).unwrap();
+        assert!(up_py.is_empty());
+        // Голый корень — как раньше: якорь по буквальному имени, рёбра всех одноимённых.
+        let (up_bare, _) = st.get_call_tree("ЗаполнитьАдрес", false, 1, 100, None).unwrap();
+        assert_eq!(up_bare.len(), 2, "голое имя в дереве ищется буквально: {:?}", up_bare);
+        // Квалификатор без определений — буквальный якорь.
+        let (lit, _) = st.get_call_tree("ДругойМодуль.ЗаполнитьАдрес", false, 1, 100, None).unwrap();
+        assert_eq!(lit.len(), 1);
+    }
+
+    #[test]
+    fn find_call_path_квалифицированные_концы() {
+        let ГрафФикстура { st, .. } = граф_фикстура();
+        // `to` квалифицирован: достигается голым вызовом изнутри модуля.
+        let p = st.find_call_path("ЗаполнитьВсё", "ПродажиСервер.ЗаполнитьАдрес", 3, None).unwrap();
+        let path = p.path.expect("путь через голый вызов изнутри модуля");
+        assert_eq!(path.len(), 1);
+        assert_eq!((path[0].caller.as_str(), path[0].callee.as_str()), ("ЗаполнитьВсё", "ЗаполнитьАдрес"));
+        // `from` квалифицирован: первый уровень — рёбра процедуры модуля.
+        let p = st.find_call_path("ПродажиСервер.ЗаполнитьАдрес", "СтрНайти", 3, None).unwrap();
+        assert_eq!(p.path.expect("путь из процедуры модуля").len(), 1);
+        // Рёбра одноимённой процедуры формы из квалифицированного `from` не берутся.
+        let p = st.find_call_path("ПродажиСервер.ЗаполнитьАдрес", "Сообщить", 3, None).unwrap();
+        assert!(p.path.is_none());
+        // Оба конца квалифицированы, путь в два шага через голый вызов менеджера.
+        let p = st
+            .find_call_path("ПродажиСервер.ЗаполнитьАдрес", "Catalogs.Контрагенты.ПолучитьАдрес", 3, None)
+            .unwrap();
+        let path = p.path.expect("путь между модулями");
+        assert_eq!(path.len(), 1);
+        assert_eq!(path[0].callee, "Справочники.Контрагенты.ПолучитьАдрес");
+        assert_eq!(path[0].path.as_deref(), Some("CommonModules/ПродажиСервер/Ext/Module.bsl"));
+        // Два шага: ЗаполнитьВсё → ЗаполнитьАдрес → Справочники.Контрагенты.ПолучитьАдрес.
+        let p = st.find_call_path("ЗаполнитьВсё", "Справочники.Контрагенты.ПолучитьАдрес", 3, None).unwrap();
+        assert_eq!(p.path.expect("два шага").len(), 2);
+        // Путь к самому себе по квалифицированному имени — известный символ.
+        let p = st.find_call_path("ПродажиСервер.ЗаполнитьАдрес", "ПродажиСервер.ЗаполнитьАдрес", 3, None).unwrap();
+        assert!(p.path.is_some_and(|v| v.is_empty()));
+        let p = st
+            .find_call_path("ПродажиСервер.ЗаполнитьАдрес", "ПродажиСервер.ЗаполнитьАдрес", 3, Some("python"))
+            .unwrap();
+        assert!(p.path.is_none());
+        // Фильтр языка сохраняет семантику.
+        let p = st.find_call_path("ЗаполнитьВсё", "ПродажиСервер.ЗаполнитьАдрес", 3, Some("python")).unwrap();
+        assert!(p.path.is_none());
+        // Квалификатор без определений — буквальный конец.
+        let p = st.find_call_path("ПриОткрытии", "ДругойМодуль.ЗаполнитьАдрес", 3, None).unwrap();
+        assert_eq!(p.path.expect("буквальная запись вызова").len(), 1);
     }
 
     #[test]

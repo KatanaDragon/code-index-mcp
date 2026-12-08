@@ -7,6 +7,25 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+**`Module.Name` in the call graph means that module's procedure, not a string: `get_callers`, `get_callees`, `get_call_tree` and `find_path` now see its unprefixed calls from inside the module.**
+
+> Context. Compared with BSL LS in MCP mode on the KA and ship indexes: `call_hierarchy` finds every call, while `get_callers("КРБ_ГСМ.ТребуетсяЗаполнениеСтроки")` returned 0 and `get_callees("КРБ_ГСМ.НоменклатураОстатков")` returned 0 too. A dotted name was matched literally, but a call from inside its own module is stored as the bare `Name`, and `calls.caller` never carries the module. The empty-result hint led straight into this trap by recommending `Module.Name` "to cut off same-named procedures". Specification — `docs/tz-qualified-call-graph.md`.
+
+### Fixed
+
+- **Qualified names are resolved at read time.** `M.X` (and `Справочники.C.X` / `Catalogs.C.X`, every collection in `MANAGER_FOLDERS`) is split at the last dot; definition files are those with `functions.name = X` whose path is the qualifier's module (`qualifier_module_paths`, the inverse of `manager_qualifiers`). `get_callers` returns prefixed calls in any qualifier form from anywhere plus bare `X` calls from the definition files, ordered by `id`; bare `X` from other files are same-named procedures and are left out. `get_callees` — `caller = X` from the definition files. `get_call_tree` applies the same to the first-level anchor, deeper levels walk by name as before; first-level nodes in `tree` are children of the root even when the edge holds the bare `X`. `find_path`: `from` as in `get_callees`, `to` as in `get_callers`; the last edge of the path is kept apart so that a bare `X` from another file met earlier cannot loop the reconstruction. No definitions for the qualifier — the old literal lookup.
+- **Hints.** `HINT_CALL_GRAPH_EMPTY` no longer recommends `Module.Name` to cut off same-named procedures: they are told apart by `path` in the response. A qualified name without a definition adds "procedure `X` is not in module `M` in the index — check the module name (`find_symbol(X)`)" (in `get_callers` also on a non-empty literal answer, in `get_call_tree`/`find_path` on an empty one). The `get_callers`, `get_callees`, `get_call_tree` descriptions, the `Storage::get_callers` doc comment and the `get_callers` row in `README_RU.md`/`README_EN.md` were updated.
+- CLI `bsl-indexer get-callers M.X` goes through the same `Storage::get_callers` and is fixed with it.
+
+The `calls` schema is unchanged; no reindex is needed. Bare names answer as before. `proc_call_graph` and `find_path_bsl` were not touched.
+
+### Verification
+
+- `storage` unit tests on a shared fixture (common module, manager module, a form with a same-named procedure) cover the acceptance list of the specification; `mcp::tools` tests cover the hint text and the tree of a qualified root; the integration test `crates/bsl-indexer/tests/qualified_call_graph_cli.rs` runs `bsl-indexer get-callers` as a separate process.
+- `cargo test --workspace` — 889 passed, 0 failed, 1 ignored (`#[ignore]`, as before).
+- Live check with the new binary through `serve` (stdio) on the `ka-upr-ka-upr-repo-1` index, database read-only, the machine's daemon untouched: all five rows of the specification table give the expected counts (1, 2, 3, 2 edges, 3 edges); `find_path` with a qualified `from` and with a qualified `to` finds the path; an unknown module gives 0 and the module hint; bare names unchanged. The `ship-module-repo-1` index is not on this machine; `КРБ_ГСМ` also exists in KA.
+- KA measurement: exported procedures without callers by `get_callers(M.X)` match the contour SQL template name for name: `КРБ_ЗакупочныеПроцедурыСервер` 4 of 168, `КРБ_ГСМ` 0 of 25, `ПродажиСервер` 6 of 97. The contour binary `v1.0.1-ka.9` gave 51, 1 and 16 on the same modules.
+
 **The reason a daemon start fails is written to `daemon.log`, and the `daemon_offline` hint names this machine's exe and tells "the daemon was killed from outside, `daemon.json` is stale" apart from other causes.**
 
 > Context. On 15.10.2026 the KA daemon started four times in a row and exited silently: the log had three startup lines and no "конфиг: …". The cause (two paths with the same `index_dir` in `daemon.toml`) was found only by running `daemon run` in a console — a daemon started hidden (`daemon-hidden.vbs` → `daemon-run.cmd`) has nobody reading its stderr. On 16.10 all four workflow executors of tasks 33–36 got `daemon_offline` from the tools, and the hint suggested `'code-index daemon run'` — the indexer on the machine is `bsl-indexer.exe`, there is no `code-index.exe` — and did not say the process had been killed and `daemon.json` was left over from it. Specification — `docs/ТЗ_фидбек_КА_33_36.md`, §1 and §2.
