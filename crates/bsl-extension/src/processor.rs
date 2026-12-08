@@ -4,13 +4,13 @@
 // в core (`code_index_core::parser::bsl`); пробрасываем его без изменений
 // — на этапе 3 парсер переедет сюда вместе с XML-парсером метаданных.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use code_index_core::extension::{
-    IndexTool, LanguageProcessor, ParseExtrasCollector,
-};
+use code_index_core::extension::{IndexTool, LanguageProcessor, ParseExtrasCollector};
 use code_index_core::parser::{bsl::BslParser, LanguageParser};
+use code_index_core::storage::models::CallRecord;
 use code_index_core::storage::Storage;
 
 /// Процессор языка 1С BSL. Реализует `LanguageProcessor` для регистрации
@@ -22,7 +22,9 @@ pub struct BslLanguageProcessor {
 
 impl BslLanguageProcessor {
     pub fn new() -> Self {
-        Self { parser: BslParser::new() }
+        Self {
+            parser: BslParser::new(),
+        }
     }
 }
 
@@ -76,15 +78,14 @@ impl LanguageProcessor for BslLanguageProcessor {
             return true;
         }
         // Рекурсивный путь — multi-config: base/, extensions/<name>/, ...
+        let filter = crate::index_extras::DirFilter::load(repo_root);
         walkdir::WalkDir::new(repo_root)
             .max_depth(3) // root=0, depth=1=base/, depth=2=extensions/<name>/, depth=3=Configuration.xml
             .min_depth(2)
             .into_iter()
+            .filter_entry(|e| filter.allows(e))
             .filter_map(|e| e.ok())
-            .any(|e| {
-                e.file_type().is_file()
-                    && e.file_name().to_str() == Some("Configuration.xml")
-            })
+            .any(|e| e.file_type().is_file() && e.file_name().to_str() == Some("Configuration.xml"))
     }
 
     /// SQLite-расширения схемы для конфигураций 1С: `metadata_objects`,
@@ -108,6 +109,12 @@ impl LanguageProcessor for BslLanguageProcessor {
     fn additional_tools(&self) -> Vec<Arc<dyn IndexTool>> {
         vec![
             Arc::new(crate::tools::GetObjectStructureTool),
+            // Структурный слой (ступень B): контекст вызовов и скелет кода.
+            // Хранимого артефакта нет — модуль разбирается на месте, см.
+            // `crate::tools::structure`.
+            Arc::new(crate::tools::QueryCallSitesTool),
+            Arc::new(crate::tools::GetNodeStructureTool),
+            Arc::new(crate::tools::GetLineContextTool),
             Arc::new(crate::tools::GetFormHandlersTool),
             Arc::new(crate::tools::GetEventSubscriptionsTool),
             Arc::new(crate::tools::FindPathBslTool),
@@ -141,6 +148,21 @@ impl LanguageProcessor for BslLanguageProcessor {
             // одним вызовом (реверс data_links + metadata_code_usages +
             // role_rights). Реверс get_data_links плюс код и права.
             Arc::new(crate::tools::FindReferencesTool),
+            // get_dcs_schema — макет «Схема компоновки данных» за 1 вызов:
+            // наборы данных с полями, текст запроса, связи наборов, параметры
+            // и варианты настроек (таблицы dcs_schemas / dcs_datasets). Вместо
+            // чтения Template.xml по кускам и пересказа его вручную.
+            Arc::new(crate::tools::GetDcsSchemaTool),
+            // posting_map — карта механизма проведения документа: декларативный
+            // состав движений (recorder-рёбра `data_links`), код, достижимый от
+            // обработчика проведения по графу вызовов, ФАКТИЧЕСКИЕ записи
+            // движений (вызовы `Движения.<Регистр>.Добавить`/`.Записать` из
+            // таблицы `calls`) и упоминания регистров в коде. Отвечает на вопрос
+            // «где формируются движения этого документа», на который
+            // get_register_writers (только декларация) и find_references (плоский
+            // список обращений без процедур и без различения чтения и записи) не
+            // отвечают.
+            Arc::new(crate::tools::PostingMapTool),
         ]
     }
 
@@ -178,7 +200,6 @@ impl LanguageProcessor for BslLanguageProcessor {
         crate::index_extras::run_incremental_extras(repo_root, storage, changed, deleted)
     }
 
-
     /// Extras считаются наполненными, когда непусты ОБЕ ключевые таблицы,
     /// которые гарантированно есть у нормального BSL-репо: `metadata_objects`
     /// (из Configuration.xml) и механические термы в `procedure_enrichment`
@@ -203,15 +224,36 @@ impl LanguageProcessor for BslLanguageProcessor {
         terms > 0
     }
 
-    /// Обработчики событий форм: процедура объявлена в модуле формы, а зовёт
-    /// её платформа по записи в описании формы — ребра в графе вызовов кода
-    /// нет. Без этого `get_callers` по обработчику отвечал «0 рёбер».
+    /// Декларативные привязки процедуры — то, что зовёт её не код, а платформа:
+    /// обработчик события формы (по записи в описании формы), обработчик
+    /// подписки на событие (по строке подписки) и перехват расширением. Рёбер в
+    /// графе вызовов кода у таких привязок нет и быть не может. Без этого
+    /// `get_callers` по обработчику подписки отвечал «0 рёбер», и это читалось
+    /// как «процедура нигде не используется».
     fn declarative_callers(
         &self,
         storage: &Storage,
         function_name: &str,
     ) -> Vec<serde_json::Value> {
-        crate::form_bindings::form_bindings(storage, function_name)
+        crate::declarative_bindings::declarative_bindings(storage, function_name)
+    }
+
+    /// Вызовы с квалификатором: `ОбщийМодуль.Метод`, `Справочники.X.Метод` и
+    /// `Переменная.Метод` из формы, привязанный графом к модулю объекта.
+    fn qualified_callers(&self, storage: &Storage, function_name: &str) -> Vec<CallRecord> {
+        crate::qualified_callers::qualified_callers(storage, function_name)
+    }
+
+    /// Все вызовы процедуры, которым граф проставил адрес определения
+    /// (`ОбработкаОбъект.Метод` из формы): вызов как записан →
+    /// `(путь файла, имя процедуры)`.
+    fn bound_callees(
+        &self,
+        storage: &Storage,
+        caller_path: &str,
+        caller: &str,
+    ) -> HashMap<String, (String, String)> {
+        crate::qualified_callers::bound_callees(storage, caller_path, caller)
     }
 }
 
@@ -281,7 +323,10 @@ mod tests {
         let cfg = tmp.path().join("src").join("Configuration");
         std::fs::create_dir_all(&cfg).unwrap();
         std::fs::File::create(cfg.join("Configuration.mdo")).unwrap();
-        assert!(p.detects(tmp.path()), "src/Configuration/Configuration.mdo — наш");
+        assert!(
+            p.detects(tmp.path()),
+            "src/Configuration/Configuration.mdo — наш"
+        );
     }
 
     #[test]
@@ -294,7 +339,10 @@ mod tests {
         std::fs::create_dir_all(&deep).unwrap();
         std::fs::File::create(deep.join("Configuration.xml")).unwrap();
         let p = BslLanguageProcessor::new();
-        assert!(!p.detects(tmp.path()), "слишком глубоко — не должны срабатывать");
+        assert!(
+            !p.detects(tmp.path()),
+            "слишком глубоко — не должны срабатывать"
+        );
     }
 
     #[test]
@@ -313,11 +361,13 @@ mod tests {
 
     #[test]
     fn additional_tools_registered() {
-        // 12 1С-tool'ов: 4 от метаданных + search_terms + 2 графа связей данных
+        // 15 1С-tool'ов: 4 от метаданных + search_terms + 2 графа связей данных
         // + get_register_writers (регистраторы/движения) + get_role_rights
         // (права ролей) + bsl_sql (произвольный read-only SELECT)
         // + get_object_profile (паспорт объекта за 1 вызов)
-        // + find_references (карта влияния: реверс data_links + код + права).
+        // + find_references (карта влияния: реверс data_links + код + права)
+        // + get_dcs_schema (макет СКД: наборы, поля, текст запроса, варианты)
+        // + posting_map (карта механизма проведения: записи движений по регистрам).
         let p = BslLanguageProcessor::new();
         let tools = p.additional_tools();
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
@@ -333,7 +383,12 @@ mod tests {
         assert!(names.contains(&"bsl_sql"));
         assert!(names.contains(&"get_object_profile"));
         assert!(names.contains(&"find_references"));
-        assert_eq!(tools.len(), 12);
+        assert!(names.contains(&"get_dcs_schema"));
+        assert!(names.contains(&"posting_map"));
+        assert!(names.contains(&"query_call_sites"));
+        assert!(names.contains(&"get_node_structure"));
+        assert!(names.contains(&"get_line_context"));
+        assert_eq!(tools.len(), 17);
     }
 
     #[test]

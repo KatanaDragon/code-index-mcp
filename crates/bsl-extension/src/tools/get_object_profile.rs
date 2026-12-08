@@ -174,17 +174,19 @@ impl IndexTool for GetObjectProfileTool {
 
             let result = assemble_profile(
                 conn,
-                &full_name,
-                &meta_type,
-                &name,
-                &sections,
-                expand_handlers,
-                expand_modules,
-                budget.applied,
+                ProfileAssembly {
+                    full_name: &full_name,
+                    meta_type: &meta_type,
+                    name: &name,
+                    sections: &sections,
+                    expand_handlers,
+                    expand_modules,
+                    budget: budget.applied,
+                },
             );
             timer.abort();
 
-            let (value, folded) = match result {
+            let (mut value, folded) = match result {
                 Ok(v) => v,
                 Err(e) => {
                     return crate::tools::wrap_error(json!({
@@ -192,6 +194,11 @@ impl IndexTool for GetObjectProfileTool {
                     }));
                 }
             };
+            if value["found"].as_bool() == Some(true) {
+                crate::tools::add_descriptor_freshness(&storage, ctx.root_path, &mut value);
+            } else if let Some(hint) = code_index_core::mcp::tools::empty_index_hint(&storage) {
+                value["hint"] = json!(hint);
+            }
             // Паспорт — СТРУКТУРНЫЙ ответ: слепой обрез массивов (cap_response)
             // исказил бы структуру объекта — «1 реквизит из 200». Поэтому
             // посекционный omit и обёртка без cap, как у get_object_structure.
@@ -201,7 +208,8 @@ impl IndexTool for GetObjectProfileTool {
                 value,
                 effective_budget(budget.applied, expand_handlers, expand_modules),
             );
-            let mut out = crate::tools::wrap_with_meta_structural(value, Vec::new(), omitted);
+            let paths = crate::tools::descriptor_paths(&value);
+            let mut out = crate::tools::wrap_with_meta_structural(value, paths, omitted);
             if let Some(obj) = out.as_object_mut() {
                 if let Some(info) = folded.as_ref() {
                     obj.insert(
@@ -342,25 +350,42 @@ impl FoldedForms {
 /// (каждый репо — отдельный файл БД). См. index_extras::REPO_DEFAULT.
 const REPO: &str = "default";
 
+struct ProfileAssembly<'a> {
+    full_name: &'a str,
+    meta_type: &'a str,
+    name: &'a str,
+    sections: &'a [String],
+    expand_handlers: bool,
+    expand_modules: bool,
+    budget: usize,
+}
+
 /// Сборка паспорта объекта одним проходом — под общим interrupt-таймаутом из
 /// execute (все запросы используют один conn, прерываются разом по таймауту).
 fn assemble_profile(
     conn: &rusqlite::Connection,
-    full_name: &str,
-    meta_type: &str,
-    name: &str,
-    sections: &[String],
-    expand_handlers: bool,
-    expand_modules: bool,
-    budget: usize,
+    assembly: ProfileAssembly<'_>,
 ) -> rusqlite::Result<(Value, Option<Folded>)> {
+    let ProfileAssembly {
+        full_name,
+        meta_type,
+        name,
+        sections,
+        expand_handlers,
+        expand_modules,
+        budget,
+    } = assembly;
     let folder = crate::tools::meta_type_to_folder(meta_type);
     // Выбор секций: пустой список → все (обратная совместимость). Иначе — только
     // запрошенные (рычаг удешевления: ['structure'] вернёт лишь реквизиты/ТЧ).
     let all = sections.is_empty();
     let want = |s: &str| all || sections.iter().any(|x| x == s);
-    let (want_structure, want_forms, want_modules, want_links) =
-        (want("structure"), want("forms"), want("modules"), want("data_links"));
+    let (want_structure, want_forms, want_modules, want_links) = (
+        want("structure"),
+        want("forms"),
+        want("modules"),
+        want("data_links"),
+    );
 
     // ── Заголовок + структура (metadata_objects, singular key) ────────────
     let header = conn.query_row(
@@ -388,9 +413,13 @@ fn assemble_profile(
         // Объект может не иметь записи в metadata_objects (тип вне OBJECT_FOLDERS —
         // например DataProcessor/Report), но формы/модули у него есть. Не выходим —
         // отдаём что найдём, found=false.
-        Err(rusqlite::Error::QueryReturnedNoRows) => {
-            (false, meta_type.to_string(), name.to_string(), None, Value::Null)
-        }
+        Err(rusqlite::Error::QueryReturnedNoRows) => (
+            false,
+            meta_type.to_string(),
+            name.to_string(),
+            None,
+            Value::Null,
+        ),
         Err(e) => return Err(e),
     };
 
@@ -414,7 +443,16 @@ fn assemble_profile(
 
     // ── Связи данных (data_links, singular key) ── только если запрошены ───
     let data_links = if want_links {
-        query_data_links(conn, full_name)?
+        let mut dl = query_data_links(conn, full_name)?;
+        // Каналы обращений — рядом со связями: вопрос «на что ссылается и кто
+        // ссылается» неотделим от вопроса «а все ли каналы ссылок собраны».
+        if let Some(obj) = dl.as_object_mut() {
+            obj.insert(
+                "usage_channels".into(),
+                query_usage_channels(conn, full_name, folder.as_deref(), name)?,
+            );
+        }
+        dl
     } else {
         Value::Null
     };
@@ -427,7 +465,11 @@ fn assemble_profile(
     let mut module_tags: Vec<String> = Vec::new();
     for m in &modules {
         let t = m["module_type"].as_str().unwrap_or("?").to_string();
-        let n = modules_by_type.get(&t).and_then(|v| v.as_u64()).unwrap_or(0) + 1;
+        let n = modules_by_type
+            .get(&t)
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            + 1;
         modules_by_type.insert(t, json!(n));
         // В свёрнутой карте от шапок остаются только теги: они дёшевы и
         // отвечают на «про что этот объект», а тексты шапок туда не влезут.
@@ -513,9 +555,13 @@ fn assemble_profile(
     // обрывок вместо данных. Не влезли и в потолок — перечень плюс подсказка
     // «берите по частям», а не молчаливая пустая секция.
     let modules_full = json!(&modules);
-    let modules_bytes = serde_json::to_string(&modules_full).map(|s| s.len()).unwrap_or(0);
+    let modules_bytes = serde_json::to_string(&modules_full)
+        .map(|s| s.len())
+        .unwrap_or(0);
     let full = build(forms.clone(), true, modules_full.clone(), true);
-    let forms_bytes = serde_json::to_string(&full["forms"]).map(|s| s.len()).unwrap_or(0);
+    let forms_bytes = serde_json::to_string(&full["forms"])
+        .map(|s| s.len())
+        .unwrap_or(0);
 
     // Первой сворачивается секция, которую НЕ просили подробно: иначе `expand`
     // одной секции поднимает бюджет и заодно разворачивает соседнюю — на
@@ -526,8 +572,7 @@ fn assemble_profile(
         build(forms_map.clone(), false, modules_full, true)
     };
     let effective = effective_budget(budget, expand_handlers, expand_modules);
-    let (value, middle_used) =
-        code_index_core::mcp::cap::fold_to_budget(full, middle, effective);
+    let (value, middle_used) = code_index_core::mcp::cap::fold_to_budget(full, middle, effective);
     let (value, least_used) = code_index_core::mcp::cap::fold_to_budget(
         value,
         build(forms_map, false, modules_map, false),
@@ -545,18 +590,89 @@ fn assemble_profile(
     Ok((
         value,
         Some(Folded {
-            forms: forms_folded.then(|| FoldedForms {
+            forms: forms_folded.then_some(FoldedForms {
                 forms: forms_count,
                 handlers: handlers_total,
                 full_bytes: forms_bytes,
                 top_form,
             }),
-            modules: modules_folded.then(|| FoldedModules {
+            modules: modules_folded.then_some(FoldedModules {
                 total: modules_total,
                 full_bytes: modules_bytes,
             }),
         }),
     ))
+}
+
+/// Каналы обращений к объекту: откуда индекс вообще узнаёт, что на объект
+/// ссылаются.
+///
+/// Нужна не для полноты, а для честности ответа: «ссылок нет» бывает следствием
+/// того, что канал не собран, а не того, что объект не используется. Самый
+/// показательный случай — макеты: обращения к ним лежат в строковом литерале
+/// (`ПолучитьМакет("X")`), и до появления этого канала больше тысячи макетов
+/// выглядели неиспользуемыми.
+///
+/// `platform_entry_points` — рёбра, у которых вызыватель синтетический (событие
+/// формы, подписка, перехват расширения): в таблице `calls` их нет по
+/// определению, и без этого счётчика «объект никто не дёргает» выглядело
+/// правдой при живых подписках на его события.
+fn query_usage_channels(
+    conn: &rusqlite::Connection,
+    object: &str,
+    folder: Option<&str>,
+    name: &str,
+) -> rusqlite::Result<Value> {
+    let mut code_by_kind = serde_json::Map::new();
+    let mut code_total: i64 = 0;
+    {
+        // Макеты объекта записаны вложенной ссылкой (`<объект>.Template.<имя>`),
+        // поэтому одного равенства мало.
+        let mut stmt = conn.prepare(
+            "SELECT usage_kind, COUNT(*) FROM metadata_code_usages \
+             WHERE repo = ?1 AND (object_ref = ?2 OR object_ref LIKE ?2 || '.Template.%') \
+             GROUP BY usage_kind ORDER BY 2 DESC, 1",
+        )?;
+        let rows = stmt.query_map(params![REPO, object], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        for (kind, n) in rows.flatten() {
+            code_total += n;
+            code_by_kind.insert(kind, json!(n));
+        }
+    }
+
+    let mut entry_points = serde_json::Map::new();
+    if let Some(fld) = folder {
+        // Модули объекта в `metadata_modules` записаны именем папки выгрузки
+        // (множественная форма), формы — тем же именем с `.Form.<форма>`.
+        let owner = format!("{fld}.{name}");
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT c.call_type, COUNT(*) FROM proc_call_graph c \
+             WHERE c.call_type <> 'direct' AND c.callee_proc_key IN ( \
+                 SELECT fl.path || '::' || fn.name FROM metadata_modules mm \
+                 JOIN files fl ON fl.path = mm.code_path \
+                 JOIN functions fn ON fn.file_id = fl.id \
+                 WHERE mm.repo = ?1 \
+                   AND (mm.object_name = ?2 OR mm.object_name LIKE ?2 || '.Form.%')) \
+             GROUP BY c.call_type ORDER BY 2 DESC, 1",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![REPO, &owner], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            }) {
+                for (kind, n) in rows.flatten() {
+                    entry_points.insert(kind, json!(n));
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "code_by_kind": Value::Object(code_by_kind),
+        "code_total": code_total,
+        "platform_entry_points": Value::Object(entry_points),
+        "note": "Пустой канал не доказывает неиспользование: обращения к макетам лежат в строковых литералах, точки входа платформы — вне таблицы calls.",
+    }))
 }
 
 /// Формы объекта: имя + распарсенный список обработчиков.
@@ -582,9 +698,15 @@ fn query_forms(conn: &rusqlite::Connection, owner_full_name: &str) -> rusqlite::
 
 /// Модули объекта: тип + UUID (object_id/property_id для dbgs) + путь +
 /// расширение + шапка модуля (первая строка и метатеги `@tags`), когда она есть.
-fn query_modules(conn: &rusqlite::Connection, full_name_prefix: &str) -> rusqlite::Result<Vec<Value>> {
+fn query_modules(
+    conn: &rusqlite::Connection,
+    full_name_prefix: &str,
+) -> rusqlite::Result<Vec<Value>> {
     // full_name вида 'Documents.X.ManagerModule' — берём по префиксу 'Documents.X.'.
-    let like = format!("{}%", full_name_prefix.replace('%', "\\%").replace('_', "\\_"));
+    let like = format!(
+        "{}%",
+        full_name_prefix.replace('%', "\\%").replace('_', "\\_")
+    );
     // Шапка (`module_enrichment`) джойнится по пути `.bsl`. Базу прежней
     // сборки, где таблицы ещё нет, обслуживаем без неё: джойн по
     // несуществующей таблице уронил бы весь паспорт объекта.
@@ -690,7 +812,11 @@ fn query_data_links(conn: &rusqlite::Connection, object: &str) -> rusqlite::Resu
 }
 
 /// Выбрать один текстовый столбец в Vec<String> по запросу с (repo, object).
-fn collect_col(conn: &rusqlite::Connection, sql: &str, object: &str) -> rusqlite::Result<Vec<String>> {
+fn collect_col(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    object: &str,
+) -> rusqlite::Result<Vec<String>> {
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map(params![REPO, object], |r| r.get::<_, String>(0))?;
     let mut out = Vec::new();
@@ -707,7 +833,10 @@ mod tests {
 
     #[test]
     fn folder_mapping_handles_regular_and_irregular() {
-        assert_eq!(meta_type_to_folder("Document").as_deref(), Some("Documents"));
+        assert_eq!(
+            meta_type_to_folder("Document").as_deref(),
+            Some("Documents")
+        );
         assert_eq!(meta_type_to_folder("Catalog").as_deref(), Some("Catalogs"));
         assert_eq!(
             meta_type_to_folder("ChartOfAccounts").as_deref(),
@@ -719,7 +848,10 @@ mod tests {
         );
         // Регулярная эвристика +s для неперечисленного типа.
         assert_eq!(meta_type_to_folder("Report").as_deref(), Some("Reports"));
-        assert_eq!(meta_type_to_folder("SomeNewKind").as_deref(), Some("SomeNewKinds"));
+        assert_eq!(
+            meta_type_to_folder("SomeNewKind").as_deref(),
+            Some("SomeNewKinds")
+        );
         assert_eq!(meta_type_to_folder("").as_deref(), None);
     }
 
@@ -754,12 +886,14 @@ mod tests {
             "INSERT INTO data_links (repo, from_object, from_path, to_object, link_kind) \
              VALUES ('default','Document.Реализация','Контрагент','Catalog.Контрагенты','attr')",
             [],
-        ).unwrap();
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO data_links (repo, from_object, from_path, to_object, link_kind) \
              VALUES ('default','Document.Реализация','','AccumulationRegister.Продажи','recorder')",
             [],
-        ).unwrap();
+        )
+        .unwrap();
 
         // forms
         let forms = query_forms(&conn, "Documents.Реализация").unwrap();
@@ -776,25 +910,57 @@ mod tests {
         assert_eq!(dl["out_total"], json!(1));
         assert_eq!(dl["out_by_kind"]["attr"], json!(1));
         assert!(dl.get("out").is_none(), "рёбра в паспорте не отдаются");
-        assert_eq!(dl["writes_to_registers"][0], json!("AccumulationRegister.Продажи"));
+        assert_eq!(
+            dl["writes_to_registers"][0],
+            json!("AccumulationRegister.Продажи")
+        );
         assert_eq!(dl["incoming_refs_count"], json!(0));
 
         // sections=['structure'] → только structure, без forms/modules/data_links
-        let (only, _) = assemble_profile(&conn, "Document.Реализация", "Document", "Реализация",
-            &["structure".to_string()], false, false, 48_000).unwrap();
+        let (only, _) = assemble_profile(
+            &conn,
+            ProfileAssembly {
+                full_name: "Document.Реализация",
+                meta_type: "Document",
+                name: "Реализация",
+                sections: &["structure".to_string()],
+                expand_handlers: false,
+                expand_modules: false,
+                budget: 48_000,
+            },
+        )
+        .unwrap();
         let o = only.as_object().unwrap();
         assert!(o.contains_key("structure"), "structure должна быть");
-        assert!(!o.contains_key("forms"), "forms не запрашивалась → ключа нет");
+        assert!(
+            !o.contains_key("forms"),
+            "forms не запрашивалась → ключа нет"
+        );
         assert!(!o.contains_key("modules"));
         assert!(!o.contains_key("data_links"));
         assert_eq!(o["sections_returned"], json!(["structure"]));
 
         // пустой список → все секции, без sections_returned (обратная совместимость)
-        let (full, folded) = assemble_profile(&conn, "Document.Реализация", "Document",
-            "Реализация", &[], false, false, 48_000).unwrap();
+        let (full, folded) = assemble_profile(
+            &conn,
+            ProfileAssembly {
+                full_name: "Document.Реализация",
+                meta_type: "Document",
+                name: "Реализация",
+                sections: &[],
+                expand_handlers: false,
+                expand_modules: false,
+                budget: 48_000,
+            },
+        )
+        .unwrap();
         let f = full.as_object().unwrap();
-        assert!(f.contains_key("structure") && f.contains_key("forms")
-            && f.contains_key("modules") && f.contains_key("data_links"));
+        assert!(
+            f.contains_key("structure")
+                && f.contains_key("forms")
+                && f.contains_key("modules")
+                && f.contains_key("data_links")
+        );
         assert!(!f.contains_key("sections_returned"));
         // Ответ мелкий — обработчики и модули отданы полностью, свёртки нет.
         assert!(folded.is_none());
@@ -803,16 +969,33 @@ mod tests {
         assert_eq!(f["forms_handlers_total"], json!(1));
         assert_eq!(f["modules_listed"], json!(true));
         assert_eq!(f["modules_total"], json!(1));
-        assert_eq!(full["forms"][0]["handlers"][0]["event"], json!("ПриОткрытии"));
+        assert_eq!(
+            full["forms"][0]["handlers"][0]["event"],
+            json!("ПриОткрытии")
+        );
         assert_eq!(full["modules"][0]["object_id"], json!("uuid-obj"));
 
         // Тесный бюджет → формы и модули сворачиваются, а подсказка называет
         // форму и несёт готовые вызовы за содержимым обеих секций.
-        let (small, folded) = assemble_profile(&conn, "Document.Реализация", "Document",
-            "Реализация", &[], false, false, 200).unwrap();
+        let (small, folded) = assemble_profile(
+            &conn,
+            ProfileAssembly {
+                full_name: "Document.Реализация",
+                meta_type: "Document",
+                name: "Реализация",
+                sections: &[],
+                expand_handlers: false,
+                expand_modules: false,
+                budget: 200,
+            },
+        )
+        .unwrap();
         assert_eq!(small["forms_handlers_included"], json!(false));
         assert_eq!(small["forms"][0]["handlers_count"], json!(1));
-        assert!(small["forms"][0].get("handlers").is_none(), "содержимое не отдаётся");
+        assert!(
+            small["forms"][0].get("handlers").is_none(),
+            "содержимое не отдаётся"
+        );
         assert_eq!(small["modules_listed"], json!(false));
         assert_eq!(small["modules"]["by_type"]["ObjectModule"], json!(1));
         let info = folded.expect("свёртка должна быть отмечена");
@@ -821,14 +1004,30 @@ mod tests {
         let hint = info.hint("ut", "Document.Реализация");
         assert!(hint.contains("get_form_handlers(repo='ut', owner_full_name='Document.Реализация', form_name='ФормаДокумента')"),
             "подсказка должна нести готовый вызов за обработчиками: {hint}");
-        assert!(hint.contains("expand=[\"modules.list\"]"),
-            "подсказка должна нести вызов за списком модулей: {hint}");
+        assert!(
+            hint.contains("expand=[\"modules.list\"]"),
+            "подсказка должна нести вызов за списком модулей: {hint}"
+        );
 
         // expand → содержимое отдаётся даже при тесном бюджете (просили явно).
-        let (expanded, folded) = assemble_profile(&conn, "Document.Реализация", "Document",
-            "Реализация", &[], true, false, 200).unwrap();
+        let (expanded, folded) = assemble_profile(
+            &conn,
+            ProfileAssembly {
+                full_name: "Document.Реализация",
+                meta_type: "Document",
+                name: "Реализация",
+                sections: &[],
+                expand_handlers: true,
+                expand_modules: false,
+                budget: 200,
+            },
+        )
+        .unwrap();
         assert!(folded.is_none());
         assert_eq!(expanded["forms_handlers_included"], json!(true));
-        assert_eq!(expanded["forms"][0]["handlers"][0]["event"], json!("ПриОткрытии"));
+        assert_eq!(
+            expanded["forms"][0]["handlers"][0]["event"],
+            json!("ПриОткрытии")
+        );
     }
 }

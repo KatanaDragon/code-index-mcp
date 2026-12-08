@@ -20,10 +20,11 @@ use axum::{
 };
 
 use crate::mcp::{
-    grep_regex_from_params, tools, CallTreeParams, CodeIndexServer, ExtensionToolParams,
-    FilePathParams, FindPathParams, FunctionNameParams, GrepBodyParams, GrepCodeParams,
-    GrepTextParams, ImportParams, ListFilesParams, NameParams, ReadFileParams, RepoEntry,
-    SearchParams, StatFileParams, StatsParams,
+    git_tools, grep_regex_from_params, tools, CallTreeParams, CodeIndexServer, ExtensionToolParams,
+    FilePathParams, FindPathParams, FunctionNameParams, GitChangedFilesParams,
+    GitChangesByObjectParams, GitDiffParams, GitLogParams, GitShowFileParams, GrepBodyParams,
+    GrepCodeParams, GrepTextParams, ImportParams, ListFilesParams, NameParams, ReadFileParams,
+    RepoEntry, SearchParams, StatFileParams, StatsParams,
 };
 
 use super::dispatcher::federation_error;
@@ -34,6 +35,7 @@ type Server = Arc<CodeIndexServer>;
 /// `serve.toml` и ставится `merge` рядом с `/mcp`.
 pub fn federate_router(server: CodeIndexServer) -> Router {
     Router::new()
+        .route("/federate/bounded_search", post(handle_bounded_search))
         .route("/federate/search_function", post(handle_search_function))
         .route("/federate/search_class", post(handle_search_class))
         .route("/federate/get_function", post(handle_get_function))
@@ -52,6 +54,19 @@ pub fn federate_router(server: CodeIndexServer) -> Router {
         .route("/federate/stat_file", post(handle_stat_file))
         .route("/federate/list_files", post(handle_list_files))
         .route("/federate/read_file", post(handle_read_file))
+        // Git-слой: те же пять функций, что и в MCP-слое; git_config
+        // проверяет исполняющая локальная нода.
+        .route("/federate/git_log", post(handle_git_log))
+        .route(
+            "/federate/git_changed_files",
+            post(handle_git_changed_files),
+        )
+        .route(
+            "/federate/git_changes_by_object",
+            post(handle_git_changes_by_object),
+        )
+        .route("/federate/git_diff", post(handle_git_diff))
+        .route("/federate/git_show_file", post(handle_git_show_file))
         .route("/federate/grep_text", post(handle_grep_text))
         // Phase 2 (v0.8.0)
         .route("/federate/grep_code", post(handle_grep_code))
@@ -77,17 +92,17 @@ fn ok_json(body: String) -> axum::response::Response {
 /// Найти RepoEntry с гарантией is_local=true. Если репо нет / он remote —
 /// возвращаем federation-error JSON со статусом 200 (не 4xx, чтобы вызывающая
 /// сторона могла прочитать тело и решить).
-fn resolve_local<'a>(
-    server: &'a CodeIndexServer,
+fn resolve_local(
+    server: &CodeIndexServer,
     repo: &str,
     tool: &str,
-) -> Result<&'a RepoEntry, axum::response::Response> {
+) -> Result<RepoEntry, Box<axum::response::Response>> {
     let entry = match server.resolve_repo(repo) {
         Ok(e) => e,
-        Err(j) => return Err(ok_json(j)),
+        Err(j) => return Err(Box::new(ok_json(j))),
     };
     if !entry.is_local {
-        return Err(ok_json(federation_error(
+        return Err(Box::new(ok_json(federation_error(
             tool,
             &entry.ip,
             format!(
@@ -95,9 +110,115 @@ fn resolve_local<'a>(
                  но у нас он указывает на ip={}",
                 repo, entry.ip
             ),
-        )));
+        ))));
     }
     Ok(entry)
+}
+
+async fn annotated_json(entry: &RepoEntry, body: String) -> axum::response::Response {
+    let value = serde_json::from_str(&body)
+        .unwrap_or_else(|_| serde_json::json!({"error": "invalid tool JSON"}));
+    let value = tools::annotate_stale_index(value, entry.storage_pool(), None).await;
+    ok_json(value.to_string())
+}
+
+async fn handle_bounded_search(
+    State(server): State<Server>,
+    Json(mut request): Json<crate::mcp::multi_repo::BoundedSearchRequest>,
+) -> axum::response::Response {
+    use crate::mcp::multi_repo::{supports_multi_repo, BoundedSearchResponse};
+    use crate::storage::search_support::{self, SearchBudget};
+    let fail = |message: &str| (StatusCode::BAD_REQUEST, message.to_string()).into_response();
+    if !supports_multi_repo(&request.tool) {
+        return fail("bounded_search: tool запрещён");
+    }
+    if server
+        .allowed_tools
+        .as_ref()
+        .as_ref()
+        .is_some_and(|allowed| !allowed.contains(&request.tool))
+    {
+        return fail("bounded_search: tool выключен whitelist");
+    }
+    if request.args.get("repos").is_some() || !request.args.is_object() {
+        return fail("bounded_search: вложенный fan-out запрещён");
+    }
+    if request.args.get("full_names").is_some_and(|v| !v.is_null())
+        && !server.mass_mode_tools.contains(&request.tool)
+    {
+        return fail("bounded_search: массовый режим выключен");
+    }
+    let Some(repo) = request.args.get("repo").and_then(serde_json::Value::as_str) else {
+        return fail("bounded_search: repo должен быть строковым алиасом");
+    };
+    let snapshot = server.repos.load_full();
+    let Some(entry) = snapshot.get(repo).filter(|entry| entry.is_local) else {
+        return fail("bounded_search: требуется зарегистрированный локальный repo");
+    };
+    let ceiling = SearchBudget::multi_repo();
+    let header_ceiling = SearchBudget::header_probe();
+    let max_limit = if request.tool == "get_object_structure" {
+        50
+    } else {
+        500
+    };
+    if request.limit == 0
+        || request.limit > max_limit
+        || request.budget.max_files > ceiling.max_files
+        || request.budget.max_compressed_bytes > ceiling.max_compressed_bytes
+        || request.budget.max_uncompressed_bytes > ceiling.max_uncompressed_bytes
+        || request.header_budget.max_files > header_ceiling.max_files
+        || request.header_budget.max_compressed_bytes > header_ceiling.max_compressed_bytes
+        || request.header_budget.max_uncompressed_bytes > header_ceiling.max_uncompressed_bytes
+        || request.max_response_bytes == 0
+        || request.max_response_bytes > crate::mcp::cap::response_cap_hard()
+        || request.timeout_ms == 0
+        || request.timeout_ms > 30_000
+    {
+        return fail("bounded_search: неверный бюджет");
+    }
+    request.args["limit"] = serde_json::json!(request.limit);
+    request.args["max_response_bytes"] = serde_json::json!(request.max_response_bytes);
+    let timeout = std::time::Duration::from_millis(request.timeout_ms).min(
+        server
+            .tool_timeout
+            .unwrap_or(std::time::Duration::from_secs(30)),
+    );
+    let ((payload, header_usage), mut usage) =
+        search_support::search_scope(request.budget, timeout, request.limit, async {
+            search_support::limit_header_budget(request.header_budget);
+            search_support::set_response_bytes(request.max_response_bytes / 2);
+            let run = async {
+                let payload = server
+                    .execute_single_search(&request.tool, request.args.clone(), entry, true)
+                    .await;
+                if request.tool == "list_files" {
+                    payload
+                } else {
+                    tools::annotate_stale_index(payload, entry.storage_pool(), None).await
+                }
+            };
+            let payload = match tokio::time::timeout(timeout, run).await {
+                Ok(value) => value,
+                Err(_) => serde_json::json!({"error": "tool_timeout", "complete": false}),
+            };
+            (payload, search_support::current_header_usage())
+        })
+        .await;
+    // Набор не кэшируется: пути удалённого индекса не нужны origin для invalidation.
+    usage.dependent_files.clear();
+    let mut payload = payload;
+    crate::mcp::multi_repo::strip_internal(&mut payload);
+    let response = BoundedSearchResponse {
+        payload,
+        usage,
+        header_usage,
+    };
+    let body = match serde_json::to_string(&response) {
+        Ok(body) if body.len() <= request.max_response_bytes.saturating_add(4096) => body,
+        _ => return fail("bounded_search: response_bytes"),
+    };
+    ok_json(body)
 }
 
 // ── Handlers ────────────────────────────────────────────────────────────────
@@ -108,9 +229,13 @@ async fn handle_search_function(
 ) -> axum::response::Response {
     let entry = match resolve_local(&server, &p.repo, "search_function") {
         Ok(e) => e,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
-    ok_json(tools::search_function(entry, p.query, p.limit, p.language, p.path_glob).await)
+    annotated_json(
+        &entry,
+        tools::search_function(&entry, p.query, p.limit, p.language, p.path_glob).await,
+    )
+    .await
 }
 
 async fn handle_search_class(
@@ -119,9 +244,13 @@ async fn handle_search_class(
 ) -> axum::response::Response {
     let entry = match resolve_local(&server, &p.repo, "search_class") {
         Ok(e) => e,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
-    ok_json(tools::search_class(entry, p.query, p.limit, p.language, p.path_glob).await)
+    annotated_json(
+        &entry,
+        tools::search_class(&entry, p.query, p.limit, p.language, p.path_glob).await,
+    )
+    .await
 }
 
 async fn handle_get_function(
@@ -130,9 +259,13 @@ async fn handle_get_function(
 ) -> axum::response::Response {
     let entry = match resolve_local(&server, &p.repo, "get_function") {
         Ok(e) => e,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
-    ok_json(tools::get_function(entry, p.name, p.path_glob).await)
+    annotated_json(
+        &entry,
+        tools::get_function(&entry, p.name, p.path_glob).await,
+    )
+    .await
 }
 
 async fn handle_get_class(
@@ -141,9 +274,9 @@ async fn handle_get_class(
 ) -> axum::response::Response {
     let entry = match resolve_local(&server, &p.repo, "get_class") {
         Ok(e) => e,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
-    ok_json(tools::get_class(entry, p.name, p.path_glob).await)
+    annotated_json(&entry, tools::get_class(&entry, p.name, p.path_glob).await).await
 }
 
 async fn handle_get_callers(
@@ -152,9 +285,13 @@ async fn handle_get_callers(
 ) -> axum::response::Response {
     let entry = match resolve_local(&server, &p.repo, "get_callers") {
         Ok(e) => e,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
-    ok_json(tools::get_callers(entry, p.function_name, p.language, p.limit).await)
+    annotated_json(
+        &entry,
+        tools::get_callers(&entry, p.function_name, p.language, p.limit, p.path_glob).await,
+    )
+    .await
 }
 
 async fn handle_get_callees(
@@ -163,9 +300,13 @@ async fn handle_get_callees(
 ) -> axum::response::Response {
     let entry = match resolve_local(&server, &p.repo, "get_callees") {
         Ok(e) => e,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
-    ok_json(tools::get_callees(entry, p.function_name, p.language, p.limit).await)
+    annotated_json(
+        &entry,
+        tools::get_callees(&entry, p.function_name, p.language, p.limit, p.path_glob).await,
+    )
+    .await
 }
 
 async fn handle_find_path(
@@ -174,9 +315,13 @@ async fn handle_find_path(
 ) -> axum::response::Response {
     let entry = match resolve_local(&server, &p.repo, "find_path") {
         Ok(e) => e,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
-    ok_json(tools::find_path(entry, p.from, p.to, p.max_depth, p.language).await)
+    annotated_json(
+        &entry,
+        tools::find_path(&entry, p.from, p.to, p.max_depth, p.language).await,
+    )
+    .await
 }
 
 async fn handle_get_call_tree(
@@ -185,9 +330,25 @@ async fn handle_get_call_tree(
 ) -> axum::response::Response {
     let entry = match resolve_local(&server, &p.repo, "get_call_tree") {
         Ok(e) => e,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
-    ok_json(tools::get_call_tree(entry, p.root, p.direction, p.max_depth, p.max_nodes, p.language).await)
+    annotated_json(
+        &entry,
+        tools::get_call_tree(
+            &entry,
+            tools::CallTreeOptions {
+                root: p.root,
+                direction: p.direction,
+                max_depth: p.max_depth,
+                max_nodes: p.max_nodes,
+                language: p.language,
+                max_response_bytes: p.max_response_bytes,
+            },
+            &p.repo,
+        )
+        .await,
+    )
+    .await
 }
 
 async fn handle_find_symbol(
@@ -196,9 +357,13 @@ async fn handle_find_symbol(
 ) -> axum::response::Response {
     let entry = match resolve_local(&server, &p.repo, "find_symbol") {
         Ok(e) => e,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
-    ok_json(tools::find_symbol(entry, p.name, p.language, p.path_glob).await)
+    annotated_json(
+        &entry,
+        tools::find_symbol(&entry, p.name, p.language, p.path_glob).await,
+    )
+    .await
 }
 
 async fn handle_get_imports(
@@ -207,9 +372,13 @@ async fn handle_get_imports(
 ) -> axum::response::Response {
     let entry = match resolve_local(&server, &p.repo, "get_imports") {
         Ok(e) => e,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
-    ok_json(tools::get_imports(entry, p.file_id, p.module, p.language, p.limit).await)
+    annotated_json(
+        &entry,
+        tools::get_imports(&entry, p.file_id, p.module, p.language, p.limit).await,
+    )
+    .await
 }
 
 async fn handle_get_file_summary(
@@ -218,9 +387,9 @@ async fn handle_get_file_summary(
 ) -> axum::response::Response {
     let entry = match resolve_local(&server, &p.repo, "get_file_summary") {
         Ok(e) => e,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
-    ok_json(tools::get_file_summary(entry, p.path).await)
+    annotated_json(&entry, tools::get_file_summary(&entry, p.path).await).await
 }
 
 async fn handle_get_stats(
@@ -232,7 +401,8 @@ async fn handle_get_stats(
     // repo=None — приёмник честно отдаёт сводку (только по своим, без
     // рекурсивного fan-out — это исключает круг между нодами).
     if let Some(ref alias) = p.repo {
-        if let Some(entry) = server.repos.get(alias) {
+        let entry = server.repos.load().get(alias).cloned();
+        if let Some(entry) = entry {
             if !entry.is_local {
                 return ok_json(federation_error(
                     "get_stats",
@@ -245,15 +415,11 @@ async fn handle_get_stats(
                 ));
             }
             // local — `tools::get_stats` сразу пойдёт по local-ветке.
-            return ok_json(tools::get_stats(&server, Some(alias.clone())).await);
+            return ok_json(tools::stats_for_entry(&server, alias, &entry).await);
         }
         return ok_json(crate::mcp::tools::format_unavailable(
             crate::daemon_core::ipc::ToolUnavailable::UnknownRepo {
-                message: format!(
-                    "Неизвестный repo '{}'. Доступные на этой ноде: {:?}.",
-                    alias,
-                    server.repo_aliases()
-                ),
+                message: crate::mcp::unknown_repo_message(alias, &server.repo_aliases()),
             },
         ));
     }
@@ -261,11 +427,15 @@ async fn handle_get_stats(
     // чтобы не создавать круг (forwarded → forwarded). Делаем это
     // «вручную» через короткий цикл по local-репо.
     let mut all = Vec::new();
-    for (alias, entry) in server.repos.iter() {
-        if !entry.is_local {
-            continue;
-        }
-        let body = tools::get_stats(&server, Some(alias.clone())).await;
+    let local_repos: Vec<_> = server
+        .repos
+        .load()
+        .iter()
+        .filter(|(_, entry)| entry.is_local)
+        .map(|(alias, entry)| (alias.clone(), entry.clone()))
+        .collect();
+    for (alias, entry) in local_repos {
+        let body = tools::stats_for_entry(&server, &alias, &entry).await;
         // body — это уже JSON-string одной записи, парсим обратно в Value.
         match serde_json::from_str::<serde_json::Value>(&body) {
             Ok(v) => all.push(v),
@@ -282,9 +452,13 @@ async fn handle_search_text(
 ) -> axum::response::Response {
     let entry = match resolve_local(&server, &p.repo, "search_text") {
         Ok(e) => e,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
-    ok_json(tools::search_text(entry, p.query, p.limit, p.language, p.path_glob).await)
+    annotated_json(
+        &entry,
+        tools::search_text(&entry, p.query, p.limit, p.language, p.path_glob).await,
+    )
+    .await
 }
 
 async fn handle_grep_body(
@@ -293,13 +467,14 @@ async fn handle_grep_body(
 ) -> axum::response::Response {
     let entry = match resolve_local(&server, &p.repo, "grep_body") {
         Ok(e) => e,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     // `query` — алиас для `regex` (см. GrepBodyParams).
     let regex = p.regex.clone().or_else(|| p.query.clone());
-    ok_json(
+    annotated_json(
+        &entry,
         tools::grep_body(
-            entry,
+            &entry,
             p.pattern,
             regex,
             p.language,
@@ -309,6 +484,7 @@ async fn handle_grep_body(
         )
         .await,
     )
+    .await
 }
 
 // ── Phase 1 federation handlers ─────────────────────────────────────────────
@@ -319,9 +495,9 @@ async fn handle_stat_file(
 ) -> axum::response::Response {
     let entry = match resolve_local(&server, &p.repo, "stat_file") {
         Ok(e) => e,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
-    ok_json(tools::stat_file(entry, p.path).await)
+    ok_json(tools::stat_file(&entry, p.path).await)
 }
 
 async fn handle_list_files(
@@ -330,9 +506,10 @@ async fn handle_list_files(
 ) -> axum::response::Response {
     let entry = match resolve_local(&server, &p.repo, "list_files") {
         Ok(e) => e,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
-    ok_json(tools::list_files(entry, p.pattern, p.path_prefix, p.language, p.limit).await)
+    let p = p.normalize_pattern_alias();
+    ok_json(tools::list_files(&entry, p.pattern, p.path_prefix, p.language, p.limit).await)
 }
 
 async fn handle_read_file(
@@ -341,9 +518,68 @@ async fn handle_read_file(
 ) -> axum::response::Response {
     let entry = match resolve_local(&server, &p.repo, "read_file") {
         Ok(e) => e,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
-    ok_json(tools::read_file(entry, p.path, p.line_start, p.line_end).await)
+    annotated_json(
+        &entry,
+        tools::read_file(&entry, p.path, p.line_start, p.line_end).await,
+    )
+    .await
+}
+
+async fn handle_git_log(
+    State(server): State<Server>,
+    Json(p): Json<GitLogParams>,
+) -> axum::response::Response {
+    let entry = match resolve_local(&server, &p.repo, "git_log") {
+        Ok(e) => e,
+        Err(r) => return *r,
+    };
+    ok_json(git_tools::git_log(&entry, p).await)
+}
+
+async fn handle_git_changed_files(
+    State(server): State<Server>,
+    Json(p): Json<GitChangedFilesParams>,
+) -> axum::response::Response {
+    let entry = match resolve_local(&server, &p.repo, "git_changed_files") {
+        Ok(e) => e,
+        Err(r) => return *r,
+    };
+    ok_json(git_tools::git_changed_files(&entry, p).await)
+}
+
+async fn handle_git_changes_by_object(
+    State(server): State<Server>,
+    Json(p): Json<GitChangesByObjectParams>,
+) -> axum::response::Response {
+    let entry = match resolve_local(&server, &p.repo, "git_changes_by_object") {
+        Ok(e) => e,
+        Err(r) => return *r,
+    };
+    ok_json(git_tools::git_changes_by_object(&entry, p).await)
+}
+
+async fn handle_git_diff(
+    State(server): State<Server>,
+    Json(p): Json<GitDiffParams>,
+) -> axum::response::Response {
+    let entry = match resolve_local(&server, &p.repo, "git_diff") {
+        Ok(e) => e,
+        Err(r) => return *r,
+    };
+    ok_json(git_tools::git_diff(&entry, p).await)
+}
+
+async fn handle_git_show_file(
+    State(server): State<Server>,
+    Json(p): Json<GitShowFileParams>,
+) -> axum::response::Response {
+    let entry = match resolve_local(&server, &p.repo, "git_show_file") {
+        Ok(e) => e,
+        Err(r) => return *r,
+    };
+    ok_json(git_tools::git_show_file(&entry, p).await)
 }
 
 async fn handle_grep_text(
@@ -352,7 +588,7 @@ async fn handle_grep_text(
 ) -> axum::response::Response {
     let entry = match resolve_local(&server, &p.repo, "grep_text") {
         Ok(e) => e,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     // `query` — алиас для `regex`, `pattern` — буквальная подстрока
     // (см. GrepTextParams).
@@ -365,9 +601,10 @@ async fn handle_grep_text(
             )
         }
     };
-    ok_json(
+    annotated_json(
+        &entry,
         tools::grep_text(
-            entry,
+            &entry,
             regex,
             p.path_glob,
             p.language,
@@ -376,6 +613,7 @@ async fn handle_grep_text(
         )
         .await,
     )
+    .await
 }
 
 async fn handle_grep_code(
@@ -384,7 +622,7 @@ async fn handle_grep_code(
 ) -> axum::response::Response {
     let entry = match resolve_local(&server, &p.repo, "grep_code") {
         Ok(e) => e,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     // `query` — алиас для `regex`, `pattern` — буквальная подстрока
     // (см. GrepCodeParams).
@@ -397,17 +635,22 @@ async fn handle_grep_code(
             )
         }
     };
-    ok_json(
+    annotated_json(
+        &entry,
         tools::grep_code(
-            entry,
+            &entry,
             regex,
             p.path_glob,
             p.language,
             p.limit,
             p.context_lines,
+            // Узел-приёмник не знает, каким ключом звал вызывающий: свою
+            // подсказку про `pattern=` строит сторона-источник.
+            None,
         )
         .await,
     )
+    .await
 }
 
 /// Универсальный handler для extension-tools (v0.8.1).
@@ -438,7 +681,7 @@ async fn handle_extension_tool(
 
     let entry = match resolve_local(&server, &repo, &p.tool_name) {
         Ok(e) => e,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
 
     // Найти tool в snapshot — extension_tools меняется на reload, но мы
@@ -458,6 +701,7 @@ async fn handle_extension_tool(
             ));
         }
     };
+    drop(snapshot);
 
     // Репо с неоткрытой базой отвечает причиной: расширенный инструмент читает
     // базу напрямую, и паника в пуле выдала бы клиенту ошибку связи вместо
@@ -471,6 +715,17 @@ async fn handle_extension_tool(
     }
 
     let storage = entry.storage_pool();
+    // Тот же гейт, что и в штатном `call_tool`: пока надстройка репо
+    // досчитывается, extension-tool отдаёт структурированное «слой в работе»,
+    // а не неполные метаданные/термы/граф. Без него федеративный вход обходил
+    // прогрессивную готовность.
+    if let Some(value) = crate::mcp::tools::extras_building_response(storage).await {
+        let value = tools::annotate_stale_index(value, storage, None).await;
+        let body = serde_json::to_string(&value).unwrap_or_else(|e| {
+            federation_error(&p.tool_name, &server.own_ip, format!("serialize: {}", e))
+        });
+        return ok_json(body);
+    }
     let root_path: Option<&std::path::Path> = entry.root_path.as_deref();
     let language: Option<&str> = entry.language.as_deref();
     let ctx = crate::extension::ToolContext {
@@ -481,6 +736,11 @@ async fn handle_extension_tool(
     };
 
     let value = ext.execute(p.args, ctx).await;
+    // Федерация — второй вход к тем же extension-tools, и подсказка об
+    // устаревшей базе нужна здесь так же, как в штатном `call_tool`: вызывающая
+    // сторона отдаёт наш ответ клиенту как есть, ничего к нему не добавляя.
+    // Решение принимается по базе ЭТОЙ ноды — она и собрана своим сборщиком.
+    let value = crate::mcp::tools::annotate_stale_index(value, storage, None).await;
     // Сериализуем результат — он уже валидный JSON.
     let body = serde_json::to_string(&value).unwrap_or_else(|e| {
         federation_error(&p.tool_name, &server.own_ip, format!("serialize: {}", e))

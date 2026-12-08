@@ -5,18 +5,23 @@ pub mod hasher;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use rayon::prelude::*;
 use walkdir::WalkDir;
 
-use crate::parser::types::ParseResult;
-use crate::parser::ParserRegistry;
-use crate::parser::LanguageParser;
 use crate::parser::text::TextParser;
+use crate::parser::types::ParseResult;
+use crate::parser::LanguageParser;
+use crate::parser::ParserRegistry;
 use crate::storage::models::*;
 use crate::storage::Storage;
 use config::IndexConfig;
+
+fn stop_requested(stop: Option<&AtomicBool>) -> bool {
+    stop.is_some_and(|signal| signal.load(Ordering::Acquire))
+}
 
 /// Во сколько раз работа в памяти обходится дороже веса исходников папки —
 /// значение по умолчанию.
@@ -94,6 +99,10 @@ pub struct IndexResult {
     pub deleted_paths: Vec<String>,
     /// Списки переполнились и очищены: точечный пересбор недоступен, нужен полный.
     pub paths_overflow: bool,
+    /// Проход разобрал КАЖДЫЙ файл (`--force` или пустая база) и не был прерван;
+    /// только после такого прохода базу можно объявлять собранной текущей версией
+    /// данных.
+    pub full_rebuild: bool,
 }
 
 /// Потолок на списки путей в [`IndexResult`]. Смысл потолка — не копить память
@@ -161,14 +170,14 @@ pub enum ParsedFile {
         content_hash: String,
         lines_total: usize,
         content: String,
+        /// Сжатый content для `text_contents` — считается параллельно в фазе
+        /// сжатия (как у кода), чтобы поток-писатель не тратил время на zstd.
+        content_blob: Option<Vec<u8>>,
         mtime: i64,
         file_size: i64,
     },
     /// Ошибка парсинга
-    Error {
-        rel_path: String,
-        error: String,
-    },
+    Error { rel_path: String, error: String },
 }
 
 /// Что писать в `file_contents` для очередного файла.
@@ -181,6 +190,29 @@ pub enum ContentInput<'a> {
     Oversize,
     /// Содержимое не сохранять.
     None,
+}
+
+pub struct CodeWriteParams<'a> {
+    pub rel_path: &'a str,
+    pub content_hash: &'a str,
+    pub language: &'a str,
+    pub lines_total: usize,
+    pub parse_result: &'a ParseResult,
+    pub skip_delete: bool,
+    pub mtime: Option<i64>,
+    pub file_size: Option<i64>,
+    pub text_for_fts: Option<&'a str>,
+    pub content: ContentInput<'a>,
+}
+
+pub struct TextWriteParams<'a> {
+    pub rel_path: &'a str,
+    pub content_hash: &'a str,
+    pub lines_total: usize,
+    pub content: &'a str,
+    pub skip_delete: bool,
+    pub mtime: Option<i64>,
+    pub file_size: Option<i64>,
 }
 
 /// Индексатор файловой системы
@@ -233,6 +265,19 @@ impl<'a> Indexer<'a> {
         force: bool,
         collector: Option<&dyn crate::extension::ParseExtrasCollector>,
     ) -> Result<IndexResult> {
+        self.full_reindex_with_collector_and_stop(root, force, collector, None)
+    }
+
+    /// Вариант полного прохода для daemon-worker'а. Сигнал проверяется между
+    /// файлами обхода, порциями разбора и завершёнными транзакциями; открытая
+    /// транзакция никогда не обрывается.
+    pub(crate) fn full_reindex_with_collector_and_stop(
+        &mut self,
+        root: &Path,
+        force: bool,
+        collector: Option<&dyn crate::extension::ParseExtrasCollector>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<IndexResult> {
         let start = std::time::Instant::now();
         let mut result = IndexResult {
             files_scanned: 0,
@@ -245,16 +290,22 @@ impl<'a> Indexer<'a> {
             changed_paths: Vec::new(),
             deleted_paths: Vec::new(),
             paths_overflow: false,
+            full_rebuild: false,
         };
 
         // ── Этап 0: загрузка состояния БД ─────────────────────────────────────
         // Тип: path → (id, content_hash, mtime, file_size)
-        let existing_files: HashMap<String, (i64, String, Option<i64>, Option<i64>)> = self
+        let existing_files: ExistingFiles = self
             .storage
             .get_all_files()?
             .into_iter()
             .filter_map(|f| {
-                f.id.map(|id| (f.path.clone(), (id, f.content_hash.clone(), f.mtime, f.file_size)))
+                f.id.map(|id| {
+                    (
+                        f.path.clone(),
+                        (id, f.content_hash.clone(), f.mtime, f.file_size),
+                    )
+                })
             })
             .collect();
 
@@ -275,13 +326,20 @@ impl<'a> Indexer<'a> {
             );
         }
 
+        // Полный разбор — это `--force` или пустая база: только тогда в работу
+        // идёт КАЖДЫЙ файл. Условие одно на два решения: участвует ли сборщик
+        // extras и можно ли по итогам прохода объявить базу собранной текущей
+        // версией данных. Разъехавшиеся условия дали бы запись номера версии
+        // при несобранной надстройке.
+        let full_parse = force || is_fresh_db;
+
         // Сборщик extras участвует ТОЛЬКО в полном парсинге (--force или свежая
         // БД): тогда парсятся все файлы и его полный DELETE+rebuild корректен.
         // При частичном mtime-fast-path (демон с изменениями) сборщик выключаем
         // — extras-слои пересобирает index_extras как раньше (с диска). Сюда же
         // попадает продолжение прерванной загрузки: разбирается только остаток
         // файлов, и слой, собранный по нему одному, был бы неполным.
-        let collector = if force || is_fresh_db { collector } else { None };
+        let collector = if full_parse { collector } else { None };
 
         // ── Этап 1: обход дерева (без чтения содержимого) ────────────────────
         // О начале каждого тяжёлого этапа сообщаем ДО его выполнения: если
@@ -301,8 +359,14 @@ impl<'a> Indexer<'a> {
         }
         crate::logging::stage_begin("обход дерева и сверка файлов");
         let candidates_start = std::time::Instant::now();
-        let (entries, seen_paths) = self.collect_entries(root, &mut result)?;
-        let entries_to_read = self.filter_entries_by_mtime(&entries, force, &existing_files, &mut result);
+        let (entries, seen_paths, walk_cancelled) =
+            self.collect_entries(root, &mut result, stop)?;
+        if walk_cancelled {
+            result.elapsed_ms = start.elapsed().as_millis() as u64;
+            return Ok(result);
+        }
+        let entries_to_read =
+            self.filter_entries_by_mtime(&entries, force, &existing_files, &mut result);
         let candidates_dur = candidates_start.elapsed();
         tracing::info!(
             "обход дерева закончен за {} мс: просмотрено {} файлов, к чтению {}",
@@ -338,14 +402,19 @@ impl<'a> Indexer<'a> {
         let preread: Option<Vec<Candidate>> = if chunked {
             None
         } else {
-            Some(self.read_entries(
+            Some(Indexer::read_candidates(
                 &entries_to_read,
                 force,
                 &existing_files,
                 &mut result,
                 &mut metadata_updates,
+                stop,
             ))
         };
+        if stop_requested(stop) {
+            result.elapsed_ms = start.elapsed().as_millis() as u64;
+            return Ok(result);
+        }
 
         // Изменений нет — дальше все этапы отработают вхолостую и напечатают
         // по строке нулей каждый. Читать в них нечего, поэтому выходим сразу:
@@ -358,6 +427,9 @@ impl<'a> Indexer<'a> {
         if nothing_to_do && metadata_updates.is_empty() && !resume {
             let ничего_не_исчезло = !existing_files.keys().any(|p| !seen_paths.contains(p));
             if ничего_не_исчезло {
+                // Проход ничего не разбирал и не удалял; прерывать его было нечем,
+                // поэтому признак полного пересбора равен признаку полного разбора.
+                result.full_rebuild = full_parse;
                 result.elapsed_ms = start.elapsed().as_millis() as u64;
                 return Ok(result);
             }
@@ -385,6 +457,14 @@ impl<'a> Indexer<'a> {
         // должен быть виден следующему запуску.
         if bulk_mode {
             self.storage.set_bulk_in_progress(true)?;
+        }
+
+        // Отложенная сборка полнотекста (демон): ставим флаг ДО записи порций,
+        // чтобы `insert_text_file_blob` не токенизировал тексты, а
+        // `finish_bulk_load` пропустил rebuild функций/классов. Соберётся после
+        // надстройки (`Storage::build_fts_deferred`), поиск до тех пор закрыт.
+        if bulk_mode && self.config.defer_fts {
+            self.storage.set_fts_build_pending(true)?;
         }
 
         if bulk_mode && (is_fresh_db || resume) {
@@ -454,15 +534,50 @@ impl<'a> Indexer<'a> {
         // только внутри одного захода. Именно это, а не место базы, держит
         // потолок расхода — в памяти база или на диске, содержимое всё равно
         // читается и разбирается целиком.
+        let mut cancelled = false;
         match preread {
             Some(candidates) => {
-                self.process_chunk(
-                    candidates,
-                    &registry,
-                    collector,
-                    ChunkPolicy { skip_delete, existing_files: None, label: None },
-                    &mut result,
-                )?;
+                if stop.is_some() {
+                    let chunk_size = self.config.batch_size.max(1);
+                    let total = candidates.len().div_ceil(chunk_size);
+                    let mut iter = candidates.into_iter();
+                    for i in 0..total {
+                        if stop_requested(stop) {
+                            cancelled = true;
+                            break;
+                        }
+                        let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
+                        self.process_chunk(
+                            chunk,
+                            &registry,
+                            collector,
+                            ChunkPolicy {
+                                skip_delete,
+                                existing_files: None,
+                                label: if total > 1 {
+                                    Some((i + 1, total))
+                                } else {
+                                    None
+                                },
+                            },
+                            &mut result,
+                            stop,
+                        )?;
+                    }
+                } else {
+                    self.process_chunk(
+                        candidates,
+                        &registry,
+                        collector,
+                        ChunkPolicy {
+                            skip_delete,
+                            existing_files: None,
+                            label: None,
+                        },
+                        &mut result,
+                        stop,
+                    )?;
+                }
             }
             None => {
                 let chunks = chunk_by_budget(&entries_to_read, self.config.chunk_budget_bytes);
@@ -474,36 +589,158 @@ impl<'a> Indexer<'a> {
                         crate::logging::human_bytes(self.config.chunk_budget_bytes as u64)
                     );
                 }
-                for (i, chunk) in chunks.into_iter().enumerate() {
-                    let candidates = self.read_entries(
-                        chunk,
-                        force,
-                        &existing_files,
-                        &mut result,
-                        &mut metadata_updates,
-                    );
-                    self.process_chunk(
-                        candidates,
-                        &registry,
-                        collector,
-                        ChunkPolicy {
-                            skip_delete,
-                            // При продолжении прерванной загрузки пакетного
-                            // удаления не было, а часть файлов в базе уже есть:
-                            // такие чистят свои прежние строки сами.
-                            existing_files: if resume { Some(&existing_files) } else { None },
-                            label: if total > 1 { Some((i + 1, total)) } else { None },
-                        },
-                        &mut result,
-                    )?;
+                // ── Конвейер: пока порция пишется в SQLite (однопоточно),
+                //    основной поток уже читает и разбирает следующую. Раньше
+                //    стадии шли строго друг за другом, и на время записи ядра
+                //    простаивали: запись — единственная I/O-стадия, а разбор —
+                //    CPU-стадия, и они могут идти одновременно.
+                let batch_size = self.config.batch_size.max(1);
+                let max_code = self.config.max_code_file_size_bytes;
+                let worker_config = self.config.clone();
+                let storage: &mut Storage = &mut *self.storage;
+                let (write_outcome, chunk_cancelled) =
+                    std::thread::scope(|scope| -> Result<(ChunkWriteOutcome, bool)> {
+                        // Ёмкость 1: продюсер не убегает вперёд более чем на
+                        // одну порцию — память и так ограничена бюджетом, но
+                        // без ограничения канал копил бы разбор всего дерева.
+                        let (tx, rx) = std::sync::mpsc::sync_channel::<WriteJob<'_>>(1);
+                        let writer = scope.spawn(move || -> Result<ChunkWriteOutcome> {
+                            let mut acc = ChunkWriteOutcome::default();
+                            while let Ok(job) = rx.recv() {
+                                {
+                                    // `Indexer` — обёртка над `&mut Storage` и
+                                    // настройками; живёт до конца порции, чтобы
+                                    // ниже освободить заём под flush сборщика.
+                                    let indexer = Indexer {
+                                        storage: &mut *storage,
+                                        config: worker_config.clone(),
+                                    };
+                                    write_parsed_chunk(
+                                        &indexer,
+                                        job.parsed,
+                                        &job.policy,
+                                        &job.tag,
+                                        &mut acc,
+                                    )?;
+                                }
+                                if let Some(collector) = collector {
+                                    collector.flush(storage)?;
+                                }
+                            }
+                            Ok(acc)
+                        });
+
+                        let mut cancelled_here = false;
+                        'chunks: for (i, chunk) in chunks.into_iter().enumerate() {
+                            if stop_requested(stop) {
+                                cancelled_here = true;
+                                break;
+                            }
+                            let candidates = Indexer::read_candidates(
+                                chunk,
+                                force,
+                                &existing_files,
+                                &mut result,
+                                &mut metadata_updates,
+                                stop,
+                            );
+                            let candidate_chunk_size = if stop.is_some() {
+                                batch_size
+                            } else {
+                                candidates.len().max(1)
+                            };
+                            let mut candidates = candidates.into_iter();
+                            loop {
+                                if stop_requested(stop) {
+                                    cancelled_here = true;
+                                    break 'chunks;
+                                }
+                                let candidate_chunk: Vec<_> =
+                                    candidates.by_ref().take(candidate_chunk_size).collect();
+                                if candidate_chunk.is_empty() {
+                                    break;
+                                }
+                                let tag = if total > 1 {
+                                    format!("[порция {} из {}] ", i + 1, total)
+                                } else {
+                                    String::new()
+                                };
+                                let parsed = parse_candidates(
+                                    candidate_chunk,
+                                    &registry,
+                                    collector,
+                                    max_code,
+                                    stop,
+                                    &tag,
+                                );
+                                // Остановка пришла во время разбора: порцию не
+                                // пишем, как и прежний последовательный путь.
+                                if stop_requested(stop) {
+                                    cancelled_here = true;
+                                    break 'chunks;
+                                }
+                                let job = WriteJob {
+                                    parsed,
+                                    policy: ChunkPolicy {
+                                        skip_delete,
+                                        // При продолжении прерванной загрузки
+                                        // пакетного удаления не было, а часть
+                                        // файлов в базе уже есть: такие чистят
+                                        // свои прежние строки сами.
+                                        existing_files: if resume {
+                                            Some(&existing_files)
+                                        } else {
+                                            None
+                                        },
+                                        label: if total > 1 {
+                                            Some((i + 1, total))
+                                        } else {
+                                            None
+                                        },
+                                    },
+                                    tag,
+                                };
+                                // Писатель умер — его ошибку вернёт join ниже.
+                                if tx.send(job).is_err() {
+                                    break 'chunks;
+                                }
+                            }
+                        }
+                        drop(tx);
+                        let outcome = match writer.join() {
+                            Ok(res) => res?,
+                            Err(_) => anyhow::bail!("поток записи завершился паникой"),
+                        };
+                        Ok((outcome, cancelled_here))
+                    })?;
+                let write_ms = write_outcome.write_ms;
+                write_outcome.apply_to(&mut result);
+                // Учёт этапов — на основном потоке: writer писал из своего, а
+                // его thread-local раскладка до итога не доходит.
+                crate::logging::stage_add(
+                    "запись в базу",
+                    std::time::Duration::from_millis(write_ms as u64),
+                );
+                crate::logging::stage_set_detail(
+                    "запись в базу",
+                    format!(
+                        "{} записано, {} без изменений",
+                        result.files_indexed, result.files_skipped
+                    ),
+                );
+                if chunk_cancelled {
+                    cancelled = true;
                 }
             }
         }
+        cancelled |= stop_requested(stop);
 
         // Сброс остатка сырья сборщика extras и отметка «слои построены» —
         // серийно, после последней порции.
-        if let Some(collector) = collector {
-            collector.write(&mut *self.storage)?;
+        if !cancelled {
+            if let Some(collector) = collector {
+                collector.write(&mut *self.storage)?;
+            }
         }
 
         // Обновляем mtime/file_size для файлов с неизменённым содержимым.
@@ -546,8 +783,15 @@ impl<'a> Indexer<'a> {
             let idx_ms = idx_dur.as_millis();
             tracing::info!("индексы и полнотекстовый поиск готовы за {} мс", idx_ms);
             crate::logging::stage_done("индексы и полнотекстовый поиск", idx_dur);
-            // База снова согласована — отметку о незавершённой загрузке снимаем.
-            self.storage.set_bulk_in_progress(false)?;
+            // При штатном завершении база снова согласована. При остановке
+            // сохраняем отметку: следующий запуск дочитает недостающие файлы.
+            self.storage.set_bulk_in_progress(cancelled)?;
+        }
+
+        if cancelled {
+            result.full_rebuild = false;
+            result.elapsed_ms = start.elapsed().as_millis() as u64;
+            return Ok(result);
         }
 
         // ── Этап 5: удаление устаревших записей ──────────────────────────────
@@ -567,7 +811,11 @@ impl<'a> Indexer<'a> {
         let cleanup_dur = cleanup_start.elapsed();
         let cleanup_ms = cleanup_dur.as_millis();
         if result.files_deleted > 0 {
-            tracing::info!("[этап 5] удаление исчезнувших файлов: {} мс ({} файлов)", cleanup_ms, result.files_deleted);
+            tracing::info!(
+                "[этап 5] удаление исчезнувших файлов: {} мс ({} файлов)",
+                cleanup_ms,
+                result.files_deleted
+            );
             crate::logging::stage_detail(format!(
                 "{} удалено",
                 crate::logging::plural(result.files_deleted as u64, "файл", "файла", "файлов")
@@ -637,11 +885,11 @@ impl<'a> Indexer<'a> {
             );
         }
 
+        result.full_rebuild = full_parse && !cancelled;
         result.elapsed_ms = start.elapsed().as_millis() as u64;
         tracing::info!("работа с базой заняла {} мс", result.elapsed_ms);
         Ok(result)
     }
-
 
     /// Разобрать, сжать и записать одну порцию файлов.
     ///
@@ -655,6 +903,7 @@ impl<'a> Indexer<'a> {
         collector: Option<&dyn crate::extension::ParseExtrasCollector>,
         policy: ChunkPolicy<'_>,
         result: &mut IndexResult,
+        stop: Option<&AtomicBool>,
     ) -> Result<()> {
         if candidates.is_empty() {
             return Ok(());
@@ -666,285 +915,36 @@ impl<'a> Indexer<'a> {
             None => String::new(),
         };
 
-        // ── Этап 2: параллельный парсинг (CPU-bound) ─────────────────────────
-        // tree-sitter парсинг выполняется в нескольких потоках через rayon.
-        // Чтение файлов уже выполнено в read_entries — здесь только AST.
-        tracing::info!("{}разбираю {} изменившихся файлов в несколько потоков", tag, candidates.len());
-        let parse_start = std::time::Instant::now();
-        // Лимит для `file_contents` — копия в замыкание: сжатие идёт здесь же,
-        // в rayon-потоках, а не в единственном потоке-писателе (v0.47.0).
-        let max_code_size = self.config.max_code_file_size_bytes;
-        // Содержимое ПЕРЕДАЁТСЯ в разбор, а не копируется: раньше здесь стоял
-        // clone, и весь прочитанный текст жил в памяти дважды.
-        let mut parse_results: Vec<ParsedFile> = candidates
-            .into_par_iter()
-            .map(|(rel_path, content, hash, category, mtime, file_size)| {
-                match category {
-                    FileCategory::Code(language) => {
-                        // Определяем парсер по расширению файла
-                        let ext = Path::new(rel_path.as_str())
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or("")
-                            .to_lowercase();
+        let parse_results = parse_candidates(
+            candidates,
+            registry,
+            collector,
+            self.config.max_code_file_size_bytes,
+            stop,
+            &tag,
+        );
 
-                        match registry.get_parser(&ext) {
-                            Some(parser) => {
-                                match parser.parse_guarded(&content, &rel_path) {
-                                    Ok(pr) => ParsedFile::Code {
-                                        content_hash: hash,
-                                        lines_total: pr.lines_total,
-                                        parse_result: pr,
-                                        mtime,
-                                        file_size,
-                                        text_for_fts: if file_types::is_dual_indexed_language(&language) {
-                                            Some(content.clone())
-                                        } else {
-                                            None
-                                        },
-                                        language,
-                                        rel_path,
-                                        raw_content: content,
-                                        content_blob: None,
-                                    },
-                                    Err(e) => ParsedFile::Error {
-                                        rel_path,
-                                        error: e.to_string(),
-                                    },
-                                }
-                            }
-                            None => ParsedFile::Error {
-                                rel_path,
-                                error: format!("Нет парсера для расширения: {}", ext),
-                            },
-                        }
-                    }
-                    FileCategory::Text => {
-                        // Проверяем: это XML-файл выгрузки 1С?
-                        let is_xml = Path::new(rel_path.as_str())
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| e == "xml")
-                            .unwrap_or(false);
-                        if is_xml {
-                            let xml_parser = crate::parser::xml_1c::Xml1CParser;
-                            if let Ok(pr) = xml_parser.parse(&content, &rel_path) {
-                                if !pr.functions.is_empty()
-                                    || !pr.classes.is_empty()
-                                    || !pr.variables.is_empty()
-                                {
-                                    return ParsedFile::Code {
-                                        rel_path,
-                                        content_hash: hash,
-                                        language: "xml_1c".to_string(),
-                                        lines_total: pr.lines_total,
-                                        parse_result: pr,
-                                        mtime,
-                                        file_size,
-                                        text_for_fts: None,
-                                        raw_content: content,
-                                        content_blob: None,
-                                    };
-                                }
-                            }
-                        }
-                        // Fallback: текстовая индексация
-                        let text_result = TextParser::parse(&content);
-                        ParsedFile::Text {
-                            rel_path,
-                            content_hash: hash,
-                            lines_total: text_result.lines_total,
-                            content: text_result.content,
-                            mtime,
-                            file_size,
-                        }
-                    }
-                    FileCategory::Binary => unreachable!("бинарные файлы не должны попасть сюда"),
-                }
-            })
-            .collect();
-        let parse_dur = parse_start.elapsed();
-        tracing::info!("{}разбор закончен за {} мс ({} файлов)", tag, parse_dur.as_millis(), parse_results.len());
-        crate::logging::stage_detail(format!(
-            "{} разобрано",
-            crate::logging::plural(parse_results.len() as u64, "файл", "файла", "файлов")
-        ));
-        crate::logging::stage_done("разбор файлов", parse_dur);
-
-        // ── Этап 2b: сбор extras-сырья (bsl-indexer) ─────────────────────────
-        // Пока parse_results ещё горячие в RAM — параллельно отдаём каждый
-        // файл сборщику расширения (обращения к объектам, комментарии, XML).
-        // Диск не перечитывается. Для универсальной сборки collector = None →
-        // проход пропускается, накладных расходов ноль.
-        if let Some(collector) = collector {
-            use crate::extension::ParsedFileCtx;
-            parse_results.par_iter().for_each(|pf| match pf {
-                ParsedFile::Code { rel_path, language, parse_result, raw_content, .. } => {
-                    collector.on_parsed(ParsedFileCtx {
-                        rel_path,
-                        language,
-                        content: raw_content,
-                        parse_result: Some(parse_result),
-                    });
-                }
-                ParsedFile::Text { rel_path, content, .. } => {
-                    collector.on_parsed(ParsedFileCtx {
-                        rel_path,
-                        language: "text",
-                        content,
-                        parse_result: None,
-                    });
-                }
-                ParsedFile::Error { .. } => {}
-            });
+        if stop_requested(stop) {
+            return Ok(());
         }
 
-        // ── Этап 2c: параллельное сжатие content (v0.47.0) ───────────────────
-        // Раньше zstd вызывался в фазе записи, то есть в единственном потоке-
-        // писателе: на боевом PHP-сайте (151 тыс. файлов) это 37 с из 65 с
-        // записи. Здесь то же сжатие раскладывается на все ядра rayon, а
-        // исходная строка сразу освобождается — пик RAM не растёт.
-        // Сборщику extras (фаза 2b) сырой content уже отдан.
-        let compress_start = std::time::Instant::now();
-        // Компрессор создаётся ОДИН раз на поток (`for_each_init`), а не на файл:
-        // при 151 тыс. мелких файлов инициализация zstd-контекста на каждый вызов
-        // стоила дороже самого сжатия. `clear()` без `shrink_to_fit()` — намеренно:
-        // возврат буфера аллокатору на каждой итерации сериализует потоки.
-        parse_results.par_iter_mut().for_each_init(
-            || zstd::bulk::Compressor::new(Storage::FILE_CONTENTS_ZSTD_LEVEL).ok(),
-            |compressor, pf| {
-                if let ParsedFile::Code { raw_content, content_blob, .. } = pf {
-                    *content_blob = if raw_content.len() > max_code_size {
-                        None
-                    } else {
-                        match compressor {
-                            Some(c) => c.compress(raw_content.as_bytes()).ok(),
-                            None => Storage::compress_content(raw_content).ok(),
-                        }
-                    };
-                    raw_content.clear();
-                    raw_content.shrink_to_fit();
-                }
-            },
+        let mut outcome = ChunkWriteOutcome::default();
+        write_parsed_chunk(&*self, parse_results, &policy, &tag, &mut outcome)?;
+        let write_ms = outcome.write_ms;
+        outcome.apply_to(result);
+        // Учёт этапа ведёт вызывающий поток (тот же, что пишет): в конвейере
+        // это делается один раз после остановки писателя.
+        crate::logging::stage_add(
+            "запись в базу",
+            std::time::Duration::from_millis(write_ms as u64),
         );
-        let compress_dur = compress_start.elapsed();
-        tracing::info!("{}содержимое файлов сжато за {} мс", tag, compress_dur.as_millis());
-        crate::logging::stage_done("сжатие содержимого", compress_dur);
-
-        // ── Этап 3: последовательная запись в SQLite ──────────────────────────
-        // SQLite не поддерживает параллельную запись — пишем из основного потока.
-        tracing::info!("{}записываю разобранное в базу", tag);
-        let write_start = std::time::Instant::now();
-        let batch_size = self.config.batch_size;
-        let mut batch_count = 0usize;
-        let indexed_before = result.files_indexed;
-
-        // Открываем первую транзакцию перед началом цикла
-        self.storage.begin_batch()?;
-
-        // Прогресс — по времени, а не по размеру транзакции: шаг в файлах на
-        // лёгких файлах сыплет строками, на тяжёлых молчит минутами, а на
-        // репозитории меньше batch_size файлов не печатает ничего.
-        let mut progress = crate::logging::Heartbeat::every_secs(5);
-        for parsed in &parse_results {
-            let total_processed = result.files_indexed + result.errors.len();
-            if total_processed > 0 && progress.due() {
-                tracing::info!(
-                    "{}записано в базу {} из {} изменившихся файлов",
-                    tag,
-                    result.files_indexed - indexed_before,
-                    parse_results.len()
-                );
-            }
-
-            match parsed {
-                ParsedFile::Code {
-                    rel_path,
-                    content_hash,
-                    language,
-                    lines_total,
-                    parse_result,
-                    mtime,
-                    file_size,
-                    text_for_fts,
-                    content_blob,
-                    raw_content: _,
-                } => {
-                    match self.write_code_to_db(
-                        rel_path,
-                        content_hash,
-                        language,
-                        *lines_total,
-                        parse_result,
-                        policy.skip_delete_for(rel_path),
-                        Some(*mtime),
-                        Some(*file_size),
-                        text_for_fts.as_deref(),
-                        match content_blob {
-                            Some(b) => ContentInput::Blob(b),
-                            None => ContentInput::Oversize,
-                        },
-                    ) {
-                        Ok(_) => {
-                            result.files_indexed += 1;
-                            result.note_changed(rel_path);
-                            batch_count += 1;
-                        }
-                        Err(e) => {
-                            result.errors.push((rel_path.clone(), e.to_string()));
-                        }
-                    }
-                }
-                ParsedFile::Text {
-                    rel_path,
-                    content_hash,
-                    lines_total,
-                    content,
-                    mtime,
-                    file_size,
-                } => {
-                    match self.write_text_to_db(rel_path, content_hash, *lines_total, content, policy.skip_delete_for(rel_path), Some(*mtime), Some(*file_size)) {
-                        Ok(_) => {
-                            result.files_indexed += 1;
-                            result.note_changed(rel_path);
-                            batch_count += 1;
-                        }
-                        Err(e) => {
-                            result.errors.push((rel_path.clone(), e.to_string()));
-                        }
-                    }
-                }
-                ParsedFile::Error { rel_path, error } => {
-                    result.errors.push((rel_path.clone(), error.clone()));
-                }
-            }
-
-            // Коммитим накопленный батч и открываем новую транзакцию
-            if batch_count >= batch_size {
-                self.storage.commit_batch()?;
-                self.storage.begin_batch()?;
-                batch_count = 0;
-            }
-        }
-
-        // Коммитим оставшиеся записи последнего неполного батча
-        self.storage.commit_batch()?;
-        let write_dur = write_start.elapsed();
-        tracing::info!(
-            "{}запись в базу закончена за {} мс ({} файлов)",
-            tag,
-            write_dur.as_millis(),
-            result.files_indexed - indexed_before
+        crate::logging::stage_set_detail(
+            "запись в базу",
+            format!(
+                "{} записано, {} без изменений",
+                result.files_indexed, result.files_skipped
+            ),
         );
-        crate::logging::stage_detail(format!(
-            "{} записано, {} без изменений",
-            result.files_indexed, result.files_skipped
-        ));
-        crate::logging::stage_done("запись в базу", write_dur);
-
-        // Разобранное больше не нужно: освобождаем до возврата, чтобы следующая
-        // порция начинала с чистой памяти.
-        drop(parse_results);
 
         // Сырьё сборщика extras сбрасывается сразу за порцией — иначе оно
         // копилось бы по всему дереву и деление на порции не удержало бы расход.
@@ -960,22 +960,36 @@ impl<'a> Indexer<'a> {
     /// `Blob` — content уже сжат в фазе параллельного парсинга (v0.47.0),
     /// `Oversize` — файл крупнее `config.max_code_file_size_bytes`,
     /// `None` — не сохранять содержимое (тесты и места, где content недоступен).
-    pub fn write_code_to_db(
+    ///
+    /// Одиночный путь: строки символов пишутся сразу (накопитель сбрасывается
+    /// на выходе). Массовый путь использует [`Self::write_code_to_db_accum`] и
+    /// копит строки разных файлов до порога — см. [`crate::storage::WriteAccum`].
+    pub fn write_code_to_db(&self, params: CodeWriteParams<'_>) -> Result<()> {
+        let mut accum = crate::storage::WriteAccum::default();
+        self.write_code_to_db_accum(params, &mut accum)?;
+        accum.flush(self.storage)
+    }
+
+    /// То же, что [`Self::write_code_to_db`], но строки символов (функции,
+    /// классы, импорты, вызовы, переменные) кладутся в общий накопитель.
+    /// Содержимое и текстовые записи пишутся сразу, как и раньше.
+    pub fn write_code_to_db_accum(
         &self,
-        rel_path: &str,
-        content_hash: &str,
-        language: &str,
-        lines_total: usize,
-        parse_result: &ParseResult,
-        skip_delete: bool,
-        mtime: Option<i64>,
-        file_size: Option<i64>,
-        // Для языков с двойной индексацией (html в v0.7.1) — raw-content,
-        // который дополнительно записывается в text_files. Для остальных — None.
-        text_for_fts: Option<&str>,
-        // Phase 2: content для записи в `file_contents` (см. `ContentInput`).
-        content: ContentInput<'_>,
+        params: CodeWriteParams<'_>,
+        accum: &mut crate::storage::WriteAccum,
     ) -> Result<()> {
+        let CodeWriteParams {
+            rel_path,
+            content_hash,
+            language,
+            lines_total,
+            parse_result,
+            skip_delete,
+            mtime,
+            file_size,
+            text_for_fts,
+            content,
+        } = params;
         // Сохраняем запись о файле
         let file_record = FileRecord {
             id: None,
@@ -983,8 +997,8 @@ impl<'a> Indexer<'a> {
             content_hash: content_hash.to_string(),
             language: language.to_string(),
             lines_total,
-            indexed_at: chrono::Utc::now()
-                .format("%Y-%m-%d %H:%M:%S")
+            indexed_at: jiff::Timestamp::now()
+                .strftime("%Y-%m-%d %H:%M:%S")
                 .to_string(),
             mtime,
             file_size,
@@ -1006,13 +1020,15 @@ impl<'a> Indexer<'a> {
             }
         }
 
-        // Конвертируем и сохраняем функции
+        // Конвертируем и складываем функции в накопитель
         let functions: Vec<FunctionRecord> = parse_result
             .functions
             .iter()
             .map(|f| FunctionRecord {
                 id: None,
                 file_id,
+                // Путь заполняет MCP-слой при выдаче (issue #23).
+                path: None,
                 name: f.name.clone(),
                 qualified_name: f.qualified_name.clone(),
                 line_start: f.line_start,
@@ -1028,7 +1044,9 @@ impl<'a> Indexer<'a> {
                 override_target: f.override_target.clone(),
             })
             .collect();
-        self.storage.insert_functions(&functions)?;
+        for record in functions {
+            accum.push_function(self.storage, record)?;
+        }
 
         // Конвертируем и сохраняем классы
         let classes: Vec<ClassRecord> = parse_result
@@ -1037,6 +1055,7 @@ impl<'a> Indexer<'a> {
             .map(|c| ClassRecord {
                 id: None,
                 file_id,
+                path: None,
                 name: c.name.clone(),
                 line_start: c.line_start,
                 line_end: c.line_end,
@@ -1046,7 +1065,9 @@ impl<'a> Indexer<'a> {
                 node_hash: c.node_hash.clone(),
             })
             .collect();
-        self.storage.insert_classes(&classes)?;
+        for record in classes {
+            accum.push_class(self.storage, record)?;
+        }
 
         // Конвертируем и сохраняем импорты
         let imports: Vec<ImportRecord> = parse_result
@@ -1062,7 +1083,9 @@ impl<'a> Indexer<'a> {
                 kind: i.kind.clone(),
             })
             .collect();
-        self.storage.insert_imports(&imports)?;
+        for record in imports {
+            accum.push_import(self.storage, record)?;
+        }
 
         // Конвертируем и сохраняем вызовы функций
         let calls: Vec<CallRecord> = parse_result
@@ -1076,7 +1099,9 @@ impl<'a> Indexer<'a> {
                 line: c.line,
             })
             .collect();
-        self.storage.insert_calls(&calls)?;
+        for record in calls {
+            accum.push_call(self.storage, record)?;
+        }
 
         // Конвертируем и сохраняем переменные
         let variables: Vec<VariableRecord> = parse_result
@@ -1090,7 +1115,9 @@ impl<'a> Indexer<'a> {
                 line: v.line,
             })
             .collect();
-        self.storage.insert_variables(&variables)?;
+        for record in variables {
+            accum.push_variable(self.storage, record)?;
+        }
 
         // Двойная индексация: для html (и других языков из is_dual_indexed_language)
         // дополнительно сохраняем сырой контент в text_files, чтобы продолжали
@@ -1100,12 +1127,16 @@ impl<'a> Indexer<'a> {
         // таблицы (v0.47.0; до этого один и тот же текст жался дважды).
         if let Some(fts_text) = text_for_fts {
             match content {
-                ContentInput::Blob(b) => self.storage.insert_text_file_blob(file_id, b, fts_text)?,
-                _ => self.storage.insert_text_file(&crate::storage::models::TextFileRecord {
-                    id: None,
-                    file_id,
-                    content: fts_text.to_string(),
-                })?,
+                ContentInput::Blob(b) => {
+                    self.storage.insert_text_file_blob(file_id, b, fts_text)?
+                }
+                _ => self
+                    .storage
+                    .insert_text_file(&crate::storage::models::TextFileRecord {
+                        id: None,
+                        file_id,
+                        content: fts_text.to_string(),
+                    })?,
             }
         }
 
@@ -1126,24 +1157,24 @@ impl<'a> Indexer<'a> {
     }
 
     /// Записать текстовый файл в БД: метаданные + полное содержимое для FTS
-    pub fn write_text_to_db(
-        &self,
-        rel_path: &str,
-        content_hash: &str,
-        lines_total: usize,
-        content: &str,
-        skip_delete: bool,
-        mtime: Option<i64>,
-        file_size: Option<i64>,
-    ) -> Result<()> {
+    pub fn write_text_to_db(&self, params: TextWriteParams<'_>) -> Result<()> {
+        let TextWriteParams {
+            rel_path,
+            content_hash,
+            lines_total,
+            content,
+            skip_delete,
+            mtime,
+            file_size,
+        } = params;
         let file_record = FileRecord {
             id: None,
             path: rel_path.to_string(),
             content_hash: content_hash.to_string(),
             language: "text".to_string(),
             lines_total,
-            indexed_at: chrono::Utc::now()
-                .format("%Y-%m-%d %H:%M:%S")
+            indexed_at: jiff::Timestamp::now()
+                .strftime("%Y-%m-%d %H:%M:%S")
                 .to_string(),
             mtime,
             file_size,
@@ -1165,6 +1196,46 @@ impl<'a> Indexer<'a> {
         Ok(())
     }
 
+    /// То же, что [`Self::write_text_to_db`], но content УЖЕ сжат (blob из
+    /// фазы параллельного сжатия): поток-писатель не тратит время на zstd,
+    /// для contentless-указателя передаётся сырой текст.
+    pub fn write_text_to_db_blob(
+        &self,
+        params: TextWriteParams<'_>,
+        content_blob: &[u8],
+    ) -> Result<()> {
+        let TextWriteParams {
+            rel_path,
+            content_hash,
+            lines_total,
+            content,
+            skip_delete,
+            mtime,
+            file_size,
+        } = params;
+        let file_record = FileRecord {
+            id: None,
+            path: rel_path.to_string(),
+            content_hash: content_hash.to_string(),
+            language: "text".to_string(),
+            lines_total,
+            indexed_at: jiff::Timestamp::now()
+                .strftime("%Y-%m-%d %H:%M:%S")
+                .to_string(),
+            mtime,
+            file_size,
+        };
+        let file_id = self.storage.upsert_file(&file_record)?;
+
+        if !skip_delete {
+            self.storage.delete_text_file_by_file(file_id)?;
+        }
+
+        self.storage
+            .insert_text_file_blob(file_id, content_blob, content)?;
+        Ok(())
+    }
+
     /// Первый проход: обойти директорию, собрать список файлов для индексации.
     ///
     /// Трёхфазный сбор:
@@ -1179,13 +1250,14 @@ impl<'a> Indexer<'a> {
     /// Первый проход: обойти директорию и собрать список файлов — пути,
     /// категорию, время изменения и размер. Содержимое НЕ читается.
     ///
-    /// Возвращает (entries, seen_paths). seen_paths используется для очистки
-    /// удалённых файлов без повторного обхода дерева.
+    /// Возвращает (entries, seen_paths, cancelled). seen_paths используется для
+    /// очистки удалённых файлов без повторного обхода дерева.
     fn collect_entries(
         &self,
         root: &Path,
         result: &mut IndexResult,
-    ) -> Result<(Vec<FileEntry>, HashSet<String>)> {
+        stop: Option<&AtomicBool>,
+    ) -> Result<(Vec<FileEntry>, HashSet<String>, bool)> {
         let config_for_filter = self.config.clone();
         let file_matcher = self.config.build_file_exclude_matcher();
 
@@ -1201,7 +1273,12 @@ impl<'a> Indexer<'a> {
         let mut entries: Vec<FileEntry> = Vec::new();
         let mut seen_paths: HashSet<String> = HashSet::new();
 
+        let mut cancelled = false;
         for entry in walker.filter_map(|e| e.ok()) {
+            if stop_requested(stop) {
+                cancelled = true;
+                break;
+            }
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -1220,12 +1297,11 @@ impl<'a> Indexer<'a> {
                 }
             }
 
-            let category =
-                file_types::categorize_file_in_repo(
-                    path,
-                    self.config.repo_language.as_deref(),
-                    &self.config.extra_text_extensions,
-                );
+            let category = file_types::categorize_file_in_repo(
+                path,
+                self.config.repo_language.as_deref(),
+                &self.config.extra_text_extensions,
+            );
 
             if matches!(category, FileCategory::Binary) {
                 continue;
@@ -1234,6 +1310,12 @@ impl<'a> Indexer<'a> {
             // Получаем метаданные для всех файлов
             let meta = entry.metadata().ok();
 
+            let rel_path = path
+                .strip_prefix(root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+
             // Лимит размера — только для текстовых файлов, код индексируем всегда.
             // Исключение — файлы выгрузки 1С, по которым реально ищут: оглавление
             // конфигурации, права ролей, структура формы. В крупных конфигурациях
@@ -1241,30 +1323,28 @@ impl<'a> Indexer<'a> {
             // Rights.xml до 5 МБ) и молча выпадали из индекса целиком. Макеты печатных
             // форм (Template.xml, до 78 МБ) и служебная опись выгрузки под исключение НЕ
             // подпадают: искать по ним нечего, а места занимают больше всего.
-            if !matches!(category, FileCategory::Code(_))
-                && !file_types::is_size_exempt(path)
-            {
-                if let Some(ref m) = meta {
-                    if m.len() as usize > self.config.max_file_size {
-                        result.files_not_indexable += 1;
-                        continue;
-                    }
+            //
+            // Правило вынесено в `file_types::size_allowed` — то же самое применяет
+            // путь слежения за файлами (`daemon_core::worker::apply_event`).
+            if let Some(ref m) = meta {
+                if !file_types::size_allowed(path, &category, m.len(), self.config.max_file_size) {
+                    result.files_not_indexable += 1;
+                    // На диске файл есть, он просто не индексируется — в список
+                    // виденных путь всё равно заносим. Иначе этап уборки считает
+                    // файл исчезнувшим и удаляет его запись при каждом запуске.
+                    seen_paths.insert(rel_path);
+                    continue;
                 }
             }
 
             // mtime и file_size для быстрой проверки изменений
-            let mtime = meta.as_ref()
+            let mtime = meta
+                .as_ref()
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             let file_size_val = meta.as_ref().map(|m| m.len() as i64).unwrap_or(0);
-
-            let rel_path = path
-                .strip_prefix(root)
-                .unwrap_or(path)
-                .to_string_lossy()
-                .replace('\\', "/");
 
             result.files_scanned += 1;
             seen_paths.insert(rel_path.clone());
@@ -1277,7 +1357,7 @@ impl<'a> Indexer<'a> {
             });
         }
 
-        Ok((entries, seen_paths))
+        Ok((entries, seen_paths, cancelled))
     }
 
     /// Быстрая фильтрация по времени изменения и размеру — без чтения файлов.
@@ -1286,7 +1366,7 @@ impl<'a> Indexer<'a> {
         &self,
         entries: &'e [FileEntry],
         force: bool,
-        existing_files: &HashMap<String, (i64, String, Option<i64>, Option<i64>)>,
+        existing_files: &ExistingFiles,
         result: &mut IndexResult,
     ) -> Vec<&'e FileEntry> {
         if force {
@@ -1313,18 +1393,25 @@ impl<'a> Indexer<'a> {
     ///
     /// Возвращает кандидатов на индексацию; файлы с прежним содержимым уходят в
     /// `metadata_updates` — им нужно обновить только время и размер.
-    fn read_entries(
-        &self,
+    ///
+    /// Ассоциированная функция (без `&self`): в конвейере записи `self` уже
+    /// разобран на поля, и основной поток читает следующую порцию, пока
+    /// писатель работает с предыдущей.
+    fn read_candidates(
         entries: &[&FileEntry],
         force: bool,
-        existing_files: &HashMap<String, (i64, String, Option<i64>, Option<i64>)>,
+        existing_files: &ExistingFiles,
         result: &mut IndexResult,
         metadata_updates: &mut Vec<(String, i64, i64)>,
+        stop: Option<&AtomicBool>,
     ) -> Vec<Candidate> {
         let read_results: Vec<_> = entries
             .par_iter()
-            .map(|entry| {
-                match hasher::file_hash(&entry.abs_path) {
+            .filter_map(|entry| {
+                if stop_requested(stop) {
+                    return None;
+                }
+                Some(match hasher::file_hash(&entry.abs_path) {
                     Ok((content, hash, is_binary)) => {
                         // Двоичный контент под видом code-файла (EDT-защищённые
                         // модули поставщика — .bsl с двоичным образом) переводим
@@ -1334,10 +1421,17 @@ impl<'a> Indexer<'a> {
                         } else {
                             entry.category.clone()
                         };
-                        Ok((entry.rel_path.clone(), content, hash, category, entry.mtime, entry.file_size))
+                        Ok((
+                            entry.rel_path.clone(),
+                            content,
+                            hash,
+                            category,
+                            entry.mtime,
+                            entry.file_size,
+                        ))
                     }
                     Err(e) => Err((entry.rel_path.clone(), e.to_string())),
-                }
+                })
             })
             .collect();
 
@@ -1387,6 +1481,10 @@ struct FileEntry {
 /// Кандидат на индексацию: путь, содержимое, хеш, категория, время и размер.
 type Candidate = (String, String, String, FileCategory, i64, i64);
 
+/// Снимок уже индексированного файла: id, hash, mtime и размер.
+type ExistingFile = (i64, String, Option<i64>, Option<i64>);
+type ExistingFiles = HashMap<String, ExistingFile>;
+
 /// Как порция пишется в базу — решения, принятые один раз на весь проход.
 struct ChunkPolicy<'p> {
     /// Пропускать построчное удаление прежних строк файла: в пакетном режиме
@@ -1395,7 +1493,7 @@ struct ChunkPolicy<'p> {
     /// Файлы, которые в базе уже есть. Задаётся только при продолжении
     /// прерванной загрузки: пакетного удаления там не было, поэтому те немногие
     /// файлы, что успели записаться до обрыва, чистят свои строки сами.
-    existing_files: Option<&'p HashMap<String, (i64, String, Option<i64>, Option<i64>)>>,
+    existing_files: Option<&'p ExistingFiles>,
     /// Номер порции и общее их число — только для журнала.
     label: Option<(usize, usize)>,
 }
@@ -1439,6 +1537,503 @@ fn chunk_by_budget<'e>(entries: &'e [&'e FileEntry], budget: usize) -> Vec<&'e [
         chunks.push(&entries[start..]);
     }
     chunks
+}
+
+/// Разобрать и сжать порцию кандидатов (CPU-bound, rayon).
+///
+/// Вынесено из [`Indexer::process_chunk`], чтобы конвейер записи мог звать
+/// разбор из основного потока, пока порция предыдущего разбора пишется в
+/// отдельном потоке (см. ветку порционного разбора в
+/// `full_reindex_with_collector_and_stop`).
+fn parse_candidates(
+    candidates: Vec<Candidate>,
+    registry: &ParserRegistry,
+    collector: Option<&dyn crate::extension::ParseExtrasCollector>,
+    max_code_file_size_bytes: usize,
+    stop: Option<&AtomicBool>,
+    tag: &str,
+) -> Vec<ParsedFile> {
+    // ── Этап 2: параллельный парсинг (CPU-bound) ─────────────────────────
+    // tree-sitter парсинг выполняется в нескольких потоках через rayon.
+    // Чтение файлов уже выполнено в read_entries — здесь только AST.
+    tracing::info!(
+        "{}разбираю {} изменившихся файлов в несколько потоков",
+        tag,
+        candidates.len()
+    );
+    let parse_start = std::time::Instant::now();
+    // Лимит для `file_contents` — копия в замыкание: сжатие идёт здесь же,
+    // в rayon-потоках, а не в единственном потоке-писателе (v0.47.0).
+    let max_code_size = max_code_file_size_bytes;
+    // Содержимое ПЕРЕДАЁТСЯ в разбор, а не копируется: раньше здесь стоял
+    // clone, и весь прочитанный текст жил в памяти дважды.
+    let mut parse_results: Vec<ParsedFile> = candidates
+        .into_par_iter()
+        .filter_map(|(rel_path, content, hash, category, mtime, file_size)| {
+            if stop_requested(stop) {
+                return None;
+            }
+            Some(match category {
+                FileCategory::Code(language) => {
+                    // Определяем парсер по расширению файла
+                    let ext = Path::new(rel_path.as_str())
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+
+                    match registry.get_parser(&ext) {
+                        Some(parser) => match parser.parse_guarded(&content, &rel_path) {
+                            Ok(pr) => ParsedFile::Code {
+                                content_hash: hash,
+                                lines_total: pr.lines_total,
+                                parse_result: pr,
+                                mtime,
+                                file_size,
+                                text_for_fts: if file_types::is_dual_indexed_language(&language) {
+                                    Some(content.clone())
+                                } else {
+                                    None
+                                },
+                                language,
+                                rel_path,
+                                raw_content: content,
+                                content_blob: None,
+                            },
+                            Err(e) => ParsedFile::Error {
+                                rel_path,
+                                error: e.to_string(),
+                            },
+                        },
+                        None => ParsedFile::Error {
+                            rel_path,
+                            error: format!("Нет парсера для расширения: {}", ext),
+                        },
+                    }
+                }
+                FileCategory::Text => {
+                    // Проверяем: это XML-файл выгрузки 1С?
+                    let is_xml = Path::new(rel_path.as_str())
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e == "xml")
+                        .unwrap_or(false);
+                    if is_xml {
+                        let xml_parser = crate::parser::xml_1c::Xml1CParser;
+                        if let Ok(pr) = xml_parser.parse(&content, &rel_path) {
+                            if !pr.functions.is_empty()
+                                || !pr.classes.is_empty()
+                                || !pr.variables.is_empty()
+                            {
+                                return Some(ParsedFile::Code {
+                                    rel_path,
+                                    content_hash: hash,
+                                    language: "xml_1c".to_string(),
+                                    lines_total: pr.lines_total,
+                                    parse_result: pr,
+                                    mtime,
+                                    file_size,
+                                    text_for_fts: None,
+                                    raw_content: content,
+                                    content_blob: None,
+                                });
+                            }
+                        }
+                    }
+                    // Fallback: текстовая индексация
+                    let text_result = TextParser::parse(&content);
+                    ParsedFile::Text {
+                        rel_path,
+                        content_hash: hash,
+                        lines_total: text_result.lines_total,
+                        content: text_result.content,
+                        content_blob: None,
+                        mtime,
+                        file_size,
+                    }
+                }
+                FileCategory::Binary => unreachable!("бинарные файлы не должны попасть сюда"),
+            })
+        })
+        .collect();
+    let parse_dur = parse_start.elapsed();
+    tracing::info!(
+        "{}разбор закончен за {} мс ({} файлов)",
+        tag,
+        parse_dur.as_millis(),
+        parse_results.len()
+    );
+    crate::logging::stage_detail(format!(
+        "{} разобрано",
+        crate::logging::plural(parse_results.len() as u64, "файл", "файла", "файлов")
+    ));
+    crate::logging::stage_done("разбор файлов", parse_dur);
+
+    if stop_requested(stop) {
+        return parse_results;
+    }
+
+    // ── Этап 2b: сбор extras-сырья (bsl-indexer) ─────────────────────────
+    // Пока parse_results ещё горячие в RAM — параллельно отдаём каждый
+    // файл сборщику расширения (обращения к объектам, комментарии, XML).
+    // Диск не перечитывается. Для универсальной сборки collector = None →
+    // проход пропускается, накладных расходов ноль.
+    if let Some(collector) = collector {
+        use crate::extension::ParsedFileCtx;
+        parse_results.par_iter().for_each(|pf| match pf {
+            ParsedFile::Code {
+                rel_path,
+                language,
+                parse_result,
+                raw_content,
+                ..
+            } => {
+                collector.on_parsed(ParsedFileCtx {
+                    rel_path,
+                    language,
+                    content: raw_content,
+                    parse_result: Some(parse_result),
+                });
+            }
+            ParsedFile::Text {
+                rel_path, content, ..
+            } => {
+                collector.on_parsed(ParsedFileCtx {
+                    rel_path,
+                    language: "text",
+                    content,
+                    parse_result: None,
+                });
+            }
+            ParsedFile::Error { .. } => {}
+        });
+    }
+
+    // ── Этап 2c: параллельное сжатие content (v0.47.0) ───────────────────
+    // Раньше zstd вызывался в фазе записи, то есть в единственном потоке-
+    // писателе: на боевом PHP-сайте (151 тыс. файлов) это 37 с из 65 с
+    // записи. Здесь то же сжатие раскладывается на все ядра rayon, а
+    // исходная строка сразу освобождается — пик RAM не растёт.
+    // Сборщику extras (фаза 2b) сырой content уже отдан.
+    let compress_start = std::time::Instant::now();
+    // Компрессор создаётся ОДИН раз на поток (`for_each_init`), а не на файл:
+    // при 151 тыс. мелких файлов инициализация zstd-контекста на каждый вызов
+    // стоила дороже самого сжатия. `clear()` без `shrink_to_fit()` — намеренно:
+    // возврат буфера аллокатору на каждой итерации сериализует потоки.
+    parse_results.par_iter_mut().for_each_init(
+        || zstd::bulk::Compressor::new(Storage::FILE_CONTENTS_ZSTD_LEVEL).ok(),
+        |compressor, pf| {
+            match pf {
+                ParsedFile::Code {
+                    raw_content,
+                    content_blob,
+                    ..
+                } => {
+                    *content_blob = if raw_content.len() > max_code_size {
+                        None
+                    } else {
+                        match compressor {
+                            Some(c) => c.compress(raw_content.as_bytes()).ok(),
+                            None => Storage::compress_content(raw_content).ok(),
+                        }
+                    };
+                    raw_content.clear();
+                    raw_content.shrink_to_fit();
+                }
+                // Текст сжимается здесь же: поток-писатель и так занят
+                // FTS-токенизацией, а zstd раскладывается на все ядра.
+                ParsedFile::Text {
+                    content,
+                    content_blob,
+                    ..
+                } => {
+                    *content_blob = match compressor {
+                        Some(c) => c.compress(content.as_bytes()).ok(),
+                        None => Storage::compress_content(content).ok(),
+                    };
+                }
+                ParsedFile::Error { .. } => {}
+            }
+        },
+    );
+    let compress_dur = compress_start.elapsed();
+    tracing::info!(
+        "{}содержимое файлов сжато за {} мс",
+        tag,
+        compress_dur.as_millis()
+    );
+    crate::logging::stage_done("сжатие содержимого", compress_dur);
+
+    parse_results
+}
+
+/// Что поток-писатель накопил за обработанные порции.
+///
+/// Пока он пишет, основной поток продолжает читать и разбирать следующую
+/// порцию и не может отдавать ему `&mut IndexResult`. Поэтому итоги копятся
+/// здесь и вливаются в общий результат один раз, после остановки конвейера.
+#[derive(Default)]
+struct ChunkWriteOutcome {
+    files_indexed: usize,
+    errors: Vec<(String, String)>,
+    changed_paths: Vec<String>,
+    paths_overflow: bool,
+    /// Суммарное время порций в писателе. Копится здесь, потому что учёт
+    /// этапов в `logging` — thread-local: из потока-писателя он не виден
+    /// основному, и без этого поля этап «запись в базу» пропадал из итоговой
+    /// раскладки (а его время уходило в «прочее»).
+    write_ms: u128,
+}
+
+impl ChunkWriteOutcome {
+    /// Запомнить записанный файл — с тем же потолком, что у [`IndexResult`].
+    fn note_changed(&mut self, rel_path: &str) {
+        if self.paths_overflow {
+            return;
+        }
+        if self.changed_paths.len() >= PATHS_CAP {
+            self.paths_overflow = true;
+            self.changed_paths.clear();
+            return;
+        }
+        self.changed_paths.push(rel_path.to_string());
+    }
+
+    /// Влить накопленное в общий результат прохода.
+    fn apply_to(self, result: &mut IndexResult) {
+        result.files_indexed += self.files_indexed;
+        result.errors.extend(self.errors);
+        if self.paths_overflow {
+            result.paths_overflow = true;
+            result.changed_paths.clear();
+            result.deleted_paths.clear();
+        } else {
+            for path in &self.changed_paths {
+                result.note_changed(path);
+            }
+        }
+    }
+}
+
+/// Одна порция разобранного, отправленная в поток-писатель.
+struct WriteJob<'p> {
+    parsed: Vec<ParsedFile>,
+    policy: ChunkPolicy<'p>,
+    /// Пометка порции для журнала (`[порция N из M]`).
+    tag: String,
+}
+
+/// Записать один файл под `SAVEPOINT`: ошибка внутри не должна оставить в
+/// батче половину его строк (`upsert_file` прошёл, символы — нет). Накопленные
+/// в [`crate::storage::WriteAccum`] строки откатывает вызывающий — по
+/// [`crate::storage::WriteAccumCheckpoint`].
+fn with_file_savepoint<T>(
+    storage: &crate::storage::Storage,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    storage.conn().execute_batch("SAVEPOINT write_file")?;
+    match f() {
+        Ok(value) => {
+            storage.conn().execute_batch("RELEASE write_file")?;
+            Ok(value)
+        }
+        Err(e) => {
+            // Снятие точки важнее собственной ошибки отката: исходная причина
+            // уходит наверх, откат лишь логируется.
+            if let Err(rb) = storage
+                .conn()
+                .execute_batch("ROLLBACK TO write_file; RELEASE write_file")
+            {
+                tracing::warn!("откат savepoint файла не удался: {}", rb);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Записать разобранную порцию в SQLite (I/O-bound, один поток).
+///
+/// SQLite не поддерживает параллельную запись, поэтому порции пишутся строго
+/// по одной — но в отдельном потоке, пока основной разбирает следующую.
+fn write_parsed_chunk(
+    indexer: &Indexer<'_>,
+    parse_results: Vec<ParsedFile>,
+    policy: &ChunkPolicy<'_>,
+    tag: &str,
+    outcome: &mut ChunkWriteOutcome,
+) -> Result<()> {
+    if parse_results.is_empty() {
+        return Ok(());
+    }
+    // ── Этап 3: последовательная запись в SQLite ──────────────────────────
+    tracing::info!("{}записываю разобранное в базу", tag);
+    let write_start = std::time::Instant::now();
+    let batch_size = indexer.config.batch_size;
+    let mut batch_count = 0usize;
+    let indexed_before = outcome.files_indexed;
+
+    // Открываем первую транзакцию перед началом цикла
+    indexer.storage.begin_batch()?;
+    // Строки символов копятся здесь и уходят многострочными INSERT — см.
+    // `storage::WriteAccum`. Сбрасываем перед каждым коммитом: и промежуточным,
+    // и финальным. Иначе обрыв после промежуточного коммита оставит `files`
+    // зафиксированными без символов, а resume пропустит их по mtime+hash.
+    let mut accum = crate::storage::WriteAccum::default();
+
+    // Прогресс — по времени, а не по размеру транзакции: шаг в файлах на
+    // лёгких файлах сыплет строками, на тяжёлых молчит минутами, а на
+    // репозитории меньше batch_size файлов не печатает ничего.
+    let mut progress = crate::logging::Heartbeat::every_secs(5);
+    // Разбивка времени записи: код (символы+содержимое) и текст (сжатие+FTS-
+    // токенизация contentless-указателя). Нужна, чтобы видеть, что именно
+    // держит порцию, не гадая по общей строке этапа.
+    let mut code_ns: u128 = 0;
+    let mut text_ns: u128 = 0;
+    for parsed in &parse_results {
+        let total_processed = outcome.files_indexed + outcome.errors.len();
+        if total_processed > 0 && progress.due() {
+            tracing::info!(
+                "{}записано в базу {} из {} изменившихся файлов",
+                tag,
+                outcome.files_indexed - indexed_before,
+                parse_results.len()
+            );
+        }
+
+        match parsed {
+            ParsedFile::Code {
+                rel_path,
+                content_hash,
+                language,
+                lines_total,
+                parse_result,
+                mtime,
+                file_size,
+                text_for_fts,
+                content_blob,
+                raw_content: _,
+            } => {
+                let t = std::time::Instant::now();
+                let checkpoint = accum.checkpoint();
+                let write_outcome = with_file_savepoint(indexer.storage, || {
+                    indexer.write_code_to_db_accum(
+                        CodeWriteParams {
+                            rel_path,
+                            content_hash,
+                            language,
+                            lines_total: *lines_total,
+                            parse_result,
+                            skip_delete: policy.skip_delete_for(rel_path),
+                            mtime: Some(*mtime),
+                            file_size: Some(*file_size),
+                            text_for_fts: text_for_fts.as_deref(),
+                            content: match content_blob {
+                                Some(b) => ContentInput::Blob(b),
+                                None => ContentInput::Oversize,
+                            },
+                        },
+                        &mut accum,
+                    )
+                });
+                if write_outcome.is_err() {
+                    // Половина строк файла не должна уехать в коммит: файл
+                    // посчитается ошибочным, символы не запишутся вовсе.
+                    accum.truncate(checkpoint);
+                }
+                code_ns += t.elapsed().as_nanos();
+                match write_outcome {
+                    Ok(_) => {
+                        outcome.files_indexed += 1;
+                        outcome.note_changed(rel_path);
+                        batch_count += 1;
+                    }
+                    Err(e) => {
+                        outcome.errors.push((rel_path.clone(), e.to_string()));
+                    }
+                }
+            }
+            ParsedFile::Text {
+                rel_path,
+                content_hash,
+                lines_total,
+                content,
+                mtime,
+                file_size,
+                content_blob,
+            } => {
+                let t = std::time::Instant::now();
+                let write_outcome = with_file_savepoint(indexer.storage, || match content_blob {
+                    Some(blob) => indexer.write_text_to_db_blob(
+                        TextWriteParams {
+                            rel_path,
+                            content_hash,
+                            lines_total: *lines_total,
+                            content,
+                            skip_delete: policy.skip_delete_for(rel_path),
+                            mtime: Some(*mtime),
+                            file_size: Some(*file_size),
+                        },
+                        blob,
+                    ),
+                    None => indexer.write_text_to_db(TextWriteParams {
+                        rel_path,
+                        content_hash,
+                        lines_total: *lines_total,
+                        content,
+                        skip_delete: policy.skip_delete_for(rel_path),
+                        mtime: Some(*mtime),
+                        file_size: Some(*file_size),
+                    }),
+                });
+                text_ns += t.elapsed().as_nanos();
+                match write_outcome {
+                    Ok(_) => {
+                        outcome.files_indexed += 1;
+                        outcome.note_changed(rel_path);
+                        batch_count += 1;
+                    }
+                    Err(e) => {
+                        outcome.errors.push((rel_path.clone(), e.to_string()));
+                    }
+                }
+            }
+            ParsedFile::Error { rel_path, error } => {
+                outcome.errors.push((rel_path.clone(), error.clone()));
+            }
+        }
+
+        // Коммитим накопленный батч и открываем новую транзакцию. Символы
+        // обязаны уйти в ту же транзакцию ДО коммита — см. `accum`.
+        if batch_count >= batch_size {
+            accum.flush(indexer.storage)?;
+            indexer.storage.commit_batch()?;
+            indexer.storage.begin_batch()?;
+            batch_count = 0;
+        }
+    }
+
+    // Остаток накопленных строк символов — в текущую транзакцию, затем коммит.
+    accum.flush(indexer.storage)?;
+
+    tracing::debug!(
+        "{}разбивка записи: код {} мс, текст {} мс",
+        tag,
+        code_ns / 1_000_000,
+        text_ns / 1_000_000
+    );
+
+    // Коммитим оставшиеся записи последнего неполного батча
+    indexer.storage.commit_batch()?;
+    let write_dur = write_start.elapsed();
+    outcome.write_ms += write_dur.as_millis();
+    tracing::info!(
+        "{}запись в базу закончена за {} мс ({} файлов)",
+        tag,
+        write_dur.as_millis(),
+        outcome.files_indexed - indexed_before
+    );
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1489,7 +2084,10 @@ class App:
         let mut indexer = Indexer::new(&mut storage);
         let result = indexer.full_reindex(tmp.path(), false).unwrap();
 
-        assert_eq!(result.files_indexed, 2, "оба файла должны быть проиндексированы");
+        assert_eq!(
+            result.files_indexed, 2,
+            "оба файла должны быть проиндексированы"
+        );
         assert_eq!(result.files_skipped, 0, "пропущенных файлов быть не должно");
         assert_eq!(result.errors.len(), 0, "ошибок быть не должно");
 
@@ -1497,9 +2095,26 @@ class App:
         let stats = storage.get_stats().unwrap();
         assert!(stats.total_functions >= 2, "минимум 2 функции: hello + run");
         assert!(stats.total_classes >= 1, "минимум 1 класс: App");
-        assert!(stats.total_text_files >= 1, "минимум 1 текстовый файл: readme.md");
+        assert!(
+            stats.total_text_files >= 1,
+            "минимум 1 текстовый файл: readme.md"
+        );
     }
 
+    #[test]
+    fn сигнал_останавливает_полный_проход_до_записи() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("main.py"), "def stopped():\n    pass\n").unwrap();
+        let mut storage = Storage::open_in_memory().unwrap();
+        let stop = AtomicBool::new(true);
+
+        let result = Indexer::new(&mut storage)
+            .full_reindex_with_collector_and_stop(tmp.path(), false, None, Some(&stop))
+            .unwrap();
+
+        assert_eq!(result.files_indexed, 0);
+        assert_eq!(storage.get_stats().unwrap().total_files, 0);
+    }
 
     /// Нарезка на порции: файлы копятся, пока не исчерпан бюджет; файл тяжелее
     /// бюджета уходит в порцию один; нулевой бюджет отключает деление.
@@ -1512,17 +2127,28 @@ class App:
             mtime: 0,
             file_size: size,
         };
-        let entries = vec![mk("a", 40), mk("b", 40), mk("c", 40), mk("d", 500)];
+        let entries = [mk("a", 40), mk("b", 40), mk("c", 40), mk("d", 500)];
         let refs: Vec<&FileEntry> = entries.iter().collect();
 
         let chunks = chunk_by_budget(&refs, 100);
         assert_eq!(chunks.len(), 3, "40+40 | 40 | 500 — три порции");
         assert_eq!(chunks[0].len(), 2);
         assert_eq!(chunks[1].len(), 1);
-        assert_eq!(chunks[2].len(), 1, "файл тяжелее бюджета идёт порцией в одиночку");
+        assert_eq!(
+            chunks[2].len(),
+            1,
+            "файл тяжелее бюджета идёт порцией в одиночку"
+        );
 
-        assert_eq!(chunk_by_budget(&refs, 0).len(), 1, "нулевой бюджет — без деления");
-        assert!(chunk_by_budget(&[], 100).is_empty(), "пустой список — ни одной порции");
+        assert_eq!(
+            chunk_by_budget(&refs, 0).len(),
+            1,
+            "нулевой бюджет — без деления"
+        );
+        assert!(
+            chunk_by_budget(&[], 100).is_empty(),
+            "пустой список — ни одной порции"
+        );
     }
 
     /// Порционный разбор даёт ровно тот же результат, что и разбор одним куском:
@@ -1543,7 +2169,10 @@ class App:
         let whole = {
             let mut indexer = Indexer::with_config(
                 &mut whole_storage,
-                IndexConfig { chunk_budget_bytes: 0, ..IndexConfig::default() },
+                IndexConfig {
+                    chunk_budget_bytes: 0,
+                    ..IndexConfig::default()
+                },
             );
             indexer.full_reindex(tmp.path(), false).unwrap()
         };
@@ -1553,13 +2182,19 @@ class App:
         let chunked = {
             let mut indexer = Indexer::with_config(
                 &mut chunked_storage,
-                IndexConfig { chunk_budget_bytes: 30, ..IndexConfig::default() },
+                IndexConfig {
+                    chunk_budget_bytes: 30,
+                    ..IndexConfig::default()
+                },
             );
             indexer.full_reindex(tmp.path(), false).unwrap()
         };
 
         assert_eq!(chunked.errors.len(), 0, "ошибок быть не должно");
-        assert_eq!(chunked.files_indexed, whole.files_indexed, "записано столько же файлов");
+        assert_eq!(
+            chunked.files_indexed, whole.files_indexed,
+            "записано столько же файлов"
+        );
 
         let whole_stats = whole_storage.get_stats().unwrap();
         let chunked_stats = chunked_storage.get_stats().unwrap();
@@ -1568,7 +2203,10 @@ class App:
         assert_eq!(chunked_stats.total_functions, whole_stats.total_functions);
 
         // Пакетный режим отработал до конца: отметка о незавершённой загрузке снята.
-        assert!(!chunked_storage.bulk_in_progress(), "отметка должна быть снята");
+        assert!(
+            !chunked_storage.bulk_in_progress(),
+            "отметка должна быть снята"
+        );
     }
 
     /// Продолжение прерванной загрузки: отметка осталась с прошлого раза, часть
@@ -1654,7 +2292,10 @@ class App:
 
         let stats = storage.get_stats().unwrap();
         assert_eq!(stats.total_files, 1);
-        assert_eq!(stats.total_functions, 1, "прежняя функция не должна остаться рядом с новой");
+        assert_eq!(
+            stats.total_functions, 1,
+            "прежняя функция не должна остаться рядом с новой"
+        );
     }
 
     /// S-6: списки путей нужны старту демона, чтобы звать точечный пересбор
@@ -1674,7 +2315,11 @@ class App:
         assert!(!first.paths_overflow, "два файла в потолок не упираются");
         let mut got: Vec<&str> = first.changed_paths.iter().map(|s| s.as_str()).collect();
         got.sort();
-        assert_eq!(got, vec!["a.py", "b.py"], "оба файла должны попасть в changed_paths");
+        assert_eq!(
+            got,
+            vec!["a.py", "b.py"],
+            "оба файла должны попасть в changed_paths"
+        );
         assert!(first.deleted_paths.is_empty(), "удалять нечего");
 
         // Один файл меняем, другой убираем — второй проход должен показать оба
@@ -1704,6 +2349,7 @@ class App:
             changed_paths: Vec::new(),
             deleted_paths: Vec::new(),
             paths_overflow: false,
+            full_rebuild: false,
         };
         for i in 0..PATHS_CAP {
             r.note_changed(&format!("f{i}.py"));
@@ -1713,7 +2359,10 @@ class App:
 
         r.note_changed("one_more.py");
         assert!(r.paths_overflow, "шаг за потолок взводит признак");
-        assert!(r.changed_paths.is_empty(), "списки очищены, память не копится");
+        assert!(
+            r.changed_paths.is_empty(),
+            "списки очищены, память не копится"
+        );
         assert!(r.deleted_paths.is_empty());
 
         // После переполнения накопление прекращается — иначе память всё равно росла бы.
@@ -1734,15 +2383,24 @@ class App:
         {
             let mut indexer = Indexer::new(&mut storage);
             let r1 = indexer.full_reindex(tmp.path(), false).unwrap();
-            assert_eq!(r1.files_indexed, 1, "первый проход должен проиндексировать файл");
+            assert_eq!(
+                r1.files_indexed, 1,
+                "первый проход должен проиндексировать файл"
+            );
         }
 
         // Второй проход без изменений — файл должен быть пропущен
         {
             let mut indexer = Indexer::new(&mut storage);
             let r2 = indexer.full_reindex(tmp.path(), false).unwrap();
-            assert_eq!(r2.files_indexed, 0, "повторная индексация не должна записывать файл");
-            assert_eq!(r2.files_skipped, 1, "файл должен быть пропущен как неизменённый");
+            assert_eq!(
+                r2.files_indexed, 0,
+                "повторная индексация не должна записывать файл"
+            );
+            assert_eq!(
+                r2.files_skipped, 1,
+                "файл должен быть пропущен как неизменённый"
+            );
         }
     }
 
@@ -1762,8 +2420,14 @@ class App:
         {
             let mut indexer = Indexer::new(&mut storage);
             let r = indexer.full_reindex(tmp.path(), true).unwrap();
-            assert_eq!(r.files_indexed, 1, "force=true должен переиндексировать файл");
-            assert_eq!(r.files_skipped, 0, "при force=true пропущенных быть не должно");
+            assert_eq!(
+                r.files_indexed, 1,
+                "force=true должен переиндексировать файл"
+            );
+            assert_eq!(
+                r.files_skipped, 0,
+                "при force=true пропущенных быть не должно"
+            );
         }
     }
 
@@ -1793,7 +2457,10 @@ class App:
         }
 
         let stats = storage.get_stats().unwrap();
-        assert_eq!(stats.total_files, 0, "БД должна быть пуста после удаления файла");
+        assert_eq!(
+            stats.total_files, 0,
+            "БД должна быть пуста после удаления файла"
+        );
     }
 
     #[test]
@@ -1808,7 +2475,10 @@ class App:
         let r = indexer.full_reindex(tmp.path(), false).unwrap();
 
         // Только Python-файл проиндексирован, PNG пропущен (бинарный)
-        assert_eq!(r.files_scanned, 1, "бинарные файлы не должны попасть в files_scanned");
+        assert_eq!(
+            r.files_scanned, 1,
+            "бинарные файлы не должны попасть в files_scanned"
+        );
         assert_eq!(r.files_indexed, 1);
     }
 
@@ -1824,7 +2494,10 @@ class App:
         let r = indexer.full_reindex(tmp.path(), false).unwrap();
 
         // Файл в target/ должен быть исключён
-        assert_eq!(r.files_indexed, 1, "только main.py должен быть проиндексирован");
+        assert_eq!(
+            r.files_indexed, 1,
+            "только main.py должен быть проиндексирован"
+        );
     }
 
     #[test]
@@ -1855,7 +2528,10 @@ class App:
         let r = indexer.full_reindex(tmp.path(), false).unwrap();
 
         // vendor/ исключён через конфиг — только app.py
-        assert_eq!(r.files_indexed, 1, "vendor должен быть исключён через конфиг");
+        assert_eq!(
+            r.files_indexed, 1,
+            "vendor должен быть исключён через конфиг"
+        );
     }
 
     #[test]
@@ -1885,7 +2561,10 @@ class App:
         {
             let mut indexer = Indexer::with_config(&mut storage, config.clone());
             let result = indexer.full_reindex(tmp.path(), false).unwrap();
-            assert_eq!(result.files_indexed, 15, "все 15 файлов должны быть проиндексированы");
+            assert_eq!(
+                result.files_indexed, 15,
+                "все 15 файлов должны быть проиндексированы"
+            );
             assert_eq!(result.files_skipped, 0, "пропущенных файлов быть не должно");
             assert_eq!(result.errors.len(), 0, "ошибок быть не должно");
         }
@@ -1897,17 +2576,29 @@ class App:
 
         // Проверяем, что FTS работает после rebuild
         let found = storage.search_functions("func_0", 10, None).unwrap();
-        assert!(!found.is_empty(), "FTS должен находить func_0 после bulk-load rebuild");
+        assert!(
+            !found.is_empty(),
+            "FTS должен находить func_0 после bulk-load rebuild"
+        );
 
         let found_5 = storage.search_functions("func_5", 10, None).unwrap();
-        assert!(!found_5.is_empty(), "FTS должен находить func_5 после bulk-load rebuild");
+        assert!(
+            !found_5.is_empty(),
+            "FTS должен находить func_5 после bulk-load rebuild"
+        );
 
         // Второй проход: повторная индексация — все файлы должны быть пропущены
         {
             let mut indexer = Indexer::with_config(&mut storage, config);
             let result2 = indexer.full_reindex(tmp.path(), false).unwrap();
-            assert_eq!(result2.files_skipped, 15, "при повторной индексации все файлы неизменны");
-            assert_eq!(result2.files_indexed, 0, "ни одного файла не должно быть переиндексировано");
+            assert_eq!(
+                result2.files_skipped, 15,
+                "при повторной индексации все файлы неизменны"
+            );
+            assert_eq!(
+                result2.files_indexed, 0,
+                "ни одного файла не должно быть переиндексировано"
+            );
         }
     }
 
@@ -1918,9 +2609,17 @@ class App:
         fs::write(tmp.path().join("small.txt"), "x = 1\n").unwrap();
         // Большой текстовый файл — пропустим (лимит 10 байт)
         // Лимит max_file_size действует только на Text-файлы, код индексируется всегда
-        fs::write(tmp.path().join("big.txt"), "y = 'a very long string that exceeds limit'\n").unwrap();
+        fs::write(
+            tmp.path().join("big.txt"),
+            "y = 'a very long string that exceeds limit'\n",
+        )
+        .unwrap();
         // Большой код-файл — НЕ пропускается (код индексируется независимо от размера)
-        fs::write(tmp.path().join("big.py"), "y = 'a very long string that exceeds limit'\n").unwrap();
+        fs::write(
+            tmp.path().join("big.py"),
+            "y = 'a very long string that exceeds limit'\n",
+        )
+        .unwrap();
 
         let mut storage = Storage::open_in_memory().unwrap();
         let config = IndexConfig {
@@ -1931,12 +2630,57 @@ class App:
         let r = indexer.full_reindex(tmp.path(), false).unwrap();
 
         // big.txt пропущен из-за лимита размера, big.py — нет (код не ограничен)
-        assert_eq!(r.files_indexed, 2, "small.txt + big.py (код не ограничен размером)");
+        assert_eq!(
+            r.files_indexed, 2,
+            "small.txt + big.py (код не ограничен размером)"
+        );
         assert_eq!(
             r.files_not_indexable, 1,
             "big.txt не индексируется по размеру — это отдельный счётчик, не «без изменений»"
         );
         assert_eq!(r.files_skipped, 0, "неизменившихся файлов здесь нет");
+    }
+
+    /// Регресс: файл, пропущенный по размеру, не попадал в список виденных, и
+    /// этап уборки считал его исчезнувшим с диска. Запись, оставшуюся от
+    /// прежнего пути слежения, он удалял при каждом запуске — а на записях
+    /// огромных файлов удаление ещё и падало, унося индексацию всей папки.
+    #[test]
+    fn пропущенный_по_размеру_файл_не_считается_исчезнувшим() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("big.txt"), "y".repeat(4096)).unwrap();
+
+        let mut storage = Storage::open_in_memory().unwrap();
+        let config = IndexConfig {
+            max_file_size: 1024,
+            ..Default::default()
+        };
+
+        // След прежнего поведения: запись файла, который нынешнее правило
+        // приёма в индекс не пустило бы.
+        {
+            let indexer = Indexer::with_config(&mut storage, config.clone());
+            indexer
+                .write_text_to_db(TextWriteParams {
+                    rel_path: "big.txt",
+                    content_hash: "hash",
+                    lines_total: 1,
+                    content: "y",
+                    skip_delete: false,
+                    mtime: Some(0),
+                    file_size: Some(4096),
+                })
+                .unwrap();
+        }
+
+        let mut indexer = Indexer::with_config(&mut storage, config);
+        let r = indexer.full_reindex(tmp.path(), false).unwrap();
+
+        assert_eq!(
+            r.files_deleted, 0,
+            "файл на диске есть — удалять его запись как исчезнувшего нельзя"
+        );
+        assert_eq!(r.files_not_indexable, 1, "он именно не индексируется");
     }
 
     /// Файлы выгрузки 1С, по которым реально ищут (оглавление конфигурации,
@@ -2005,7 +2749,10 @@ class App:
         };
 
         // Все 20 файлов должны быть успешно проиндексированы
-        assert_eq!(result.files_indexed, 20, "все 20 файлов должны быть проиндексированы");
+        assert_eq!(
+            result.files_indexed, 20,
+            "все 20 файлов должны быть проиндексированы"
+        );
         assert_eq!(result.files_skipped, 0, "пропущенных файлов быть не должно");
         assert_eq!(result.errors.len(), 0, "ошибок быть не должно");
 
@@ -2019,7 +2766,58 @@ class App:
         assert!(!found.is_empty(), "FTS должен находить batch_func_0");
 
         let found_19 = storage.search_functions("batch_func_19", 10, None).unwrap();
-        assert!(!found_19.is_empty(), "FTS должен находить batch_func_19 (последний батч)");
+        assert!(
+            !found_19.is_empty(),
+            "FTS должен находить batch_func_19 (последний батч)"
+        );
+    }
+
+    #[test]
+    fn savepoint_файла_откатывает_частичную_запись() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage.begin_batch().unwrap();
+        storage
+            .conn()
+            .execute(
+                "INSERT INTO index_state (key, value) VALUES ('keep', '1')",
+                [],
+            )
+            .unwrap();
+
+        // Внутри «записи файла» одна строка успевает пройти, затем сбой:
+        // откат savepoint обязан снять её, а соединение — остаться рабочим.
+        let failed = with_file_savepoint(&storage, || -> Result<()> {
+            storage.conn().execute(
+                "INSERT INTO index_state (key, value) VALUES ('failed', '1')",
+                [],
+            )?;
+            Err(anyhow::anyhow!("boom"))
+        });
+        assert!(failed.is_err());
+
+        with_file_savepoint(&storage, || -> Result<()> {
+            storage.conn().execute(
+                "INSERT INTO index_state (key, value) VALUES ('ok', '1')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        storage.commit_batch().unwrap();
+
+        let count = |key: &str| -> i64 {
+            storage
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM index_state WHERE key = ?1",
+                    [key],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(count("keep"), 1, "запись до savepoint сохранена");
+        assert_eq!(count("failed"), 0, "частичная запись файла откачена");
+        assert_eq!(count("ok"), 1, "следующий файл записан");
     }
 
     #[test]
@@ -2042,9 +2840,16 @@ class App:
         let result = indexer.full_reindex(tmp.path(), false).unwrap();
 
         // Все 30 файлов проиндексированы
-        assert_eq!(result.files_indexed, 30, "все 30 файлов должны быть проиндексированы");
+        assert_eq!(
+            result.files_indexed, 30,
+            "все 30 файлов должны быть проиндексированы"
+        );
         assert_eq!(result.files_skipped, 0, "пропущенных файлов быть не должно");
-        assert_eq!(result.errors.len(), 0, "ошибок при параллельном парсинге быть не должно");
+        assert_eq!(
+            result.errors.len(),
+            0,
+            "ошибок при параллельном парсинге быть не должно"
+        );
 
         // Проверяем что все функции на месте (по 2 на файл = 60 итого)
         let stats = storage.get_stats().unwrap();
@@ -2052,13 +2857,19 @@ class App:
         assert_eq!(stats.total_functions, 60, "по 2 функции на файл = 60 итого");
 
         // FTS находит функции из разных файлов (порядок парсинга не важен)
-        let found_0 = storage.search_functions("parallel_func_0", 10, None).unwrap();
+        let found_0 = storage
+            .search_functions("parallel_func_0", 10, None)
+            .unwrap();
         assert!(!found_0.is_empty(), "FTS должен находить parallel_func_0");
 
-        let found_15 = storage.search_functions("parallel_func_15", 10, None).unwrap();
+        let found_15 = storage
+            .search_functions("parallel_func_15", 10, None)
+            .unwrap();
         assert!(!found_15.is_empty(), "FTS должен находить parallel_func_15");
 
-        let found_29 = storage.search_functions("parallel_func_29", 10, None).unwrap();
+        let found_29 = storage
+            .search_functions("parallel_func_29", 10, None)
+            .unwrap();
         assert!(!found_29.is_empty(), "FTS должен находить parallel_func_29");
 
         // helper-функции тоже проиндексированы
@@ -2101,7 +2912,10 @@ class App:
             indexer.full_reindex(tmp.path(), false).unwrap()
         };
 
-        assert_eq!(result.files_indexed, 20, "все 20 файлов должны быть проиндексированы");
+        assert_eq!(
+            result.files_indexed, 20,
+            "все 20 файлов должны быть проиндексированы"
+        );
         assert_eq!(result.files_skipped, 0, "пропущенных файлов быть не должно");
         assert_eq!(result.errors.len(), 0, "ошибок быть не должно");
 
@@ -2110,12 +2924,29 @@ class App:
         assert_eq!(stats.total_files, 20, "в БД должно быть 20 файлов");
         assert_eq!(stats.total_functions, 20, "по одной функции на файл");
 
+        let indexed_names: i64 = storage
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM functions INDEXED BY idx_functions_name_nfc \
+                 WHERE unicode_nfc(name) BETWEEN 'fresh_func_0' AND 'fresh_func_9'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed_names, 20);
+
         // Проверяем FTS-поиск после bulk rebuild
         let found_0 = storage.search_functions("fresh_func_0", 10, None).unwrap();
-        assert!(!found_0.is_empty(), "FTS должен находить fresh_func_0 после bulk-load rebuild");
+        assert!(
+            !found_0.is_empty(),
+            "FTS должен находить fresh_func_0 после bulk-load rebuild"
+        );
 
         let found_19 = storage.search_functions("fresh_func_19", 10, None).unwrap();
-        assert!(!found_19.is_empty(), "FTS должен находить fresh_func_19 после bulk-load rebuild");
+        assert!(
+            !found_19.is_empty(),
+            "FTS должен находить fresh_func_19 после bulk-load rebuild"
+        );
 
         // Повторная индексация (is_fresh_db = false) — все файлы должны быть пропущены
         let result2 = {
@@ -2123,12 +2954,21 @@ class App:
             indexer.full_reindex(tmp.path(), false).unwrap()
         };
 
-        assert_eq!(result2.files_skipped, 20, "при повторной индексации все 20 файлов неизменны");
-        assert_eq!(result2.files_indexed, 0, "ни одного файла не должно быть переиндексировано");
+        assert_eq!(
+            result2.files_skipped, 20,
+            "при повторной индексации все 20 файлов неизменны"
+        );
+        assert_eq!(
+            result2.files_indexed, 0,
+            "ни одного файла не должно быть переиндексировано"
+        );
 
         // FTS по-прежнему работает после повторного прохода
         let found_after = storage.search_functions("fresh_func_10", 10, None).unwrap();
-        assert!(!found_after.is_empty(), "FTS должен работать и после повторной индексации");
+        assert!(
+            !found_after.is_empty(),
+            "FTS должен работать и после повторной индексации"
+        );
     }
 
     /// Тест: bulk-ОБНОВЛЕНИЕ непустой БД — сценарий бага квадратичной деградации.
@@ -2195,35 +3035,199 @@ class App:
             let mut indexer = Indexer::with_config(&mut storage, config);
             indexer.full_reindex(upd_dir.path(), false).unwrap()
         };
-        assert_eq!(result.files_skipped, 0, "все файлы изменены — пропусков нет");
+        assert_eq!(
+            result.files_skipped, 0,
+            "все файлы изменены — пропусков нет"
+        );
         assert_eq!(result.errors.len(), 0, "ошибок быть не должно");
 
         // ── Нет дублей: счётчики строго равны свежей индексации ──────────────
         let after = storage.get_stats().unwrap();
         assert_eq!(after.total_files, baseline.total_files, "files: без дублей");
-        assert_eq!(after.total_functions, baseline.total_functions, "functions: без дублей");
-        assert_eq!(after.total_classes, baseline.total_classes, "classes: без дублей");
-        assert_eq!(after.total_imports, baseline.total_imports, "imports: без дублей");
+        assert_eq!(
+            after.total_functions, baseline.total_functions,
+            "functions: без дублей"
+        );
+        assert_eq!(
+            after.total_classes, baseline.total_classes,
+            "classes: без дублей"
+        );
+        assert_eq!(
+            after.total_imports, baseline.total_imports,
+            "imports: без дублей"
+        );
         assert_eq!(after.total_calls, baseline.total_calls, "calls: без дублей");
-        assert_eq!(after.total_variables, baseline.total_variables, "variables: без дублей");
-        assert_eq!(after.total_text_files, baseline.total_text_files, "text: без дублей");
+        assert_eq!(
+            after.total_variables, baseline.total_variables,
+            "variables: без дублей"
+        );
+        assert_eq!(
+            after.total_text_files, baseline.total_text_files,
+            "text: без дублей"
+        );
 
         // ── FTS: новые символы находятся, старые — нет ───────────────────────
         assert!(
-            !storage.search_functions("upd_func_0", 10, None).unwrap().is_empty(),
+            !storage
+                .search_functions("upd_func_0", 10, None)
+                .unwrap()
+                .is_empty(),
             "FTS должен находить обновлённую функцию после rebuild"
         );
         assert!(
-            storage.search_functions("orig_func_0", 10, None).unwrap().is_empty(),
+            storage
+                .search_functions("orig_func_0", 10, None)
+                .unwrap()
+                .is_empty(),
             "старая функция не должна оставаться в FTS после bulk-обновления"
         );
         assert!(
-            !storage.search_text("zzfreshtoken", 10, None).unwrap().is_empty(),
+            !storage
+                .search_text("zzfreshtoken", 10, None)
+                .unwrap()
+                .is_empty(),
             "текстовый FTS должен находить новый маркер"
         );
         assert!(
-            storage.search_text("zzoldmarker", 10, None).unwrap().is_empty(),
+            storage
+                .search_text("zzoldmarker", 10, None)
+                .unwrap()
+                .is_empty(),
             "старый текстовый маркер не должен оставаться в contentless-указателе"
+        );
+    }
+
+    /// `full_rebuild` — признак того, что проход разобрал КАЖДЫЙ файл: пустая база
+    /// или `--force`. Повторный проход по неизменённой папке и точечное обновление
+    /// (один файл изменился) признак не поднимают: остальные файлы разобраны
+    /// прежней версией.
+    #[test]
+    fn full_rebuild_поднимается_только_на_полном_проходе() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("a.py"), "def a():\n    pass\n").unwrap();
+        fs::write(tmp.path().join("b.py"), "def b():\n    pass\n").unwrap();
+
+        let mut storage = Storage::open_in_memory().unwrap();
+
+        // Пустая база — разобран каждый файл.
+        let fresh = Indexer::new(&mut storage)
+            .full_reindex(tmp.path(), false)
+            .unwrap();
+        assert!(fresh.full_rebuild, "пустая база разбирается целиком");
+
+        // Ничего не менялось — проход ничего не разбирал.
+        let repeat = Indexer::new(&mut storage)
+            .full_reindex(tmp.path(), false)
+            .unwrap();
+        assert!(
+            !repeat.full_rebuild,
+            "повторный проход по неизменённой папке — не полный пересбор"
+        );
+
+        // Изменился один файл: остальные разобраны прежней версией.
+        fs::write(tmp.path().join("a.py"), "def a():\n    return 1\n").unwrap();
+        let partial = Indexer::new(&mut storage)
+            .full_reindex(tmp.path(), false)
+            .unwrap();
+        assert!(
+            !partial.full_rebuild,
+            "точечное обновление номер версии данных не поднимает"
+        );
+
+        // `--force` перезаписывает каждый файл.
+        let forced = Indexer::new(&mut storage)
+            .full_reindex(tmp.path(), true)
+            .unwrap();
+        assert!(forced.full_rebuild, "--force разобрал каждый файл");
+    }
+
+    /// Отложенная сборка полнотекста: ядро не наполняет FTS, поиск пуст, после
+    /// `build_fts_deferred` результат совпадает с обычной сборкой.
+    #[test]
+    fn deferred_fts_собирается_после_и_совпадает_с_обычной() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("main.py"), "def hello_world():\n    return 1\n").unwrap();
+        fs::write(repo.join("readme.md"), "товар склад резерв").unwrap();
+
+        // Обычная сборка — эталон.
+        let mut normal = Storage::open_file(&tmp.path().join("normal.db")).unwrap();
+        let cfg_normal = IndexConfig {
+            bulk_threshold: 0,
+            ..Default::default()
+        };
+        Indexer::with_config(&mut normal, cfg_normal)
+            .full_reindex(&repo, true)
+            .unwrap();
+
+        // Отложенная сборка (bulk-режим + defer_fts).
+        let mut deferred = Storage::open_file(&tmp.path().join("deferred.db")).unwrap();
+        let cfg = IndexConfig {
+            bulk_threshold: 0,
+            defer_fts: true,
+            ..Default::default()
+        };
+        let res = Indexer::with_config(&mut deferred, cfg)
+            .full_reindex(&repo, true)
+            .unwrap();
+        assert_eq!(res.files_indexed, 2);
+        assert!(
+            deferred.fts_build_pending(),
+            "флаг отложенной сборки выставлен"
+        );
+        assert!(
+            deferred
+                .search_functions("hello", 10, None)
+                .unwrap()
+                .is_empty(),
+            "до сборки полнотекст пуст"
+        );
+        assert!(
+            deferred.search_text("товар", 10, None).unwrap().is_empty(),
+            "до сборки текстовый поиск пуст"
+        );
+
+        deferred.build_fts_deferred().unwrap();
+        assert!(!deferred.fts_build_pending(), "после сборки флаг снят");
+
+        let a = deferred.search_functions("hello", 10, None).unwrap();
+        let b = normal.search_functions("hello", 10, None).unwrap();
+        assert!(!a.is_empty(), "после сборки функция находится");
+        assert_eq!(a.len(), b.len(), "число попаданий совпадает");
+        assert_eq!(a[0].name, b[0].name);
+
+        let ta = deferred.search_text("товар", 10, None).unwrap();
+        let tb = normal.search_text("товар", 10, None).unwrap();
+        assert!(!ta.is_empty(), "текстовый поиск работает после сборки");
+        assert_eq!(ta.len(), tb.len(), "текстовый поиск совпадает");
+    }
+
+    /// Маленький репозиторий не идёт в bulk-режим — откладывать нечего,
+    /// полнотекст собирается синхронно, несмотря на `defer_fts`.
+    #[test]
+    fn defer_fts_не_действует_вне_bulk() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("main.py"), "def hello():\n    pass\n").unwrap();
+
+        let mut storage = Storage::open_file(&tmp.path().join("index.db")).unwrap();
+        let cfg = IndexConfig {
+            bulk_threshold: 100, // один файл bulk не включает
+            defer_fts: true,
+            ..Default::default()
+        };
+        Indexer::with_config(&mut storage, cfg)
+            .full_reindex(&repo, true)
+            .unwrap();
+        assert!(!storage.fts_build_pending(), "вне bulk флаг не ставится");
+        assert!(
+            !storage
+                .search_functions("hello", 10, None)
+                .unwrap()
+                .is_empty(),
+            "поиск работает сразу"
         );
     }
 }

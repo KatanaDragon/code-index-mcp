@@ -29,6 +29,7 @@ use walkdir::WalkDir;
 
 use super::forms::FormHandler;
 use super::metadata_refs::{COMMON_ATTRIBUTE_AUTO_PATH, COMMON_ATTRIBUTE_AUTO_TARGET};
+use super::{general_ref_text, metadata_reference, BytesTextExt, PROPERTY_REF_MAIN_DCS};
 
 use super::object_attributes::{
     classify_type, pretty_types, DataLinkEdge, ObjectStructure, StructField, StructTabular,
@@ -58,8 +59,7 @@ pub(crate) fn edt_type_to_cfg(t: &str) -> String {
     // Ссылочные и определяемые типы → префикс `cfg:` (classify_type/pretty_one_type
     // ждут именно его). `CatalogRef.X`, `DocumentRef.X`, `EnumRef.X`, `AnyRef`,
     // `DefinedType.X`, обобщённый `CatalogRef` (без имени).
-    if t == "AnyRef" || t.ends_with("Ref") || t.contains("Ref.") || t.starts_with("DefinedType.")
-    {
+    if t == "AnyRef" || t.ends_with("Ref") || t.contains("Ref.") || t.starts_with("DefinedType.") {
         return format!("cfg:{}", t);
     }
     // Прочие платформенные типы (UUID, ValueStorage, ...) — как есть: для
@@ -115,7 +115,9 @@ impl FieldBuild {
 /// значения перечисления/свойства проведения/команды) — для `attributes_json`.
 pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
     let mut reader = Reader::from_str(content);
-    reader.config_mut().trim_text(true);
+    // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
+    // только после сборки.
+    reader.config_mut().trim_text(false);
     let mut out = ObjectStructure::default();
     let mut buf = Vec::new();
 
@@ -157,6 +159,7 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
     let mut tt = T::None;
     let mut cur_posting_prop: Option<String> = None;
     let mut cur_header_prop: Option<String> = None;
+    let mut acc = String::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -269,16 +272,26 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                             tt = T::Indexing;
                         }
                     }
-                    "posting" | "realTimePosting" | "registerRecordsDeletion"
+                    "posting"
+                    | "realTimePosting"
+                    | "registerRecordsDeletion"
                     | "registerRecordsWritingOnPost" => {
                         if field.is_none() {
                             cur_posting_prop = Some(cap_first(&local));
                             tt = T::PostingProp;
                         }
                     }
-                    "informationRegisterPeriodicity" | "writeMode" | "registerType"
-                    | "numberType" | "numberLength" | "numberPeriodicity" | "checkUnique"
-                    | "autonumbering" | "hierarchical" | "codeLength" | "descriptionLength" => {
+                    "informationRegisterPeriodicity"
+                    | "writeMode"
+                    | "registerType"
+                    | "numberType"
+                    | "numberLength"
+                    | "numberPeriodicity"
+                    | "checkUnique"
+                    | "autonumbering"
+                    | "hierarchical"
+                    | "codeLength"
+                    | "descriptionLength" => {
                         if field.is_none() {
                             cur_header_prop = Some(cap_first(&local));
                             tt = T::HeaderProp;
@@ -295,12 +308,11 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                     // Регламентное задание: вызываемая процедура и параметры
                     // перезапуска. `predefined` сюда не входит: в EDT это имя
                     // занято блоком предопределённых элементов справочника.
-                    "methodName" | "use" | "restartCountOnFailure"
-                    | "restartIntervalOnFailure" => {
-                        if field.is_none() && depth == 2 {
-                            cur_header_prop = Some(cap_first(&local));
-                            tt = T::HeaderProp;
-                        }
+                    "methodName" | "use" | "restartCountOnFailure" | "restartIntervalOnFailure"
+                        if field.is_none() && depth == 2 =>
+                    {
+                        cur_header_prop = Some(cap_first(&local));
+                        tt = T::HeaderProp;
                     }
                     _ => {}
                 }
@@ -310,91 +322,95 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                     buf.clear();
                     continue;
                 }
-                let txt = t
-                    .unescape()
-                    .map(|s| s.into_owned())
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                match tt {
-                    T::FieldName => {
-                        if let Some(f) = field.as_mut() {
-                            if !txt.is_empty() {
-                                f.name = Some(txt);
-                            }
-                        }
-                    }
-                    T::TabName => {
-                        if !txt.is_empty() {
-                            if let Some(i) = cur_tab {
-                                out.tabular_sections[i].name = txt;
-                            }
-                            expecting_tab_name = false;
-                        }
-                    }
-                    T::TypeValue => {
-                        if let Some(f) = field.as_mut() {
-                            if !txt.is_empty() {
-                                f.types.push(edt_type_to_cfg(&txt));
-                            }
-                        }
-                    }
-                    T::SynValue => {
-                        if let Some(f) = field.as_mut() {
-                            if !txt.is_empty() && f.synonym.is_none() {
-                                f.synonym = Some(txt);
-                            }
-                        }
-                    }
-                    T::FillChecking => {
-                        if let Some(f) = field.as_mut() {
-                            f.required = txt == "ShowError";
-                        }
-                    }
-                    // Индексирование: DontIndex (и пустое) не сохраняем.
-                    T::Indexing => {
-                        if let Some(f) = field.as_mut() {
-                            if !txt.is_empty() && txt != "DontIndex" {
-                                f.indexing = Some(txt);
-                            }
-                        }
-                    }
-                    T::PostingProp => {
-                        if let Some(p) = cur_posting_prop.take() {
-                            if !txt.is_empty() {
-                                out.posting.push((p, txt));
-                            }
-                        }
-                    }
-                    T::Owner => {
-                        if !txt.is_empty() {
-                            out.owners.push(txt);
-                        }
-                    }
-                    T::PredefName => {
-                        if !txt.is_empty() {
-                            out.predefined.push(txt);
-                            took_predef_name = true;
-                        }
-                    }
-                    T::ValueType => {
-                        if !txt.is_empty() {
-                            let cfg = edt_type_to_cfg(&txt);
-                            out.value_types.push(pretty_types(std::slice::from_ref(&cfg)));
-                        }
-                    }
-                    T::HeaderProp => {
-                        if let Some(p) = cur_header_prop.take() {
-                            if !txt.is_empty() {
-                                out.properties.push((p, txt));
-                            }
-                        }
-                    }
-                    T::None => {}
+                let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                acc.push_str(&txt);
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if tt != T::None {
+                    acc.push_str(&general_ref_text(&r));
                 }
-                tt = T::None;
             }
             Ok(Event::End(e)) => {
+                if tt != T::None {
+                    let txt = std::mem::take(&mut acc).trim().to_string();
+                    match tt {
+                        T::FieldName => {
+                            if let Some(f) = field.as_mut() {
+                                if !txt.is_empty() {
+                                    f.name = Some(txt);
+                                }
+                            }
+                        }
+                        T::TabName => {
+                            if !txt.is_empty() {
+                                if let Some(i) = cur_tab {
+                                    out.tabular_sections[i].name = txt;
+                                }
+                                expecting_tab_name = false;
+                            }
+                        }
+                        T::TypeValue => {
+                            if let Some(f) = field.as_mut() {
+                                if !txt.is_empty() {
+                                    f.types.push(edt_type_to_cfg(&txt));
+                                }
+                            }
+                        }
+                        T::SynValue => {
+                            if let Some(f) = field.as_mut() {
+                                if !txt.is_empty() && f.synonym.is_none() {
+                                    f.synonym = Some(txt);
+                                }
+                            }
+                        }
+                        T::FillChecking => {
+                            if let Some(f) = field.as_mut() {
+                                f.required = txt == "ShowError";
+                            }
+                        }
+                        T::Indexing => {
+                            if let Some(f) = field.as_mut() {
+                                if !txt.is_empty() && txt != "DontIndex" {
+                                    f.indexing = Some(txt);
+                                }
+                            }
+                        }
+                        T::PostingProp => {
+                            if let Some(p) = cur_posting_prop.take() {
+                                if !txt.is_empty() {
+                                    out.posting.push((p, txt));
+                                }
+                            }
+                        }
+                        T::Owner => {
+                            if !txt.is_empty() {
+                                out.owners.push(txt);
+                            }
+                        }
+                        T::PredefName => {
+                            if !txt.is_empty() {
+                                out.predefined.push(txt);
+                                took_predef_name = true;
+                            }
+                        }
+                        T::ValueType => {
+                            if !txt.is_empty() {
+                                let cfg = edt_type_to_cfg(&txt);
+                                out.value_types
+                                    .push(pretty_types(std::slice::from_ref(&cfg)));
+                            }
+                        }
+                        T::HeaderProp => {
+                            if let Some(p) = cur_header_prop.take() {
+                                if !txt.is_empty() {
+                                    out.properties.push((p, txt));
+                                }
+                            }
+                        }
+                        T::None => {}
+                    }
+                    tt = T::None;
+                }
                 let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 let local = local_name(&raw).to_string();
                 depth = depth.saturating_sub(1);
@@ -421,7 +437,8 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                                         out.enum_values.push(name);
                                     }
                                     FieldKind::Command => {
-                                        let syn = fb.synonym.filter(|s| !s.is_empty() && s != &name);
+                                        let syn =
+                                            fb.synonym.filter(|s| !s.is_empty() && s != &name);
                                         out.commands.push((name, syn));
                                     }
                                     _ => {
@@ -436,7 +453,9 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                                             FieldKind::Dimension => out.dimensions.push(f),
                                             FieldKind::Resource => out.resources.push(f),
                                             FieldKind::TabAttr => match cur_tab {
-                                                Some(i) => out.tabular_sections[i].attributes.push(f),
+                                                Some(i) => {
+                                                    out.tabular_sections[i].attributes.push(f)
+                                                }
                                                 None => out.attributes.push(f),
                                             },
                                             _ => out.attributes.push(f),
@@ -463,6 +482,10 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
                     _ => {}
                 }
             }
+            Ok(Event::Empty(_)) => {
+                tt = T::None;
+                acc.clear();
+            }
             Ok(Event::Eof) => break,
             Err(e) => return Err(anyhow::anyhow!("mdo structure: {}", e)),
             _ => {}
@@ -473,11 +496,14 @@ pub fn parse_mdo_structure_xml(content: &str) -> Result<ObjectStructure> {
 }
 
 /// Распарсить `.mdo` объекта в рёбра графа связей данных (`data_links`):
-/// ссылочные реквизиты/измерения → рёбра, плюс движения документа
-/// (`<registerRecords>` → `recorder`).
+/// ссылочные реквизиты/измерения → рёбра, движения документа
+/// (`<registerRecords>` → `recorder`), плюс свойства-ссылки шапки
+/// (`<mainDataCompositionSchema>` → `metadata_property`).
 pub fn parse_mdo_datalinks_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
     let mut reader = Reader::from_str(content);
-    reader.config_mut().trim_text(true);
+    // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
+    // только после сборки.
+    reader.config_mut().trim_text(false);
     let mut edges: Vec<DataLinkEdge> = Vec::new();
     let mut buf = Vec::new();
 
@@ -489,6 +515,9 @@ pub fn parse_mdo_datalinks_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
         TypeValue,
         RegisterRec,
         OwnerRef,
+        /// Свойство шапки, значение которого — ссылка на другой объект
+        /// (`<mainDataCompositionSchema>`; см. [`PROPERTY_REF_MAIN_DCS`]).
+        PropertyRef,
     }
 
     let mut in_std = false;
@@ -498,6 +527,7 @@ pub fn parse_mdo_datalinks_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
     let mut field: Option<FieldBuild> = None;
     let mut in_type = false;
     let mut tt = T::None;
+    let mut acc = String::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -558,10 +588,16 @@ pub fn parse_mdo_datalinks_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                             tt = T::TypeValue;
                         }
                     }
-                    "registerRecords" => {
-                        if field.is_none() {
-                            tt = T::RegisterRec;
-                        }
+                    "registerRecords" if field.is_none() => {
+                        tt = T::RegisterRec;
+                    }
+                    // Свойство-ссылка шапки: в EDT оно camelCase, в формате
+                    // Конфигуратора — `<MainDataCompositionSchema>`. Владелец
+                    // свойства — сам объект (`field.is_none()`), значение —
+                    // каноническое имя макета. Ребро то же, что у формата
+                    // Конфигуратора, — графы двух выгрузок не расходятся.
+                    "mainDataCompositionSchema" if field.is_none() => {
+                        tt = T::PropertyRef;
                     }
                     _ => {}
                 }
@@ -571,63 +607,79 @@ pub fn parse_mdo_datalinks_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                     buf.clear();
                     continue;
                 }
-                let txt = t
-                    .unescape()
-                    .map(|s| s.into_owned())
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                match tt {
-                    T::FieldName => {
-                        if let Some(f) = field.as_mut() {
-                            if !txt.is_empty() {
-                                f.name = Some(txt);
-                            }
-                        }
-                    }
-                    T::TabName => {
-                        if !txt.is_empty() {
-                            cur_tab_name = Some(txt);
-                            expecting_tab_name = false;
-                        }
-                    }
-                    T::TypeValue => {
-                        if let Some(f) = field.as_mut() {
-                            if !txt.is_empty() {
-                                f.types.push(edt_type_to_cfg(&txt));
-                            }
-                        }
-                    }
-                    // Движение документа: `<registerRecords>AccumulationRegister.X`.
-                    // Значение уже каноническое имя регистра → прямое ребро recorder.
-                    T::RegisterRec => {
-                        if !txt.is_empty() {
-                            edges.push(DataLinkEdge {
-                                from_path: String::new(),
-                                to_object: txt,
-                                link_kind: "recorder",
-                                is_composite: false,
-                                is_universal: false,
-                            });
-                        }
-                    }
-                    // Владелец подчинённого справочника → ребро owner (E-9).
-                    T::OwnerRef => {
-                        if !txt.is_empty() {
-                            edges.push(DataLinkEdge {
-                                from_path: String::new(),
-                                to_object: txt,
-                                link_kind: "owner",
-                                is_composite: false,
-                                is_universal: false,
-                            });
-                        }
-                    }
-                    T::None => {}
+                let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                acc.push_str(&txt);
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if tt != T::None {
+                    acc.push_str(&general_ref_text(&r));
                 }
-                tt = T::None;
             }
             Ok(Event::End(e)) => {
+                if tt != T::None {
+                    let txt = std::mem::take(&mut acc).trim().to_string();
+                    match tt {
+                        T::FieldName => {
+                            if let Some(f) = field.as_mut() {
+                                if !txt.is_empty() {
+                                    f.name = Some(txt);
+                                }
+                            }
+                        }
+                        T::TabName => {
+                            if !txt.is_empty() {
+                                cur_tab_name = Some(txt);
+                                expecting_tab_name = false;
+                            }
+                        }
+                        T::TypeValue => {
+                            if let Some(f) = field.as_mut() {
+                                if !txt.is_empty() {
+                                    f.types.push(edt_type_to_cfg(&txt));
+                                }
+                            }
+                        }
+                        T::RegisterRec => {
+                            if !txt.is_empty() {
+                                edges.push(DataLinkEdge {
+                                    from_path: String::new(),
+                                    to_object: txt,
+                                    link_kind: "recorder",
+                                    is_composite: false,
+                                    is_universal: false,
+                                });
+                            }
+                        }
+                        T::OwnerRef => {
+                            if !txt.is_empty() {
+                                edges.push(DataLinkEdge {
+                                    from_path: String::new(),
+                                    to_object: txt,
+                                    link_kind: "owner",
+                                    is_composite: false,
+                                    is_universal: false,
+                                });
+                            }
+                        }
+                        // Свойство-ссылка шапки → ребро metadata_property:
+                        // `from_path` — каноническое имя свойства (как в формате
+                        // Конфигуратора), `to_object` — цель из XML. Значение не в
+                        // форме ссылки (пусто, скаляр, идентификатор) ребра не даёт.
+                        T::PropertyRef => {
+                            if let Some(target) = metadata_reference(&txt) {
+                                edges.push(DataLinkEdge {
+                                    from_path: PROPERTY_REF_MAIN_DCS.to_string(),
+                                    to_object: target.to_string(),
+                                    link_kind: "metadata_property",
+                                    is_composite: false,
+                                    is_universal: false,
+                                });
+                            }
+                        }
+                        T::None => {}
+                    }
+                    tt = T::None;
+                }
                 let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 let local = local_name(&raw).to_string();
                 if local == "standardAttributes" {
@@ -680,6 +732,10 @@ pub fn parse_mdo_datalinks_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                     _ => {}
                 }
             }
+            Ok(Event::Empty(_)) => {
+                tt = T::None;
+                acc.clear();
+            }
             Ok(Event::Eof) => break,
             Err(e) => return Err(anyhow::anyhow!("mdo data_links: {}", e)),
             _ => {}
@@ -694,7 +750,9 @@ pub fn parse_mdo_datalinks_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
 /// Возвращает `None`, если корневой тег/имя не распознаны.
 pub fn parse_mdo_header(content: &str) -> Option<(String, String, Option<String>)> {
     let mut reader = Reader::from_str(content);
-    reader.config_mut().trim_text(true);
+    // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
+    // только после сборки.
+    reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
 
     let mut depth = 0i32;
@@ -705,6 +763,7 @@ pub fn parse_mdo_header(content: &str) -> Option<(String, String, Option<String>
     let mut want_name = false; // ждём текст прямого <name> объекта (depth 2)
     let mut in_obj_synonym = false; // внутри прямого <synonym> объекта
     let mut want_syn_value = false;
+    let mut acc = String::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -740,31 +799,38 @@ pub fn parse_mdo_header(content: &str) -> Option<(String, String, Option<String>
             }
             Ok(Event::Text(t)) => {
                 if want_name || want_syn_value {
-                    let txt = t
-                        .unescape()
-                        .map(|s| s.into_owned())
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string();
-                    if want_name {
-                        if !txt.is_empty() {
-                            name = Some(txt);
-                        }
-                        want_name = false;
-                    } else if want_syn_value {
-                        if !txt.is_empty() {
-                            synonym = Some(txt);
-                        }
-                        want_syn_value = false;
-                    }
+                    let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                    acc.push_str(&txt);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if want_name || want_syn_value {
+                    acc.push_str(&general_ref_text(&r));
                 }
             }
             Ok(Event::End(e)) => {
+                let txt = std::mem::take(&mut acc).trim().to_string();
+                if want_name {
+                    if !txt.is_empty() {
+                        name = Some(txt);
+                    }
+                    want_name = false;
+                } else if want_syn_value {
+                    if !txt.is_empty() {
+                        synonym = Some(txt);
+                    }
+                    want_syn_value = false;
+                }
                 let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 if local_name(&raw) == "synonym" {
                     in_obj_synonym = false;
                 }
                 depth -= 1;
+            }
+            Ok(Event::Empty(_)) => {
+                want_name = false;
+                want_syn_value = false;
+                acc.clear();
             }
             Ok(Event::Eof) => break,
             Err(_) => break,
@@ -779,35 +845,165 @@ pub fn parse_mdo_header(content: &str) -> Option<(String, String, Option<String>
     }
 }
 
+/// Описание макета объекта из `.mdo` EDT: имя, синоним (ru) и вид макета.
+#[derive(Debug, Clone, Default)]
+pub struct MdoTemplate {
+    pub name: String,
+    pub synonym: Option<String>,
+    pub template_type: String,
+}
+
+/// Разобрать описания макетов объекта из `.mdo` EDT — элементы `<templates>`.
+///
+/// В отличие от `parse_mdo_header`, который прерывается на первой секции
+/// состава, здесь нужен ВЕСЬ файл: `<templates>` идут вперемешку с прочими
+/// секциями. Берём только прямых детей корня (глубина 2), внутри — прямые
+/// `<name>`, `<synonym><value>` и `<templateType>`. Вид макета EDT по
+/// умолчанию не пишет: нет `<templateType>` — значит табличный документ
+/// (`SpreadsheetDocument`). Элемент без `<name>` пропускаем.
+pub fn parse_mdo_templates(content: &str) -> Vec<MdoTemplate> {
+    let mut reader = Reader::from_str(content);
+    // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
+    // только после сборки.
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+    let mut out: Vec<MdoTemplate> = Vec::new();
+
+    let mut depth = 0i32;
+    let mut in_templates = false;
+    let mut in_synonym = false;
+    // Подхватываемый текст: 1 — `<name>`, 2 — `<value>` синонима, 3 — `<templateType>`.
+    let mut tt = 0u8;
+    let mut acc = String::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                depth += 1;
+                let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let local = local_name(&raw).to_string();
+                if depth == 2 && local == "templates" {
+                    in_templates = true;
+                    out.push(MdoTemplate {
+                        template_type: "SpreadsheetDocument".to_string(),
+                        ..Default::default()
+                    });
+                } else if in_templates && depth == 3 {
+                    match local.as_str() {
+                        "name" => tt = 1,
+                        "synonym" => in_synonym = true,
+                        "templateType" => tt = 3,
+                        _ => {}
+                    }
+                } else if in_templates && depth == 4 && in_synonym && local == "value" {
+                    tt = 2;
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if tt != 0 {
+                    let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                    acc.push_str(&txt);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if tt != 0 {
+                    acc.push_str(&general_ref_text(&r));
+                }
+            }
+            Ok(Event::End(e)) => {
+                if tt != 0 {
+                    let txt = std::mem::take(&mut acc).trim().to_string();
+                    if let Some(cur) = out.last_mut() {
+                        match tt {
+                            1 if !txt.is_empty() && cur.name.is_empty() => cur.name = txt,
+                            2 if !txt.is_empty() && cur.synonym.is_none() => {
+                                cur.synonym = Some(txt)
+                            }
+                            3 if !txt.is_empty() => cur.template_type = txt,
+                            _ => {}
+                        }
+                    }
+                    tt = 0;
+                }
+                let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let local = local_name(&raw).to_string();
+                if depth == 2 && local == "templates" {
+                    in_templates = false;
+                }
+                if local == "synonym" {
+                    in_synonym = false;
+                }
+                // Пустой элемент (`<name></name>`) не должен оставить ждущий
+                // текст флаг: иначе значение подхватит первый же чужой текст.
+                if matches!(local.as_str(), "name" | "value" | "templateType") {
+                    tt = 0;
+                }
+                depth -= 1;
+            }
+            Ok(Event::Empty(_)) => {
+                tt = 0;
+                acc.clear();
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    out.retain(|t| !t.name.is_empty());
+    out
+}
+
 /// Разобрать обработчики событий формы из EDT `Form.form`.
 /// Form-level и element-level обработчики записаны единообразно:
 /// `<handlers><event>OnCreateAtServer</event><name>ПриСозданииНаСервере</name></handlers>`,
 /// где `event` — англ. имя события платформы, `name` — имя процедуры-обработчика
 /// в модуле формы. Возвращает пары `(event, handler)`; `event` приводится к
 /// русскому имени через `event_to_russian` — чтобы совпадать с форматом
-/// Конфигуратора (где события формы по-русски). Привязки команд
-/// (`<action ...><handler>`) — это не event-обработчики, их не берём.
+/// Конфигуратора (где события формы по-русски).
+///
+/// Команды формы разбираются из отдельной секции `<formCommands>`: имя команды —
+/// прямой дочерний `<name>`, процедура-обработчик — `<action><handler><name>`.
+/// Это третий вид привязки (`kind = "command"`), и он не событие: команду видно
+/// в интерфейсе как кнопку. Одиночный `<action>` вне `<formCommands>` (действие
+/// элемента) по-прежнему не берётся — процедуры в модуле формы у него может и
+/// не быть.
 pub fn parse_mdo_form_handlers(content: &str) -> Vec<FormHandler> {
     // Словарь именно событий ФОРМ — общий с форматом Конфигуратора, чтобы
     // одна и та же форма в двух выгрузках давала одинаковые имена событий.
     use super::forms::form_event_to_russian;
 
     let mut reader = Reader::from_str(content);
-    reader.config_mut().trim_text(true);
+    // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
+    // только после сборки.
+    reader.config_mut().trim_text(false);
     let mut out: Vec<FormHandler> = Vec::new();
     let mut buf = Vec::new();
 
     let mut in_handlers = false;
     let mut cur_event: Option<String> = None;
     let mut cur_name: Option<String> = None;
+    // Команды формы в EDT лежат отдельной секцией: `<formCommands>` с прямым
+    // `<name>` (имя команды, оно же видно на кнопке) и
+    // `<action><handler><name>` (процедура-обработчик). Раскладка отличается от
+    // Конфигуратора, где команда — `<Command name=…><Action>Процедура</Action>`,
+    // поэтому разбор свой, а результат — тот же: привязка с `kind = "command"`.
+    let mut in_form_commands = false;
+    let mut commands_depth = 0usize;
+    let mut in_action = false;
+    let mut cur_command: Option<String> = None;
+    let mut cur_command_handler: Option<String> = None;
     // 0 — нет; 1 — ждём текст <event>; 2 — ждём текст <name> обработчика;
-    // 3 — ждём текст <name> элемента формы.
+    // 3 — ждём текст <name> элемента формы; 4 — ждём текст <name> команды формы;
+    // 5 — ждём текст <name> процедуры-обработчика команды.
     let mut tt = 0u8;
     // Элементы формы вложены друг в друга тегами <items>; имя элемента —
     // прямой дочерний <name>. Владелец обработчика — ближайший открытый
     // <items>; пусто — обработчик самой формы (его <handlers> лежат в корне).
     let mut depth = 0usize;
     let mut items_stack: Vec<(usize, Option<String>)> = Vec::new();
+    let mut acc = String::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -821,8 +1017,19 @@ pub fn parse_mdo_form_handlers(content: &str) -> Vec<FormHandler> {
                         cur_event = None;
                         cur_name = None;
                     }
+                    "formCommands" => {
+                        in_form_commands = true;
+                        commands_depth = depth;
+                        cur_command = None;
+                        cur_command_handler = None;
+                    }
+                    "action" if in_form_commands => in_action = true,
                     "event" if in_handlers => tt = 1,
                     "name" if in_handlers => tt = 2,
+                    // Имя команды формы: прямой дочерний <name> у <formCommands>.
+                    "name" if in_form_commands && depth == commands_depth + 1 => tt = 4,
+                    // Имя процедуры-обработчика команды: <action><handler><name>.
+                    "name" if in_action => tt = 5,
                     // Имя элемента формы: <name> прямо внутри своего <items>.
                     // Вложенные <name> подсказки и контекстного меню лежат
                     // глубже и под это условие не подходят.
@@ -838,12 +1045,18 @@ pub fn parse_mdo_form_handlers(content: &str) -> Vec<FormHandler> {
             }
             Ok(Event::Text(t)) => {
                 if tt != 0 {
-                    let txt = t
-                        .unescape()
-                        .map(|s| s.into_owned())
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string();
+                    let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                    acc.push_str(&txt);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if tt != 0 {
+                    acc.push_str(&general_ref_text(&r));
+                }
+            }
+            Ok(Event::End(e)) => {
+                if tt != 0 {
+                    let txt = std::mem::take(&mut acc).trim().to_string();
                     if tt == 1 && !txt.is_empty() {
                         cur_event = Some(txt);
                     } else if tt == 2 && !txt.is_empty() {
@@ -852,11 +1065,13 @@ pub fn parse_mdo_form_handlers(content: &str) -> Vec<FormHandler> {
                         if let Some((_, item_name)) = items_stack.last_mut() {
                             *item_name = Some(txt);
                         }
+                    } else if tt == 4 && !txt.is_empty() {
+                        cur_command = Some(txt);
+                    } else if tt == 5 && !txt.is_empty() {
+                        cur_command_handler = Some(txt);
                     }
                     tt = 0;
                 }
-            }
-            Ok(Event::End(e)) => {
                 let local = local_name(&String::from_utf8_lossy(e.name().as_ref())).to_string();
                 if local == "handlers" {
                     if let (Some(ev), Some(nm)) = (cur_event.take(), cur_name.take()) {
@@ -867,14 +1082,39 @@ pub fn parse_mdo_form_handlers(content: &str) -> Vec<FormHandler> {
                             event: form_event_to_russian(&ev).to_string(),
                             handler: nm,
                             element,
+                            // Секция <handlers> — это события формы; команды
+                            // разбираются отдельно, из <formCommands>.
+                            kind: "event",
                         });
                     }
                     in_handlers = false;
+                }
+                if local == "action" {
+                    in_action = false;
+                }
+                if local == "formCommands" {
+                    // Команда без обработчика (например, действие — открытие
+                    // формы) привязки не даёт: выдумывать процедуру нельзя.
+                    if let (Some(cmd), Some(proc)) =
+                        (cur_command.take(), cur_command_handler.take())
+                    {
+                        out.push(FormHandler {
+                            event: cmd,
+                            handler: proc,
+                            element: None,
+                            kind: "command",
+                        });
+                    }
+                    in_form_commands = false;
                 }
                 if local == "items" {
                     items_stack.pop();
                 }
                 depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Empty(_)) => {
+                tt = 0;
+                acc.clear();
             }
             Ok(Event::Eof) => break,
             Err(_) => break,
@@ -897,7 +1137,9 @@ pub fn parse_mdo_event_subscription(
     use super::event_subscriptions::event_to_russian;
 
     let mut reader = Reader::from_str(content);
-    reader.config_mut().trim_text(true);
+    // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
+    // только после сборки.
+    reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
 
     let mut depth = 0i32;
@@ -908,6 +1150,7 @@ pub fn parse_mdo_event_subscription(
     let mut in_source = false;
     // 0 нет; 1 name; 2 event; 3 handler; 4 types(source).
     let mut tt = 0u8;
+    let mut acc = String::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -928,12 +1171,18 @@ pub fn parse_mdo_event_subscription(
             }
             Ok(Event::Text(t)) => {
                 if tt != 0 {
-                    let txt = t
-                        .unescape()
-                        .map(|s| s.into_owned())
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string();
+                    let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                    acc.push_str(&txt);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if tt != 0 {
+                    acc.push_str(&general_ref_text(&r));
+                }
+            }
+            Ok(Event::End(e)) => {
+                if tt != 0 {
+                    let txt = std::mem::take(&mut acc).trim().to_string();
                     if !txt.is_empty() {
                         match tt {
                             1 => name = Some(txt),
@@ -945,13 +1194,15 @@ pub fn parse_mdo_event_subscription(
                     }
                     tt = 0;
                 }
-            }
-            Ok(Event::End(e)) => {
                 let local = local_name(&String::from_utf8_lossy(e.name().as_ref())).to_string();
                 if local == "source" {
                     in_source = false;
                 }
                 depth -= 1;
+            }
+            Ok(Event::Empty(_)) => {
+                tt = 0;
+                acc.clear();
             }
             Ok(Event::Eof) => break,
             Err(_) => break,
@@ -972,16 +1223,41 @@ pub fn parse_mdo_event_subscription(
 /// типов (`src/`, где лежат `Catalogs/`, `Documents/` и т.д.).
 /// Признак EDT: файл `<...>/Configuration/Configuration.mdo`.
 pub fn detect_edt_src(repo_root: &Path) -> Option<PathBuf> {
+    const MAX_MARKER_DEPTH: usize = 4;
+    const CONFIG_DIR: &str = "Configuration";
+    const MARKER: &str = "Configuration.mdo";
+    let filter = crate::index_extras::DirFilter::load(repo_root);
     for entry in WalkDir::new(repo_root)
-        .max_depth(4)
+        .max_depth(MAX_MARKER_DEPTH)
         .into_iter()
+        .filter_entry(|e| {
+            if !e.file_type().is_dir() {
+                return e.file_name() == MARKER;
+            }
+            if !filter.allows(e) {
+                return false;
+            }
+            if e.depth() == MAX_MARKER_DEPTH - 2 {
+                // Осталось два уровня. Проверка точных путей позволяет не
+                // перебирать содержимое больших каталогов объектов 1С.
+                // При наличии кандидата или ошибке проверяем его обычным
+                // обходом: он сохраняет регистр, фильтры и порядок выбора.
+                return e
+                    .path()
+                    .join(CONFIG_DIR)
+                    .join(MARKER)
+                    .try_exists()
+                    .unwrap_or(true)
+                    || (e.file_name() == CONFIG_DIR
+                        && e.path().join(MARKER).try_exists().unwrap_or(true));
+            }
+            e.depth() < MAX_MARKER_DEPTH - 1 || e.file_name() == CONFIG_DIR
+        })
         .filter_map(|e| e.ok())
     {
-        if entry.file_type().is_file()
-            && entry.file_name().to_str() == Some("Configuration.mdo")
-        {
+        if entry.file_type().is_file() && entry.file_name() == MARKER {
             if let Some(cfg_dir) = entry.path().parent() {
-                if cfg_dir.file_name().and_then(|s| s.to_str()) == Some("Configuration") {
+                if cfg_dir.file_name().is_some_and(|name| name == CONFIG_DIR) {
                     if let Some(src) = cfg_dir.parent() {
                         return Some(src.to_path_buf());
                     }
@@ -1033,7 +1309,9 @@ pub fn parse_mdo_config_refs(
     }
 
     let mut reader = Reader::from_str(content);
-    reader.config_mut().trim_text(true);
+    // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
+    // только после сборки.
+    reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
 
     let mut depth = 0i32;
@@ -1047,6 +1325,7 @@ pub fn parse_mdo_config_refs(
     let mut ca_meta: Option<String> = None;
     let mut ca_use: Option<String> = None;
     let mut out: Vec<(&'static str, String, String, bool, bool)> = Vec::new();
+    let mut acc = String::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -1075,20 +1354,30 @@ pub fn parse_mdo_config_refs(
             }
             Ok(Event::Text(t)) => {
                 if want != Want::None {
-                    let txt = t
-                        .unescape()
-                        .map(|s| s.into_owned())
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string();
+                    let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                    acc.push_str(&txt);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if want != Want::None {
+                    acc.push_str(&general_ref_text(&r));
+                }
+            }
+            Ok(Event::End(e)) => {
+                if want != Want::None {
+                    let txt = std::mem::take(&mut acc).trim().to_string();
                     if !txt.is_empty() {
                         match want {
                             Want::SubsystemContent => {
                                 out.push(("subsystem_content", txt, String::new(), false, false))
                             }
-                            Want::ExchangeContent => {
-                                out.push(("exchange_plan_content", txt, String::new(), false, false))
-                            }
+                            Want::ExchangeContent => out.push((
+                                "exchange_plan_content",
+                                txt,
+                                String::new(),
+                                false,
+                                false,
+                            )),
                             Want::FoContent => out.push((
                                 "functional_option_content",
                                 txt,
@@ -1132,14 +1421,18 @@ pub fn parse_mdo_config_refs(
                     }
                     want = Want::None;
                 }
-            }
-            Ok(Event::End(e)) => {
                 let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 match local_name(&raw) {
                     "content" => {
                         in_content = false;
                         if let (Some(meta), Some("Use")) = (ca_meta.take(), ca_use.as_deref()) {
-                            out.push(("common_attribute_content", meta, String::new(), false, false));
+                            out.push((
+                                "common_attribute_content",
+                                meta,
+                                String::new(),
+                                false,
+                                false,
+                            ));
                         }
                         ca_use = None;
                     }
@@ -1147,6 +1440,10 @@ pub fn parse_mdo_config_refs(
                     _ => {}
                 }
                 depth -= 1;
+            }
+            Ok(Event::Empty(_)) => {
+                want = Want::None;
+                acc.clear();
             }
             Ok(Event::Eof) => break,
             Err(_) => break,
@@ -1209,12 +1506,15 @@ pub fn parse_mdo_root_uuid(content: &str) -> Option<String> {
 /// формы (`Form.form`) нет вовсе, поэтому для перечня модулей его берут отсюда.
 pub fn parse_mdo_child_uuid(content: &str, container: &str, child_name: &str) -> Option<String> {
     let mut reader = Reader::from_str(content);
-    reader.config_mut().trim_text(true);
+    // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
+    // только после сборки.
+    reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
 
     let mut depth = 0i32;
     let mut current: Option<String> = None; // uuid открытого контейнера
     let mut want_name = false;
+    let mut acc = String::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -1234,13 +1534,18 @@ pub fn parse_mdo_child_uuid(content: &str, container: &str, child_name: &str) ->
             }
             Ok(Event::Text(t)) => {
                 if want_name {
-                    want_name = false;
-                    let txt = t
-                        .unescape()
-                        .map(|s| s.into_owned())
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string();
+                    let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                    acc.push_str(&txt);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if want_name {
+                    acc.push_str(&general_ref_text(&r));
+                }
+            }
+            Ok(Event::End(e)) => {
+                if want_name {
+                    let txt = std::mem::take(&mut acc).trim().to_string();
                     if txt == child_name {
                         if let Some(u) = current.take() {
                             if !u.is_empty() {
@@ -1248,14 +1553,17 @@ pub fn parse_mdo_child_uuid(content: &str, container: &str, child_name: &str) ->
                             }
                         }
                     }
+                    want_name = false;
                 }
-            }
-            Ok(Event::End(e)) => {
                 let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 if depth == 2 && local_name(&raw) == container {
                     current = None;
                 }
                 depth -= 1;
+            }
+            Ok(Event::Empty(_)) => {
+                want_name = false;
+                acc.clear();
             }
             Ok(Event::Eof) => break,
             Err(_) => break,
@@ -1269,6 +1577,37 @@ pub fn parse_mdo_child_uuid(content: &str, container: &str, child_name: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edt_detection_checks_marker_parent_and_depth() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        for dir in [
+            "proj/src/Other",
+            "proj/wrong/configuration",
+            "proj/too/deep/Configuration",
+        ] {
+            let path = repo.join(dir);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("Configuration.mdo"), "").unwrap();
+        }
+        assert_eq!(detect_edt_src(repo), None);
+
+        let src = repo.join("proj/src");
+        let dir = src.join("Configuration");
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("Configuration.mdo");
+        std::fs::write(&marker, "").unwrap();
+        assert_eq!(detect_edt_src(repo), Some(src));
+
+        let shallower = repo.join("proj/Configuration");
+        std::fs::create_dir_all(&shallower).unwrap();
+        let moved_marker = shallower.join("Configuration.mdo");
+        std::fs::rename(marker, &moved_marker).unwrap();
+        assert_eq!(detect_edt_src(repo), Some(repo.join("proj")));
+        std::fs::remove_file(moved_marker).unwrap();
+        assert_eq!(detect_edt_src(repo), None);
+    }
 
     const CATALOG_MDO: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <mdclass:Catalog xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:core="http://g5.1c.ru/v8/dt/mcore" xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="cf336ad9">
@@ -1302,6 +1641,18 @@ mod tests {
         assert_eq!(h.2.as_deref(), Some("Присоединенные файлы"));
     }
 
+    /// Именованная и числовая XML-сущности делят значение на части; шапка
+    /// должна собрать их в один синоним без потери пробелов и символов.
+    #[test]
+    fn сущности_в_синониме_mdo_сохраняются() {
+        let xml = r#"<mdclass:Catalog xmlns:mdclass="m">
+          <name>Партнёры</name>
+          <synonym><key>ru</key><value>Отдел &amp; Партнёры &#1040;</value></synonym>
+        </mdclass:Catalog>"#;
+        let header = parse_mdo_header(xml).unwrap();
+        assert_eq!(header.2.as_deref(), Some("Отдел & Партнёры А"));
+    }
+
     #[test]
     fn structure_skips_standard_attrs_and_reads_user_attrs() {
         let s = parse_mdo_structure_xml(CATALOG_MDO).unwrap();
@@ -1328,7 +1679,9 @@ mod tests {
         assert!(edges
             .iter()
             .all(|e| e.from_path == "Автор" && e.link_kind == "attr" && e.is_composite));
-        assert!(edges.iter().any(|e| e.to_object == "Catalog.ВнешниеПользователи"));
+        assert!(edges
+            .iter()
+            .any(|e| e.to_object == "Catalog.ВнешниеПользователи"));
         assert!(edges.iter().any(|e| e.to_object == "Catalog.Пользователи"));
     }
 
@@ -1356,7 +1709,10 @@ mod tests {
         assert_eq!(s.tabular_sections[0].name, "Товары");
         assert_eq!(s.tabular_sections[0].attributes[0].name, "Номенклатура");
         // Свойства проведения.
-        assert!(s.posting.iter().any(|(k, v)| k == "Posting" && v == "Allow"));
+        assert!(s
+            .posting
+            .iter()
+            .any(|(k, v)| k == "Posting" && v == "Allow"));
         assert!(s
             .posting
             .iter()
@@ -1366,7 +1722,9 @@ mod tests {
         // recorder: 2 регистра; attr: Организация; tabular_attr: Товары.Номенклатура.
         let rec: Vec<_> = edges.iter().filter(|e| e.link_kind == "recorder").collect();
         assert_eq!(rec.len(), 2);
-        assert!(rec.iter().any(|e| e.to_object == "AccumulationRegister.ПрочиеРасчеты"));
+        assert!(rec
+            .iter()
+            .any(|e| e.to_object == "AccumulationRegister.ПрочиеРасчеты"));
         assert!(edges
             .iter()
             .any(|e| e.link_kind == "attr" && e.to_object == "Catalog.Организации"));
@@ -1390,7 +1748,10 @@ mod tests {
         assert_eq!(s.dimensions.len(), 2);
         assert_eq!(s.resources.len(), 1);
         assert_eq!(s.resources[0].type_str, "Число");
-        assert!(s.properties.iter().any(|(k, v)| k == "RegisterType" && v == "Balance"));
+        assert!(s
+            .properties
+            .iter()
+            .any(|(k, v)| k == "RegisterType" && v == "Balance"));
 
         let edges = parse_mdo_datalinks_xml(REGISTER_MDO).unwrap();
         // Оба измерения ссылочные → register_dim; ресурс (Число) — не ссылка.
@@ -1442,6 +1803,40 @@ mod tests {
             .map(|e| e.to_object.as_str())
             .collect();
         assert_eq!(owners, vec!["Catalog.Контрагенты", "Catalog.Организации"]);
+    }
+
+    /// Свойство-ссылка шапки в EDT (`<mainDataCompositionSchema>`) даёт то же
+    /// ребро `metadata_property`, что и `<MainDataCompositionSchema>` формата
+    /// Конфигуратора, — с каноническим `from_path`, чтобы графы двух форматов
+    /// не расходились. Пустое свойство ребра не даёт.
+    #[test]
+    fn main_data_composition_schema_gives_edge() {
+        let mdo = r#"<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:Report xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="r">
+  <name>АнализНачисленийИУдержаний</name>
+  <mainDataCompositionSchema>Report.АнализНачисленийИУдержаний.Template.ОсновнаяСхемаКомпоновкиДанных</mainDataCompositionSchema>
+  <templates uuid="t1"><name>ОсновнаяСхемаКомпоновкиДанных</name></templates>
+</mdclass:Report>"#;
+        let edges = parse_mdo_datalinks_xml(mdo).unwrap();
+        let props: Vec<_> = edges
+            .iter()
+            .filter(|e| e.link_kind == "metadata_property")
+            .collect();
+        assert_eq!(props.len(), 1, "одно свойство-ссылка: {:?}", edges);
+        assert_eq!(props[0].from_path, "MainDataCompositionSchema");
+        assert_eq!(
+            props[0].to_object,
+            "Report.АнализНачисленийИУдержаний.Template.ОсновнаяСхемаКомпоновкиДанных"
+        );
+
+        // Основная схема не задана — EDT пишет свойство пустым элементом.
+        let empty = r#"<mdclass:Report xmlns:mdclass="m" uuid="r">
+  <name>Отчет</name><mainDataCompositionSchema/></mdclass:Report>"#;
+        let e = parse_mdo_datalinks_xml(empty).unwrap();
+        assert!(
+            e.iter().all(|x| x.link_kind != "metadata_property"),
+            "пустое свойство ребра не даёт: {e:?}"
+        );
     }
 
     #[test]
@@ -1515,8 +1910,14 @@ mod tests {
     fn edt_type_normalization() {
         assert_eq!(edt_type_to_cfg("String"), "xs:string");
         assert_eq!(edt_type_to_cfg("Number"), "xs:decimal");
-        assert_eq!(edt_type_to_cfg("CatalogRef.Товары"), "cfg:CatalogRef.Товары");
-        assert_eq!(edt_type_to_cfg("DefinedType.Сумма"), "cfg:DefinedType.Сумма");
+        assert_eq!(
+            edt_type_to_cfg("CatalogRef.Товары"),
+            "cfg:CatalogRef.Товары"
+        );
+        assert_eq!(
+            edt_type_to_cfg("DefinedType.Сумма"),
+            "cfg:DefinedType.Сумма"
+        );
         assert_eq!(edt_type_to_cfg("AnyRef"), "cfg:AnyRef");
     }
 
@@ -1536,6 +1937,54 @@ mod tests {
         assert!(!h.iter().any(|x| x.handler == "НеБрать"));
         // Обработчики лежат в корне формы — владельца-элемента у них нет.
         assert!(h.iter().all(|x| x.element.is_none()));
+    }
+
+    /// Команда формы в EDT: имя команды — прямой `<name>` у `<formCommands>`,
+    /// процедура — `<action><handler><name>`. Платформа зовёт её так же, как
+    /// событие, и без этого разбора обработчик кнопки выглядел неиспользуемым.
+    #[test]
+    fn edt_form_command_action_is_parsed() {
+        let form = r#"<?xml version="1.0" encoding="UTF-8"?>
+<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <handlers><event>OnCreateAtServer</event><name>ПриСозданииНаСервере</name></handlers>
+  <formCommands>
+    <name>ЗаполнитьПоШаблону</name>
+    <id>1</id>
+    <use><common>true</common></use>
+    <action xsi:type="form:FormCommandHandlerContainer">
+      <handler><name>ЗаполнитьПоШаблонуОбработчик</name></handler>
+    </action>
+    <currentRowUse>DontUse</currentRowUse>
+  </formCommands>
+  <formCommands>
+    <name>ПоказатьСводку</name>
+    <id>2</id>
+  </formCommands>
+  <items xsi:type="form:Button">
+    <name>КнопкаШаблон</name>
+    <id>5</id>
+    <commandName>Form.Command.ЗаполнитьПоШаблону</commandName>
+  </items>
+</form:Form>"#;
+        let h = parse_mdo_form_handlers(form);
+        let cmd = h
+            .iter()
+            .find(|x| x.kind == "command")
+            .expect("команда формы должна разобраться");
+        assert_eq!(
+            cmd.event, "ЗаполнитьПоШаблону",
+            "имя команды — как на кнопке"
+        );
+        assert_eq!(cmd.handler, "ЗаполнитьПоШаблонуОбработчик");
+        assert_eq!(cmd.element, None);
+        // Событие формы осталось событием и не потерялось.
+        assert!(h
+            .iter()
+            .any(|x| x.kind == "event" && x.handler == "ПриСозданииНаСервере"));
+        // Команда без обработчика привязки не даёт.
+        assert!(!h.iter().any(|x| x.event == "ПоказатьСводку"));
+        // Имя кнопки командой не становится.
+        assert!(!h.iter().any(|x| x.event == "КнопкаШаблон"));
     }
 
     #[test]
@@ -1635,10 +2084,7 @@ mod tests {
             ],
             "строковый тип ребром не становится"
         );
-        assert!(
-            refs.iter().all(|r| r.3),
-            "две цели — составной тип"
-        );
+        assert!(refs.iter().all(|r| r.3), "две цели — составной тип");
 
         // Функциональная опция: расположение (объект + сырое значение) и состав.
         let fo = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1705,7 +2151,11 @@ mod tests {
                     "Catalog.КРБ_ВидыСудов".to_string(),
                     String::new()
                 ),
-                ("common_attribute_content", "Document.Заявка".to_string(), String::new()),
+                (
+                    "common_attribute_content",
+                    "Document.Заявка".to_string(),
+                    String::new()
+                ),
             ]
         );
 
@@ -1729,5 +2179,56 @@ mod tests {
                 true
             )]
         );
+    }
+
+    /// Макеты объекта в EDT описаны элементами `<templates>` внутри `.mdo`
+    /// владельца: имя, синоним (ru) и вид. Вид по умолчанию EDT не пишет —
+    /// это табличный документ.
+    #[test]
+    fn templates_read_name_synonym_and_type() {
+        let mdo = r#"<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:Report xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="r">
+  <name>АнализНачисленийИУдержаний</name>
+  <synonym><key>ru</key><value>Анализ начислений и удержаний</value></synonym>
+  <mainDataCompositionSchema>Report.АнализНачисленийИУдержаний.Template.ОсновнаяСхемаКомпоновкиДанных</mainDataCompositionSchema>
+  <templates uuid="t1">
+    <name>ОсновнаяСхемаКомпоновкиДанных</name>
+    <synonym><key>ru</key><value>Основная схема компоновки данных</value></synonym>
+    <templateType>DataCompositionSchema</templateType>
+  </templates>
+  <templates uuid="t2">
+    <name>ПФ_MXL_РасчетныйЛисток</name>
+    <synonym><key>ru</key><value>Расчетный листок</value></synonym>
+  </templates>
+  <templates uuid="t3">
+    <name>БезСинонима</name>
+  </templates>
+</mdclass:Report>"#;
+        let t = parse_mdo_templates(mdo);
+        assert_eq!(t.len(), 3, "три макета: {t:?}");
+        assert_eq!(t[0].name, "ОсновнаяСхемаКомпоновкиДанных");
+        assert_eq!(t[0].template_type, "DataCompositionSchema");
+        assert_eq!(
+            t[0].synonym.as_deref(),
+            Some("Основная схема компоновки данных")
+        );
+        // Вид по умолчанию в EDT не пишется → табличный документ.
+        assert_eq!(t[1].name, "ПФ_MXL_РасчетныйЛисток");
+        assert_eq!(t[1].template_type, "SpreadsheetDocument");
+        assert_eq!(t[1].synonym.as_deref(), Some("Расчетный листок"));
+        assert_eq!(t[2].template_type, "SpreadsheetDocument");
+        assert_eq!(t[2].synonym, None);
+        // Синоним САМОГО объекта макетом не считается.
+        assert!(!t.iter().any(|x| x.name == "АнализНачисленийИУдержаний"));
+    }
+
+    #[test]
+    fn templates_absent_gives_empty_vec() {
+        let mdo = r#"<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="c">
+  <name>Товары</name>
+  <synonym><key>ru</key><value>Товары</value></synonym>
+</mdclass:Catalog>"#;
+        assert!(parse_mdo_templates(mdo).is_empty());
     }
 }

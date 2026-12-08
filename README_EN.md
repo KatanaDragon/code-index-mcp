@@ -12,18 +12,20 @@ Published on Infostart: [Code Index — структурный поиск по �
 
 **Rust-native code index for AI agents. Static binary. Production-grade BSL/1C support.**
 
-One static binary for Windows/Linux/macOS — no runtime, no dependencies. Indexes large repositories in seconds, returns results to AI agents over MCP in milliseconds. 32 tools: 20 universal + 12 BSL-specific for 1C:Enterprise configurations.
+One static binary for Windows/Linux/macOS — no runtime, no dependencies. Indexes large repositories in seconds, returns results to AI agents over MCP in milliseconds. 42 tools: 25 universal + 17 BSL-specific for 1C:Enterprise configurations.
 
 ## What's inside
 
 - **Performance.** An 88K-file accounting configuration indexes from scratch in 5 min 51 s, starts up on an existing index in 5.3 s, and answers a query in about 10 ms. Production-grade for 100K+ file monorepos.
-- **32 MCP tools.** 20 universal (functions, classes, callers/callees, file content, grep) + 12 BSL-tools (object structure & profile, form handlers, event subscriptions, call graph, data links, register writers, role rights, impact map, read-only SQL).
+- **37 MCP tools.** 20 universal (functions, classes, callers/callees, file content, grep) + 17 BSL-tools (object structure & profile, form handlers, event subscriptions, call graph, call-site context and code skeleton (`query_call_sites`, `get_node_structure`, `get_line_context`), data links, register writers, posting mechanism map, role rights, impact map, data composition schema, read-only SQL).
 - **Native BSL/1C.** Parses both Configurator (XML) and 1C:EDT (`.mdo`) exports of 1C:Enterprise 8.3 configurations. Data-link graph (object→object edges via reference types in attributes) — 65,421 edges for a typical accounting configuration.
 - **Federation.** One MCP server can serve multiple repositories across machines — pass `repo: "alias"` in each tool call.
 - **Compressed content storage.** File contents stored in SQLite via zstd, cheap random-access reads for AI agents.
 - **Tree-sitter AST.** 14 languages with full parsing (Python, JavaScript, TypeScript, Java, Rust, Go, PHP, C, C++, C#, Ruby, Swift, 1C (BSL), HTML) + full-text indexing for 50+ text formats.
 
 Connects to Claude Code, Cursor, any MCP client over HTTP.
+
+Object names and paths account for Unicode NFC and NFD forms, including those found on macOS. Physical paths retain their on-disk spelling; when several files share a normalized name, use the exact path. To recover structures and links missed by an older indexer in an NFD export, run `bsl-indexer index <path> --force` (data version 6) after stopping processes using the index.
 
 ## Problem
 
@@ -56,7 +58,7 @@ A compiled Rust binary with **one-writer / many-readers** architecture:
 | Swift | tree-sitter-swift | `.swift` (v0.46.0) |
 | 1C (BSL) | tree-sitter-bsl | `.bsl`, `.os` |
 | XML (1C) | quick-xml | `.xml` (configuration metadata) |
-| 1C:EDT metadata | quick-xml | `.mdo`, `.form`, `.rights` (v0.53.0) |
+| 1C:EDT metadata | quick-xml | `.mdo`, `.form`, `.rights` (v0.53.0), `.dcs` — composition schemas and template passports (v1.3.0) |
 | HTML | tree-sitter-html | `.html`, `.htm` (v0.7.1, by user request — see HTML-specific mapping below) |
 
 `.h` is ambiguous between C and C++: it is parsed as C++ when the repository language is `cpp`, otherwise as C. The repository language is taken from `daemon.toml` or auto-detected by the prevailing extension.
@@ -133,7 +135,13 @@ The `postinstall` step downloads the prebuilt native binary for your platform (W
 npx @regsorm/code-index-mcp serve --path /path/to/your/repo
 ```
 
-Also published to the [official MCP Registry](https://registry.modelcontextprotocol.io/) as `io.github.Regsorm/code-index`. This wrapper ships only the public `code-index` binary (no 1C support); for `bsl-indexer` build from source.
+Also published to the [official MCP Registry](https://registry.modelcontextprotocol.io/) as `io.github.Regsorm/code-index`. This wrapper ships only the public `code-index` binary (no 1C support); for `bsl-indexer` take the release archive from GitHub or build from source.
+
+`serve` only reads the index — the background daemon builds it. Without a running daemon (`npx @regsorm/code-index-mcp daemon run`) and the `CODE_INDEX_HOME` variable, tools answer `daemon_offline`; see [Set up the background daemon](#set-up-the-background-daemon-v05).
+
+### Manual installation, step by step (Windows)
+
+No npm, no scripts: download the release archive, put the file into a folder, create `daemon.toml`, start, connect a client, set up autostart — [docs/manual-install_EN.md](docs/manual-install_EN.md).
 
 ### Build from source
 
@@ -226,7 +234,7 @@ Portable layout: one folder for everything (binary + config + runtime files). Po
    code-index daemon stop
    ```
 
-`CODE_INDEX_HOME` is **required** — there is no fallback. If it is unset, both `daemon` and `serve` exit with an error explaining how to set it.
+`CODE_INDEX_HOME` is **required** — there is no fallback. If it is unset, `daemon run` exits with an error showing how to set it. `serve` still starts, but answers every tool call with `daemon_offline` carrying the same explanation.
 
 > **Troubleshooting — "daemon not running / runtime-info missing" even though the daemon IS running.**
 >
@@ -243,6 +251,8 @@ code-index index /path/to/project
 code-index stats --path /path/to/project --json
 ```
 
+The CLI commands read the ready index. The MCP server (`serve`) still needs the daemon: without it tools answer `daemon_offline` even when `.code-index/index.db` is already built.
+
 ### Run as MCP server (read-only)
 
 ```bash
@@ -253,7 +263,7 @@ This is a thin read-only client of the daemon. It does not index anything itself
 
 ### Transports (stdio vs HTTP)
 
-`serve` supports two transports:
+`serve` supports two transports. In both, the daemon builds the index and must be running. The HTTP server is built into the binary itself — no separate web server is needed; it binds to `127.0.0.1` by default.
 
 | Transport | Process model | When to use |
 |-----------|---------------|-------------|
@@ -270,22 +280,29 @@ code-index serve --transport http --port 8011 --config /etc/code-index/daemon.to
 
 `--path` can be repeated in `alias=dir` form (multi-repo mode). Each tool call takes a `repo` parameter to select which repository to query. Without `=`, the single path uses `alias=default` (backward-compatible).
 
+For stdio, each folder in `--path` must be listed in `daemon.toml` (path letter case does not matter), otherwise the answer is `not_started` asking to add the path and run `daemon reload`. The alias comes from `--path`, not from `daemon.toml`; a call with an alias the server does not know gets `unknown_repo` with the list of available ones.
+
 In HTTP mode, if `--config` is provided, aliases are taken from `[[paths]]` entries of `daemon.toml`: explicit `alias = "..."`, or derived from the path's last segment (lowercased, spaces → `_`) when not set. CLI `--path` takes precedence over the config file.
+
+For a shared HTTP server on a dedicated machine there is a [repository admin web panel](deploy/admin-panel/README_EN.md): repositories with status and sizes, adding from git, ZIP or a directory, deletion — without editing `daemon.toml` by hand.
 
 ## Connecting to Claude Code
 
-Add to `.mcp.json` in your project root. For `stdio`:
+Add to `.mcp.json` in your project root. For `stdio` (daemon running, project folder listed in `daemon.toml`):
 
 ```json
 {
   "mcpServers": {
     "code-index": {
       "command": "npx",
-      "args": ["-y", "@regsorm/code-index-mcp", "serve", "--path", "."]
+      "args": ["-y", "@regsorm/code-index-mcp", "serve", "--path", "."],
+      "env": { "CODE_INDEX_HOME": "C:\\tools\\code-index" }
     }
   }
 }
 ```
+
+`CODE_INDEX_HOME` in `env` is the same absolute path the daemon uses: the client may not see the system variable.
 
 For a shared HTTP process:
 
@@ -300,7 +317,30 @@ For a shared HTTP process:
 }
 ```
 
+### Guard: reading through the index (optional)
+
+`code-index-guard` is a `PreToolUse` hook for Claude Code and Codex CLI from the same workspace
+(`crates/code-index-guard`). It denies native `Read`/`Grep`/`Glob` and shell reads (`cat`, `rg`,
+`Get-Content`, …) only for files the index actually serves, and points the model to the
+code-index tool instead. A new, not yet indexed, excluded or oversized file is read as usual.
+Indexed folders come from `daemon.toml`; hook events can optionally be written to an SQLite
+database (the `events_db` key). Build: `cargo build --release -p code-index-guard`; install and
+configuration — [crates/code-index-guard/README.md](crates/code-index-guard/README.md) (in Russian).
+
+### Copying a project with its ready index
+
+`code-index-copy` from the same workspace (`crates/code-index-copy`) copies the root of a git
+working tree — the files under version control with their modification times, or a `git worktree`
+on a new branch — and carries `.code-index/index.db` over via SQLite backup. On start the copy's
+daemon only reconciles files against the database and re-parses nothing. Source files outside git
+are removed from the copy's database with their cells overwritten; the copy's index configs
+(`daemon.toml` with `[[cache_targets]]`, `serve.toml`) are written with `--index-home`. The report
+is one JSON line. Build: `cargo build --release -p code-index-copy`; options and exit codes —
+[crates/code-index-copy/README.md](crates/code-index-copy/README.md) (in Russian).
+
 ## MCP Tools
+
+For 1C, `find_symbol` matches variable names case-insensitively and returns file paths for variables and imports. `get_role_rights` accepts a role such as `role="Роль.полныеправа"`. `get_form_handlers` matches the owner, form and element regardless of case or Unicode normalization form. `get_event_subscriptions` does the same for events and handler modules. Responses retain spelling from the index.
 
 | Tool | Description |
 |------|-------------|
@@ -309,24 +349,69 @@ For a shared HTTP process:
 | `get_function` | Get function by exact name (case-insensitive fallback; **(v0.44.0)** on 0 matches returns `did_you_mean` with similar names) |
 | `get_class` | Get class by exact name (case-insensitive fallback; **(v0.44.0)** on 0 matches returns `did_you_mean` with similar names) |
 | `get_object_structure` | Structure of a 1C object. **v0.63.0:** object templates are now in the registry — a row `Catalog.X.Template.Y` with the owner, the template kind and a `content_indexed` flag (large templates stay out of the index, yet the template itself is visible and findable by name) |
-| `get_callers` | Who calls this function? A bare name of a 1C common- or manager-module procedure is expanded with `Module.Name` / `Справочники.X.Name` forms derived from its definition site (contour build 2026-09-08); a qualified `Module.Name` means that module's procedure: prefixed calls in any form (`Справочники.X.Name` and `Catalogs.X.Name`) plus bare calls from inside the module itself; with a bare name, same-named procedures of other modules are told apart by `path` (likewise `get_callees`, `get_call_tree`, `find_path`, build 2026-12-08). **(v0.35.0)** each row carries the caller's source `path` (distinguishes same-named callers from different files). **v0.62.0:** for 1C configurations, form event handler bindings (`kind: form_binding`) are added to the code callers — such a procedure is run by the platform per an entry in the form description and has no call in the code; when the name belongs to several procedures, a single record with a sample `get_form_handlers` call arrives instead of a list |
-| `get_callees` | What does this function call? **(v0.35.0)** each row carries the source `path` |
-| `find_path` | **(v0.23.0)** Shortest path in the call graph between two functions `from`→`to` (iterative cycle-safe BFS over unique `calls` nodes, `max_depth=5`, any language). Returns path edges `[{caller, callee, line}]`. **v0.57.0:** an empty answer carries walk cut-off flags `walk_depth_exhausted` / `walk_nodes_capped`, and the hint distinguishes «hit the node cap», «ran out of depth» and «exhausted the reachable subgraph» — all three used to look like «no path» |
-| `get_call_tree` | **(v0.23.0)** Call tree from a `root` function up to `max_depth` (default 3). `direction`: `callees`/`down` (downstream) or `callers`/`up`. Flat edge list `[{caller, callee, line, depth, path}]` (**(v0.35.0)** `path` = source file of each edge) + nested `{name, children}` tree; `max_nodes` cap |
+| `get_callers` | Who calls this function? **(v0.35.0)** each row carries the caller's source `path` (distinguishes same-named callers from different files). **v0.62.0:** for 1C configurations, form event handler bindings (`kind: form_binding`) are added to the code callers — such a procedure is run by the platform per an entry in the form description and has no call in the code; when the name belongs to several procedures, a single record with a sample `get_form_handlers` call arrives instead of a list. **v1.2.0:** for 1C configurations, qualified calls are found as well — `CommonModule.Method`, `Catalogs.Object.Method`, and `Variable.Method` from a form module when the method is exported from the object module of that form (a variable holding `FormAttributeToValue("Object")`); previously a bare name found only unqualified calls. **v1.10.0:** bindings now also cover event subscriptions (`kind: subscription`, listing the source objects), extension overrides in both directions (`extension_override` — "this procedure overrides a base one", `extension_override_target` — "this procedure is overridden by an extension") and handlers the platform calls by naming convention (`kind: platform_convention`: document posting and unposting, fill, write events, command handler, manager form choice). The file path identifies the module kind in both Designer and EDT exports, including common forms, so a same-named procedure in a common module is not treated as a platform handler. **v1.13.0:** `path_glob` scopes the result by the caller's file path (SQL pushdown); when several functions share the name, the response carries `ambiguous_name` — how many definitions there are, their `qualified_name`, path and line **KA build:** a bare name of a 1C common- or manager-module procedure is expanded with `Module.Name` / `Справочники.X.Name` forms from its definition site (CLI `get-callers` too); a qualified `Module.Name` means that module's procedure — prefixed calls in any qualifier form plus bare calls from inside the module. |
+| `get_callees` | What does this function call? Each row carries the source `path`. For 1C, `callee_path` and `callee_line` come from the call graph binding. A call such as `Query.Execute().Select()` appears as `().Select` without a definition when the receiver is unknown. A direct call through a verified `CommonModule("Name")` factory links to an exported method of the named module, and `CommonModule("Kind.Name")` to an exported method of the object's manager module when the SSL-style factory returns `ServerManagerModule` for the original dotted name and the repository has exactly one such manager module. `path_glob` filters the calling file. An ambiguous name returns `ambiguous_name` with the definitions. **KA build:** a qualified `Module.Name` is that module's procedure, edges taken from its definition file. |
+| `find_path` | **(v0.23.0)** Shortest path in the call graph between two functions `from`→`to` (iterative cycle-safe BFS over unique `calls` nodes, `max_depth=5`, any language). Returns path edges `[{caller, callee, line}]`. **v0.57.0:** an empty answer carries walk cut-off flags `walk_depth_exhausted` / `walk_nodes_capped`, and the hint distinguishes «hit the node cap», «ran out of depth» and «exhausted the reachable subgraph» — all three used to look like «no path». **v1.2.0:** in 1C the path continues through a call with a receiver — with the procedure the call graph bound it to **KA build:** `Module.Name` ends are resolved as a module procedure. |
+| `get_call_tree` | **(v0.23.0)** Call tree from a `root` function up to `max_depth` (default 3). `direction`: `callees`/`down` (downstream) or `callers`/`up`. Flat edge list `[{caller, callee, line, depth, path}]` (**(v0.35.0)** `path` = source file of each edge) + nested `{name, children}` tree; `max_nodes` cap. **v1.2.0:** in 1C qualified calls are added upwards (as in `get_callers`), and downwards a call with a receiver continues with the bound procedure; tree nodes are procedure names. **v1.2.2:** the response is size-limited (48 KB by default): the farthest edges are dropped, there is no `tree` field, the response carries `truncated`, `edges_total`, `edges_shown` and a hint on how to get the rest; `max_response_bytes` — the budget for one call. **v1.13.0:** `depth` is accepted as a synonym of `max_depth` **KA build:** a `Module.Name` root is that module's procedure, including unprefixed calls from inside the module. |
 | `find_symbol` | Search everywhere (functions, classes, variables, imports) |
 | `get_imports` | Imports by module or file |
 | `get_file_summary` | Complete file map without reading source |
 | `get_stats` | Index statistics |
 | `search_text` | Full-text search across text files |
-| `grep_body` | Substring or regex search in function/class bodies. Returns `match_lines` (first 3 line numbers) and `match_count` (total, if > 3). v0.7.0: optional `path_glob`, `context_lines` |
+| `grep_body` | Substring or regex search in function/class bodies. Returns `match_lines` (first 3 line numbers) and `match_count` (total, if > 3). v0.7.0: optional `path_glob`, `context_lines`. **v1.13.0:** `glob` is accepted as a synonym of `path_glob` |
 | `stat_file` | **(v0.7.0)** Metadata of a single file: exists, size, mtime, language, lines_total, content_hash, indexed_at, category (`text`/`code`). **(v0.8.0)** adds `oversize: bool` for code files |
 | `list_files` | **(v0.7.0)** Flat file listing with optional `pattern` (glob like `**/*.py`), `path_prefix`, `language`, `limit`. **v0.49.8:** `limit` defaults to 500; when more files match, the response carries `{truncated, total, shown, limit}` — previously the listing was cut off silently and looked complete |
-| `read_file` | **(v0.7.0)** Read content of a file. Optional `line_start`/`line_end` (1-based, inclusive). Soft-cap 5000 lines or 500 KB, hard-cap 2 MB. **(v0.8.0)** works for **code files** too (`.py`, `.bsl`, `.rs`, `.ts`, etc.) — content stored in `file_contents` table (zstd). Oversize files (default > 5 MB) return `oversize: true` with an empty `content` and a hint |
-| `grep_text` | **(v0.7.0)** Regex search over text-file content (REGEXP). Closes the FTS5 special-character gap. Optional `path_glob`, `language`, `context_lines`. Hard-cap 1 MB on response size |
-| `grep_code` | **(v0.8.0)** Regex search over **code-file** content (`.py`, `.bsl`, `.rs`, `.ts`, etc.) via `file_contents` table (zstd-decode in Rust). Same parameters as `grep_text`: `regex`, `path_glob?`, `language?`, `limit?`, `context_lines?`. Since v0.66.0 both tools also accept `pattern` — a literal, case-insensitive substring (escaped before the search), the same meaning it has in `grep_body`. Complements `grep_body` (which searches only inside function/class bodies). Oversize files are skipped. **`scope` parameter** (`code` / `text` / `all`) on both tools: 1C object XML files (`Catalogs/X.xml`, documents, registers, subsystems) are stored as code with `language=xml_1c`, while `Configuration.xml`, `Form.xml`, `Rights.xml` are stored as text, so "where does this name occur in the dump" used to take two calls with different filters; `scope="all"` searches both categories in one call (code first, text on the remaining shared `limit`) and reports `by_category` and `truncated_by_category`; `language` narrows code only. Without `scope` behaviour is unchanged. Remote repos on builds without `scope` are served by two forwards merged on the caller side |
-| `health` | MCP server health and connected repos |
+| `read_file` | **(v0.7.0)** Read content of a file. Optional `line_start`/`line_end` (1-based, inclusive; **v1.13.0** — synonyms `start_line`/`end_line`). Soft-cap 5000 lines or 500 KB, hard-cap 2 MB. **(v0.8.0)** works for **code files** too (`.py`, `.bsl`, `.rs`, `.ts`, etc.) — content stored in `file_contents` table (zstd). Oversize files (default > 5 MB) return `oversize: true` with an empty `content` and a hint |
+| `grep_text` | **(v0.7.0)** Regex search over text-file content (REGEXP). Closes the FTS5 special-character gap. Optional `path_glob`, `language`, `context_lines`. Hard-cap 1 MB on response size. **v1.13.0:** `glob` is accepted as a synonym of `path_glob` **KA build:** `scope="all"` searches text and code in one call; the answer carries `by_category` and `truncated_by_category`. |
+| `grep_code` | **(v0.8.0)** Regex search over **code-file** content (`.py`, `.bsl`, `.rs`, `.ts`, etc.) via `file_contents` table (zstd-decode in Rust). Same parameters as `grep_text`: `regex`, `path_glob?`, `language?`, `limit?`, `context_lines?`. Since v0.66.0 both tools also accept `pattern` — a literal, case-insensitive substring (escaped before the search), the same meaning it has in `grep_body`. Complements `grep_body` (which searches only inside function/class bodies). Oversize files are skipped. **v1.13.0:** `glob` is accepted as a synonym of `path_glob` **KA build:** `scope="all"` searches code and text in one call; the answer carries `by_category` and `truncated_by_category`; `language` narrows code only. |
+| `health` | MCP server health and connected repos. `brief=true` returns the version, daemon status and `repos_summary` counts by status. Remote repos are counted as `remote`, and local repos are counted as `unknown` when the daemon is offline |
+| `git_log` | **(v1.15.0)** Commit history: `repo`, `rev?` (hash/branch/tag/local date, default `HEAD`), `path?` (literal index-root path), `limit?` (default 20). Returns the resolved revision `{input, resolved_hash, hash, date, subject, resolved_as, timezone, resolved_at}` and `commits[]` with `hash/short/date/author/subject`; `total` counts the whole matching history before truncation |
+| `git_changed_files` | **(v1.15.0)** Changed files between `from`/`to` snapshots (revision or local date): `A/M/D/R/C` statuses (`T` reported as `M`), `old_path` for renames, `insertions`/`deletions` (binary files: `binary: true`, zero contribution), `path_glob?`, `limit?` (default 200). `files_changed` and sums are computed after filtering and before truncation; equal hashes yield `empty_range: true` |
+| `git_changes_by_object` | **(v1.15.0)** The same changes grouped by 1C metadata objects: `metadata_modules` (index-root-relative `code_path`, rows stored under `REPO_DEFAULT`), otherwise the `base/<Category>/<Name>/…`, `extensions/<Name>/…` and `External/<Name>/…` layout, unknown paths become `ungrouped`. `meta_type` only from a known category (`Extension` for extensions, first name segment for `metadata_modules`). `limit?` (default 100), `include_files?` (default false); `totals` and `objects_total` are always complete, paths carry `paths_truncated` |
+| `git_diff` | **(v1.15.0)** Unified diff of one file: required `path`, `from`/`to`, `context_lines?` (default 3), `max_chars?` (default 20000). Returns `status/insertions/deletions/patch`; renames include both sides, binary content is not decoded; a path absent from both snapshots is an error, an unchanged one gives an empty `patch` |
+| `git_show_file` | **(v1.15.0)** Historical file content `show <rev>:<path>`: `rev?` (default `HEAD`), `line_start?`/`line_end?` (1-based inclusive), `max_chars?` (default 20000). `lines_total` is counted before the range and truncation; a directory, a missing path and binary/undecodable content are structured errors |
 
 All search tools (`search_function`, `search_class`, `get_function`, `get_class`, `find_symbol`, `search_text`, `grep_body`) accept an optional **`path_glob`** parameter (v0.7.0) to scope results to a subtree (e.g., `src/auth/**`, `Documents/**/*.bsl`). Implementation: post-filter via the `globset` crate after the SQL query. Since v0.32.0, `path_glob`/`pattern` support `{a,b}` brace alternates (`**/*.{bsl,xml}`) — including in `grep_code`/`grep_text`/`grep_body`/`list_files`, where the filter runs at the SQLite GLOB level (the pattern is expanded into an OR group of conditions). In `search_function`/`search_class`/`search_text` the post-filter runs after records are fetched by relevance, so a scoped result may be incomplete; since v0.49.8 such a response carries `prefilter_exhausted` together with `prefetched`/`shown` — on non-empty results too, not only on empty ones.
+
+`get_stats` includes `empty` when index statistics are available. Full `health` includes this field for local indexes it can check. Brief health reports the number of empty, ready local indexes in `repos_summary.empty`. The following tools report when the index contains zero files: `grep_code`, `grep_text`, `grep_body`, `list_files`, `search_function`, `search_class`, `search_text`, `find_symbol`, `get_function`, `stat_file`, `get_file_summary`, `get_object_structure`, `get_object_profile`, `get_role_rights`, `get_event_subscriptions`, and `search_terms`. An empty index prompts `search_terms` to report zero files. On a populated index, `grep_body` explains when path or language filters select no files.
+
+### Git layer: history and changes (v1.15.0)
+
+Git tools are enabled per `[[paths]]` entry with `git = true`. `git_path` points at the repository when it differs from `path` (for example, the index is built from an export subdirectory while the work tree lives above). Without `git = true` the tools answer with “git layer for repository <alias> is not enabled”, and a configured `git_path` is ignored with a warning in the log.
+
+```toml
+[[paths]]
+path = "/srv/export/base"        # index root
+alias = "ut"
+git = true
+git_path = "/srv/export"         # optional: where the work tree lives
+```
+
+- **Dates and timezone.** Besides a revision (`rev`, `from`, `to`) the tools accept strictly `YYYY-MM-DD`, `YYYY-MM-DD HH:MM` and `YYYY-MM-DDTHH:MM`. The zone can be set with the `tz` parameter (`+03:00` or `UTC`); without it a date is expanded in the local zone of the executing machine (UTC inside the node container): `to`/`rev` — 23:59:59, `from` — 00:00:00. `to` is resolved first against `HEAD`, then `from` against the resolved `to`; no implicit merge-base is used. A non-existent or ambiguous local moment is an error, and so is the absence of a commit before the bound (the error names the date and the upper bound). Every response carries the original input, `resolved_hash` (plus the compatible `hash` duplicate), `date`, `subject`, `resolved_as` (`rev`/`date`), `timezone` and `resolved_at`. Note: inside the node container the local zone is UTC, so the day boundary is shifted relative to the Moscow time of the auto-commits — check `timezone` in the response.
+- **Coordinates.** All paths are literal, relative to the index root; absolute paths, NUL and `..` escapes are rejected, and a historical path need not exist on disk. For a subdirectory the commands run from the index root with `--relative`, so changes outside the indexed subdirectory never appear. For a bare repository (`--git-dir`) paths are relative to the repository root — the only exception.
+- **Shallow.** A truncated history (`rev-parse --is-shallow-repository`) is refused with a `git fetch --unshallow` hint; the tool never runs fetch and never touches the network.
+- **No restart needed.** Editing `git`/`git_path` in `daemon.toml` is applied by the watcher: local entries are updated atomically, clearing the flag or removing `git_path` returns the disabled state. A TOML error keeps the previous snapshot; git itself is not probed while loading the configuration — a wrong `git_path` produces a tool error, not a serve failure.
+
+**Unknown keys.** Common alternatives are accepted as synonyms. These include `glob` for `path_glob` (`grep_code`, `grep_text`, `grep_body`), `start_line`/`end_line` for `line_start`/`line_end` (`read_file`), and `depth` for `max_depth` (`get_call_tree`). Successful calls report extra keys in `unknown_params` and `unknown_params_note`. When parsing a call with unknown keys fails, those fields and `allowed_params` appear in `structuredContent` on the reply with `isError: true`. For a `read_file` call that supplies `file_path` in place of `path`, this also includes `did_you_mean`.
+
+**The `path` alias and the path in records.** `path` is accepted as a synonym of `path_glob` in `get_function`, `get_class` and `find_symbol` — previously the key was dropped silently and the file filter did not apply. Every `FunctionRecord`/`ClassRecord` now carries `path`: with several same-named bodies, line numbers without a file address nothing, and the answer read as two functions in one module.
+
+**Freshness of a read copy.** `read_file` and `stat_file` report the indexed copy's `indexed_at` in RFC 3339 (UTC, trailing `Z`) and `mtime` in Unix seconds when known. Both accept indexed paths with `/` or `\`. `list_files` accepts `glob` as an alias for `pattern`. When a search is empty, `grep_code` and `grep_text` explain when their filters selected no files in that category. Search XML descriptors such as `Catalogs/Name.xml` with `grep_code` and `Ext/Form.xml` markup with `grep_text`.
+
+**Empty `grep_code` hint.** If the search went through `pattern=` and the value contains regex metacharacters (`|`, `(`, `[`, `.`, `{`, `?`, `\`), the hint says `pattern` is a literal substring and only `regex=` searches for an alternative. The oversize caveat now carries the number of files skipped by size (zero means size is not the reason).
+
+**Conflicting grep criteria (#34).** When `grep_code` or `grep_text`
+receives multiple search criteria, `search_param_conflict` appears next to
+`result`: `used` identifies the selected key and value, `ignored` lists ignored
+keys and values, and `note` explains the conflict. `grep_code` and `grep_text`
+keep the existing priority `regex` → `query` → `pattern`, skipping empty and
+whitespace-only strings. `null` means absent.
+Even identical values in two keys produce a warning. Diagnostic values are
+limited to 256 Unicode characters (`value_truncated` marks a shortened preview);
+the search uses the full value. Diagnostics survive empty results, cache hits,
+session deduplication, federation and the outer multi-repository response,
+including byte-budget truncation. A single criterion produces no warning.
+Booleans are still rejected; the string `"true"` remains a valid regex.
 
 ### Code-file content storage (v0.8.0)
 
@@ -352,32 +437,80 @@ In `serve`, each repo is read through a pool of read-only SQLite connections ins
 pool_size = 4               # connections per repo (default 4)
 per_conn_cache_kib = 16384  # page-cache per connection, KiB (default 16384 = 16 MB)
 busy_timeout_ms = 5000      # SQLite busy_timeout per connection, ms (default 5000)
+reserve_for_short_requests = false # leave one connection available to other requests
 ```
 
 All fields are optional; omitting the section uses the defaults. The default is memory-neutral: `4 × 16 MB = 64 MB` per active repo, the same as the previous single connection. Connections open lazily up to `pool_size` and return to the pool when a request finishes; `0` is clamped to a safe value. WAL mode (already used by the index) makes the multiple readers safe alongside the indexing daemon's writes.
 
+Every tool in `tools/list` declares `readOnlyHint`, so a client that honours the hint (Claude Code, for example) sends the calls of one model turn at once, and the pool serves them in parallel.
+
+With `reserve_for_short_requests = true`, broad `grep_code`, `grep_text`, and
+`grep_body` calls use at most `pool_size - 1` connections per repository.
+Other calls, including searches with an exact path, take any available
+connection. This mode is off by default. With `pool_size = 1`, all calls to
+the pool share its single connection.
+
+For four concurrent broad searches per repository, set `pool_size = 5` and
+`reserve_for_short_requests = true` in the `[pool]` section of `serve.toml`,
+then restart `serve`. The fifth connection stays available to other requests.
+
+### Re-reading `serve.toml` without a restart (v1.1.0)
+
+In federation mode `serve` watches `serve.toml` and `daemon.toml` itself: half a second after a save the repository table is rebuilt as a whole, and a new alias is served without a restart — MCP sessions that are already open see it right away. An edit is applied all or nothing: a parse error, a database that fails to open, or a local alias in `serve.toml` without an entry in `daemon.toml` keeps the previous table. For a new local alias, add a `[[paths]]` entry to both files. Set the path in `daemon.toml` and the alias and IP in `serve.toml`. To reload manually, send `POST /reload` to the `serve` HTTP port. The result appears in `config_reload` in the full `health` response. Changing `[me].ip`, `[pool]`, and also the `[mcp]`, `[tools]` and `[cap]` sections requires a restart of `serve`: they are read once, when the server is built, and a re-read names them in the `restart_required` field — previously an edit to `mass_mode_tools` looked applied, with "re-read without changes" in the log. A new directory starts being indexed when the daemon reloads `daemon.toml`. The daemon's `daemon reload` command controls indexing. The alias list is managed by `serve`. Outside federation mode, change `--path` or the configuration passed via `--config`, then restart `serve`. Both `health.aliases_note` and `unknown_repo` describe these steps.
+
+### Which `Host` values `/mcp` accepts (v1.8.6)
+
+The `/mcp` route is protected against DNS rebinding: a request passes only with a `Host` header that is allowed explicitly. Before v1.8.6 the list was hard-wired to loopback (`localhost`, `127.0.0.1`, `::1`), so a node listening on a network address (`--host 0.0.0.0` or `[me].ip`) rejected every external MCP client — `403 Forbidden: Host header is not allowed` — while its own `/federate/*` kept working. Now the defaults are extended with:
+
+- the **bind address** (`--host` or `[me].ip`) — added automatically, except `0.0.0.0` and `::`;
+- **`[me].allowed_hosts`** in `serve.toml` — `host` or `host:port` values (the port is checked only in the second form);
+- **`CODE_INDEX_ALLOWED_HOSTS`** — the same values, comma-separated; it also works in single-repository mode, where `serve.toml` is not read.
+
+```toml
+[me]
+ip = "192.0.2.10"
+allowed_hosts = ["192.0.2.10:8011", "ci.internal"]
+```
+
+The check is never disabled: a value neither listed nor among the defaults still gets `403`. The list is baked into the service at startup, so editing it requires a `serve` restart — as with `[me].ip` and `[pool]`. With `--host 0.0.0.0` the operator lists the addresses: guessing under which name clients will arrive is not safe.
+
 ### Additional tools for 1C repos (only in `bsl-indexer`, v0.6+)
 
-When BSL repos are present in `daemon.toml` (`language = "bsl"`), 12 BSL-specific tools are auto-registered:
+When BSL repos are present in `daemon.toml` (`language = "bsl"`), 17 BSL-specific tools are auto-registered:
 
 | Tool | Description |
 |------|-------------|
+| `query_call_sites` | **Calls with their place in the code:** where exactly a procedure is called from — inside a loop (`in_loop`), inside a `Попытка`/try block (`in_exception`), and at which nesting depth (`depth`). Answers "what runs in a loop during posting" and "what happens in the exception handler", which `get_callees` does not distinguish: a flat call list does not say whether the call happens once or on each of 10,000 tabular-section rows. Narrowing is mandatory — `callee`, `caller` or `path`. For example, `query_call_sites(callee="ЗаписьЖурналаРегистрации", in_loop=true)` selects modules from `calls` and checks their context in the source code. `files_candidates` is the total number of modules and `files_scanned` is the number parsed. Exceeding `files_limit` (50 modules) sets `candidates_truncated`. Output is capped by `limit` (default 50, max 500) |
+| `get_node_structure` | **Skeleton of a procedure:** loops, try blocks and branches with line numbers and nesting depth — without reading the body in full. Useful when a procedure spans 300–2000 lines and its shape matters: where the loops are, where exceptions are handled, how many branches. `max_depth` (default 3) bounds the depth; when cut, the answer carries `depth_truncated` and a hint to raise the limit; `limit` caps the number of blocks |
+| `get_line_context` | **What is on a line:** the enclosing procedure, every block containing the line (loop, try, branch) with line numbers and depth, and the `in_loop`/`in_exception`/`depth` flags. Useful when the line is already known from another tool's answer or from an error message and its place in the code must be understood without reading the module |
 | `get_object_structure` | Full structure of a 1C metadata object by `full_name` (`Document.SalesInvoice`): attributes with 1C-notation types (+`synonym` — UI label, +`required` — fill checking, v0.32.0; +`indexing` — indexing flag `Index`/`IndexWithAdditionalOrder`, v0.45.1), tabular sections with columns, register dimensions/resources; `enum_values` for enumerations (+`enum_synonyms` — UI labels of values); `predefined` for objects with predefined items (catalogs, charts of accounts); `posting` for documents (posting properties from root `<Properties>`); `owners` — owners of a subordinate catalog; `value_types` — value type of a CCT/constant (for a CCT — available analytics); `properties` — header properties (register periodicity, write mode, numbering, hierarchy); `commands` — object commands with synonyms (all — v0.32.0). Base sections (`attributes`/`dimensions`/`resources`/`tabular_sections`) are always present (empty as `[]`). `sections` parameter (v0.29.0) — narrow selection: return only the requested sections (e.g. `["posting"]` — ~0.2 KB instead of the full object). **Criterion selector (v0.41.0):** `name_like` (object-name substring) + optional `meta_type` return the structures of ALL matching objects in one call (`{matched, truncated, results}`, cap 50) — for a thematic set (e.g. `name_like="EDI"`) instead of calling one by one. **v0.49.0:** `names_only=true` — only each object's passport (`full_name`/`meta_type`/`name`/`synonym`) without the structure, the cheapest search mode; `max_response_bytes` — a size budget for this response on top of the server-wide one, when the full sections are needed. **v0.55.0:** `offset` — pages over ONE requested section (`sections=['enum_values']`): the page is filled by response size, with `<section>_shown`/`_total`/`_offset`/`_has_more` alongside and a ready-to-copy call for the next page. Before that a section of hundreds of values was dropped by the guard entirely and was unreachable |
 | `get_form_handlers` | Managed-form event handlers by `(owner_full_name, form_name)`. Owner accepted in both formats — `Document.X` and export-folder `Documents.X` (v0.31.0). **v0.54.0:** returns `(event, handler, element)` triples — `element` is the form item the handler belongs to (absent for form-level handlers); an optional `element` filter narrows the response to one item, an empty string — form-level handlers only (a large form: 308 records → 8), and `handlers_shown`/`handlers_total` are added. Event names are normalized to Russian in both dump formats — a dictionary of 91 events. Unknown form → error with `available_forms` of the owner. **v0.55.0:** `form_name` is optional — without it, handlers of ALL forms of the object in one call (it used to be 255 calls for an object with 255 forms); a `max_response_bytes` budget was added. When it does not fit — a listing of forms with handler counts, or per-item counts within one form, and in both cases a ready-to-copy call for the piece you need |
-| `get_event_subscriptions` | All event subscriptions from `EventSubscriptions/*.xml`. Filters: handler module, event (Russian or English platform enum — `OnWrite`→`ПриЗаписи`), `source` — by source object (`Document.X`/`DocumentObject.X`/short name, v0.31.0). Unknown parameters are rejected with the list of valid filters; default limit 50 (`truncated`+`total` when exceeded) |
+| `get_event_subscriptions` | Event subscriptions, including extensions at any depth beneath a `Configuration.xml` root. Filters: handler module, event (Russian/English), and `source`, resolved against explicit types, type sets and defined types. `Document.X` includes Object/Manager/RecordSet; an explicit suffix restricts the role. Short names resolve sets only when the metadata kind is unambiguous. With `source`, `exact_only=true` keeps explicit types. `matched_via` (`exact`/`type_set`/`defined_type`), `matched_source`, `defined_type`, `owner` and `extension` explain the match and scope; without `source`, returns `sources` and `type_sets`. Unresolved sources and old indexes produce `complete=false`, `warnings` and `warnings_count`. Same-named subscriptions in different scopes are stored separately. Paged output: `offset` plus a `max_response_bytes` budget (or the server-wide `[mcp].max_response_bytes`); `limit` caps rows per page (default 50); `subscriptions_shown`/`_total`/`_offset`/`_has_more` and a `hint` with the ready next call come along — the full list is walked page by page instead of being lost to truncation. Unknown parameters are rejected. Rebuild older indexes for the new sources (`index --force`, data version 5) |
 | `find_path_bsl` | Call-chain between two procedures via `proc_call_graph` (recursive CTE, max_depth=3). BSL-specific variant of the universal `find_path` — `proc_call_graph` carries `call_type` and procedure keys. **(v0.35.0)** `from`/`to` and procedure keys are `<rel_path>::<name>` (a bare name is accepted for unresolved leaves); walks by resolved `callee_proc_key`. **(v0.36.0)** BSL callees are stored glued (`Module.Method`, like Python's `obj.method`); call targets resolve precisely to common-module (`…/CommonModules/X/Ext/Module.bsl::M`) and manager-module (`…/Catalogs/X/Ext/ManagerModule.bsl::M`) addresses, object-method noise is pruned — direct-edge resolution ~80-82% |
-| `search_terms` | **Meaning-based procedure search (v0.30.0):** terms are filled mechanically at index time — words of the procedure name (CamelCase split), the owner object's name and synonym, the comment above the procedure. **v1.0.1-ka.3:** `@tags` metatags of the procedure's description and of the module header — a separate column with a higher ranking weight (a tag is written by hand, a stronger signal than a word that happens to occur in prose); the description is no longer truncated together with the tags at 240 characters, and the response carries `tags`, `comment_head` (first line of the description) and `module_tags` next to the terms. No LLM needed. Trigram FTS: word forms and 3+ character substrings work, case and ё/е are irrelevant; a multi-word query is searched as an OR of words (best matches first). The first choice for "where is feature X implemented". LLM enrichment (`bsl-indexer enrich`) remains an optional add-on |
-| `get_data_links` | **Data-links graph (v0.10.0):** what an object references / what references it, via reference-typed attributes, register dimensions and tabular-section attributes (`data_links` table). `direction=out\|in\|both`, `depth=1..4`. Replaces a series of `get_object_structure` calls when tracing relations. Targets like `*CatalogRef`/`*AnyRef`/`*DefinedType.X` are generalized refs (terminal, not expanded). **v0.56.0:** the walk is a breadth-first search with a visited set instead of a recursive path-based query (on a central catalog, «what references it» at depth 4: 42.9 s → a fraction of a second), an 8-second time cut-off with a `walk_stopped_by_time` flag, and an edge cap. Edges come as a page sized by the response budget (`offset`, `<dir>_shown`/`_total`/`_offset`/`_has_more`), with `<dir>_by_kind` counts alongside so you can narrow the query instead of paging through everything. At depth 1 the total edge count is exact; deeper, if the walk hit the cap or the deadline, it is marked `<dir>_total_partial`. **Form references:** edges `form_attr` / `form_param` / `form_main_table` (type of a form attribute or parameter, main table of a dynamic list) from the form owner, `from_path` shaped `Form.<Name>.<Attribute>` |
+| `search_terms` | **Meaning-based procedure search (v0.30.0):** terms are filled mechanically at index time — words of the procedure name (CamelCase split), the owner object's name and synonym, the comment above the procedure; no LLM needed. Trigram FTS: word forms and 3+ character substrings work, case and ё/е are irrelevant; a multi-word query is searched as an OR of words (best matches first). The first choice for "where is feature X implemented". LLM enrichment (`bsl-indexer enrich`) remains an optional add-on **KA build:** `@tags` metatags of the procedure description and module header — a separate column with a higher ranking weight. |
+| `get_data_links` | **Data-links graph (v0.10.0):** what an object references / what references it, via reference-typed attributes, register dimensions and tabular-section attributes (`data_links` table). `direction=out\|in\|both`, `depth=1..4`. Replaces a series of `get_object_structure` calls when tracing relations. Targets like `*CatalogRef`/`*AnyRef`/`*DefinedType.X` are generalized refs (terminal, not expanded). **v0.56.0:** the walk is a breadth-first search with a visited set instead of a recursive path-based query (on a central catalog, «what references it» at depth 4: 42.9 s → a fraction of a second), an 8-second time cut-off with a `walk_stopped_by_time` flag, and an edge cap. Edges come as a page sized by the response budget (`offset`, `<dir>_shown`/`_total`/`_offset`/`_has_more`), with `<dir>_by_kind` counts alongside so you can narrow the query instead of paging through everything. At depth 1 the total edge count is exact; deeper, if the walk hit the cap or the deadline, it is marked `<dir>_total_partial` Accepts `Document.X`, `Documents.X`, and `Документы.X`. `found` indicates membership in the metadata inventory. |
 | `find_data_path` | **Data-links graph (v0.10.0):** chain of reference links from one object to another (BFS over `data_links`, like `find_path` but for data, not calls). **v0.57.0:** on failure the answer distinguishes «no path» from «not enough hops» — flags `depth_exhausted`, `visited_nodes` and a ready call with a larger depth |
 | `get_register_writers` | **Register recorders / document movements (v0.16.0):** for a register (`AccumulationRegister.Stock`) returns `writers` — documents writing movements; for a document — `writes_to` (target registers). From the declarative `<RegisterRecords>` set (recorder edges of `data_links`). One call covers both directions |
-| `get_object_profile` | **Object passport in one call (v0.21.0):** the full portrait of an object — structure + forms + modules + data links — instead of a series of `get_object_structure`/`get_form_handlers`/`get_data_links`. The `sections` parameter (`['structure'\|'forms'\|'modules'\|'data_links']`) narrows the response. **v0.55.0: an overview instead of a dump** — forms come as a listing with handler counts, modules as counts by type, data links as counts by kind only (no edges: their volume is set by the whole configuration, not by the object). Content is fetched via `expand` (`forms.handlers`, `modules.list`) or arrives on its own when the response fits the budget (flags `forms_handlers_included`, `modules_listed`); every folded section carries a ready-to-copy call for its content. On an object with 255 forms the response went 336 KB → 19 KB. **v1.0.1-ka.3:** modules that have a header (the comment at the top of the `.bsl`) carry its first line (`header`) and the `@tags` metatags; the folded module map carries the merged tag list |
-| `find_references` | **Impact map (v0.21.0):** everything that references an object, in one call — reverse `data_links` (structural refs from metadata) + `metadata_code_usages` (usages in `.bsl` code) + `role_rights` (roles holding rights on it), broken down by kind with samples (`limit`). **v0.55.0:** `section` (`data_refs`/`code_usages`/`role_rights`) + `offset` — one section in full, paged by response size, with a ready-to-copy call for the next page: on a central catalog 2,443 code usages are collected in 10 turns, whereas nothing could take you past 200 samples before. **Sources extended:** `data_refs` includes references from form descriptions (attributes, parameters, main table of a dynamic list), `code_usages` — queries of data composition schemas (`dcs_query`, `Template.xml`) and dynamic lists (`form_query`, `Form.xml`) with the XML file path and line |
-| `get_role_rights` | **Role rights in one call (v1.0.0):** given an object (`Catalog.Организации`) — the roles holding rights on it, each with its right names; given a role (`ПолныеПрава`) — the objects it may act on. Served from the `role_rights` table, right names as spelled in the configuration (`Read`, `Insert`, `Update`, `View`…). Replaces walking the `Roles` directory reading `Rights.xml` piece by piece, and raw SQL for the common case; the response carries `roles_count`/`objects_count` and a truncation flag |
-| `bsl_sql` | **Arbitrary read-only SQL (v0.21.0):** a `SELECT`/`WITH` query over the repo's `index.db` for the long tail of metadata/graph questions that have no dedicated tool (roles/RLS, joins, aggregations). Guard: `SELECT`/`WITH` only + `Statement::readonly()` + row cap + timeout. Tables: `metadata_objects`, `metadata_modules`, `metadata_forms`, `event_subscriptions`, `data_links`, `role_rights`, `proc_call_graph`, `procedure_enrichment` (terms, `tags`, `comment_head`, `comment_len`), `module_enrichment` (module header: `header`, `tags`, `depends`), core `functions`/`files`. An empty result over the procedure tables auto-falls back to `search_terms` |
+| `posting_map` | **Posting mechanism map (v1.9.0):** for a document (`Document.SalesInvoice`) — what it writes per metadata (`declared`, recorder edges of `data_links`), which code is reachable from the posting handler over the call graph (`path`, `depth` 1..6), where movements are **actually written** (`writes` — `Движения.<Register>.Добавить`/`.Записать` calls from the `calls` table, with procedure, file and line, `level=register`; a whole-set `Движения.Записать` is flagged `whole_set`, a set-adding `Движения.Добавить` is `level=collection`) and where registers are **merely mentioned** (`mentions` — usages from `metadata_code_usages`; the manager module is excluded by default as it holds balance queries). The layers never mix: a mention is not a write. If neither the object module nor the manager module holds a posting handler — `heuristic=true`, the graph constraint is dropped and `writes` keeps working. `registers_without_code` lists registers absent from code entirely (movements are formed by a generic mechanism by metadata name) |
+| `get_object_profile` | **Object passport in one call (v0.21.0):** the full portrait of an object — structure + forms + modules + data links — instead of a series of `get_object_structure`/`get_form_handlers`/`get_data_links`. The `sections` parameter (`['structure'\|'forms'\|'modules'\|'data_links']`) narrows the response. **v0.55.0: an overview instead of a dump** — forms come as a listing with handler counts, modules as counts by type, data links as counts by kind only (no edges: their volume is set by the whole configuration, not by the object). Content is fetched via `expand` (`forms.handlers`, `modules.list`) or arrives on its own when the response fits the budget (flags `forms_handlers_included`, `modules_listed`); every folded section carries a ready-to-copy call for its content. On an object with 255 forms the response went 336 KB → 19 KB. **v1.10.0:** the data-links section gained `usage_channels` — how many references came from code and through which channels (`manager`, `query`, `ref_type`, `template_call`, `common_template_call`, `common_picture`, `style_item`, etc.) and how many platform entry points lead into the object's modules (form events, subscriptions, overrides); an empty channel means "not collected", not "the object is unused" |
+| `find_references` | **Impact map (v0.21.0):** everything that references an object, in one call — reverse `data_links` (structural refs from metadata) + `metadata_code_usages` (usages in `.bsl` code) + `role_rights` (roles holding rights on it), broken down by kind with samples (`limit`). **v0.55.0:** `section` (`data_refs`/`code_usages`/`role_rights`) + `offset` — one section in full, paged by response size, with a ready-to-copy call for the next page: on a central catalog 2,443 code usages are collected in 10 turns, whereas nothing could take you past 200 samples before **KA build:** also form attributes and parameters, dynamic list main table and manual query (`form_attr`/`form_param`/`form_main_table`, `form_query`) and common attribute content (`common_attribute_content`). |
+| `get_role_rights` | Lists explicitly granted rights for an object or role. Accepts Russian and English object prefixes. Index data version 8 adds explicit denials, `restricted_rights` for row-level security, and default role settings. `roles_with_new_object_defaults` lists roles with that flag. For a `role` query, use `limit` (1–100) and pass `objects_next_offset` as the next page's `offset`. Omitting both parameters preserves the previous response. Effective access follows platform and extension rules |
+| `get_dcs_schema` | **Data composition schema in one call (v1.4.0):** given a template name (`Report.MyReport.Template.Schema`), an owner name (`Report.MyReport`) or a common template (`CommonTemplate.Schema`) — the parsed schema: data sets with fields (name, presentation, type, role) and query texts, nested union sets, set links, calculated fields, totals, parameters, setting variants and counters. The `reads` section lists objects the schema reads in its query texts (`dcs_query` edges of the data-links graph). The data is parsed at index time into `dcs_schemas`/`dcs_datasets`, so reading `Template.xml` piece by piece is unnecessary. Parameters: `sections` for a narrow selection, `include_query=false` for query lengths only, `max_response_bytes` for a response budget (when space runs short, query texts go first, then set fields, then whole sections; identification and counters are never truncated). Both export formats: Designer and 1C:EDT |
+| `bsl_sql` | **Arbitrary read-only SQL (v0.21.0):** a `SELECT`/`WITH` query over the repo's `index.db` for the long tail of metadata/graph questions that have no dedicated tool (roles/RLS, joins, aggregations). Guard: `SELECT`/`WITH` only + `Statement::readonly()` + row cap + timeout. Tables: `metadata_objects`, `metadata_modules`, `metadata_forms`, `event_subscriptions`, `data_links`, `role_rights`, `proc_call_graph`, core `functions`/`files`. An empty result over the procedure tables auto-falls back to `search_terms` `normalized_literals` lists the rewritten type prefixes. Set `normalize_object_literals: false` to disable rewriting. Values from `params` are preserved. |
 
 **Object name case no longer matters (v0.57.0).** 1C object names are Cyrillic and SQLite does not fold their case, so `Catalog.организации` used to return a silent zero: data links answered «nothing references this object», recorders — «no recorders». The name is now resolved to the spelling stored in the configuration at the entry of the object-keyed tools (`get_data_links`, `find_data_path`, `get_register_writers`, `get_object_structure`, `get_object_profile`, `find_references`) and echoed back canonically. Did-you-mean matching stopped depending on case as well. The schema gained a key column and an index; **no reindex is required** — the migration fills the keys on the first daemon start.
 
 These tools appear in `tools/list` **only when at least one BSL repo is configured** (conditional registration). When the repo set changes in `daemon.toml`, the server emits `notifications/tools/list_changed`. On Claude Code 2.1.120 this notification is currently [ignored](https://github.com/anthropics/claude-code/issues/13646); workaround — manual `/mcp Reconnect`.
+
+**Write pages in `posting_map`.** When `writes.has_more` is `true`, call
+`posting_map` with the same `repo`, `object`, and `depth`, passing
+`writes.next_offset` as `writes_offset`. Use `writes_offset=0` to read only
+writes from the start. Each page contains up to 200 rows and accepts
+`max_response_bytes`. `writes.count` is the number of delivered rows and
+`writes.total` is the number of matching writes. `registers_without_code`
+accounts for matches beyond the visible rows. If
+`registers_without_code_complete=false`, coverage of the underlying data is
+incomplete.
 
 **Since v0.8.1**, these BSL-tools work in **all** scenarios (was broken in v0.8.0, see CHANGELOG):
 
@@ -510,11 +643,11 @@ Starting with v0.5, `code-index` uses a **one-writer / many-readers** architectu
 3. Exposes a local health / management HTTP endpoint on loopback (port written to `daemon.json` in the state directory).
 4. Holds a global PID-lock (`daemon.pid`) to prevent two daemons per machine.
 
-Per-folder lifecycle: `not_started → initial_indexing → ready ⇄ reindexing_batch / error`. Each status transition is visible via `daemon status`.
+Per-folder lifecycle: `not_started → initial_indexing → ready ⇄ reindexing_batch → (reindexing_extras →) ready / error`. `reindexing_extras` (1.7.0) means the batch core is committed and the 1C extras layer is still being computed. Each status transition is visible via `daemon status`.
 
 ### MCP servers (many read-only readers)
 
-`code-index serve --path <project>` opens `.code-index/index.db` in `SQLITE_OPEN_READ_ONLY` and exposes MCP tools over stdio. Multiple MCP instances on the same project run in parallel without blocking each other.
+`code-index serve` opens `.code-index/index.db` in `SQLITE_OPEN_READ_ONLY` and exposes MCP tools over stdio or HTTP. Multiple MCP instances on the same project run in parallel without blocking each other. `serve` never indexes and does not answer queries without the daemon, even when the index is already built.
 
 Before every tool call the MCP asks the daemon for the per-folder status. If it is not `ready`, the tool returns a structured JSON:
 
@@ -525,8 +658,10 @@ Before every tool call the MCP asks the daemon for the per-folder status. If it 
 If the daemon is offline:
 
 ```json
-{ "status": "daemon_offline", "message": "Демон code-index не доступен. Запустите 'code-index daemon run' или Scheduled Task." }
+{ "status": "daemon_offline", "message": "Демон code-index не доступен (Демон не найден: отсутствует runtime-info файл C:\\tools\\code-index\\daemon.json. CODE_INDEX_HOME = C:\\tools\\code-index. Проверьте: (1) демон запущен — `code-index daemon run`; (2) демон и этот процесс используют ОДИН CODE_INDEX_HOME. …). Запустите 'code-index daemon run' или Scheduled Task / systemd user unit." }
 ```
+
+The message is in Russian. It says the daemon was not found because `daemon.json` is missing, shows the `CODE_INDEX_HOME` in use, and asks to check that the daemon is running and that both processes share one `CODE_INDEX_HOME`. If `serve` has no `CODE_INDEX_HOME` at all, the parenthesis instead says the variable is not set for this process, with an `env` example.
 
 ### Logs: what to attach when indexing appears stuck
 
@@ -603,6 +738,16 @@ reports zero size — the file is being written all along, read its contents.
 }
 ```
 
+**What is excluded by default.** On top of whatever `exclude_dirs` lists, the walk
+always skips `node_modules`, `.venv`, `__pycache__`, `.git`, `.code-index`,
+`target`, `.mypy_cache`, `.pytest_cache`, `.tox`, `dist`, `build`, `obj`, `out`,
+`publish`, `.vs`, `.worktrees`, `venv`, `env`, `.env`. The list is additive: a
+custom `exclude_dirs` extends the built-in set instead of replacing it. `bin` is
+deliberately NOT excluded: in Rust (`src/bin`), Python and Node (`bin/cli.js`) it
+is a directory with real code; a .NET repository, where `bin` is purely an output
+directory, is better off adding it to its own config. The effective list is
+returned by `get_stats` (the `exclude_dirs` field) and printed by `init`. `get_stats` also returns `exclude_dirs_note`: the list is read from disk now, while the daemon worker applies the configuration it read at its own start — editing `config.json` needs a daemon restart.
+
 Key fields:
 
 - **storage_mode** — `auto` decides by calculation (see below); `memory` forces in-memory; `disk` forces on-disk
@@ -665,12 +810,15 @@ Before chunked parsing the same folders ranged from 1.7 to 3.2 and the default w
 Zero, negative or non-numeric values are treated as a typo — the default is used, and the log shows which multiplier was actually applied.
 - **debounce_ms** — milliseconds to wait after a file change before triggering re-indexing (collects burst edits into one pass)
 - **batch_ms** — upper bound on how long the watcher keeps accumulating events after the first one in a batch
+- **quick_window_ms** — single-edit window (ms, default 50): if no event for another file arrives within this window after the first event, the batch is processed right away instead of waiting for `debounce_ms`; `0` disables single-edit mode
 - **batch_size** — number of records per SQLite transaction during indexing (higher = faster bulk inserts, higher peak memory)
 - **bulk_threshold** — minimum number of files that triggers bulk mode (drop indexes, insert, rebuild indexes); faster for large batches
 
 ### Tuning watcher latency (`debounce_ms`, `batch_ms`)
 
 Defaults are 1500 ms / 2000 ms — good for typical IDE save + formatter + linter bursts and for git operations that touch many files at once. For a lively single-user IDE session you can lower the debounce and trade throughput for responsiveness.
+
+**Single-edit window (`quick_window_ms`, 1.7.0).** Editing one file no longer waits for `debounce_ms`: after the first event the daemon waits a short window (50 ms by default). If no event for another file arrives, the one-file batch is processed immediately and the edit shows up in the index in about 50–80 ms instead of ~0.55 s with `debounce_ms = 500`. Repeated events for the same file (one save produces 2–3 events) do not switch modes. An event for another file switches to the regular collection — `debounce_ms` of silence capped by `batch_ms` — so bulk changes (git pull, a 1C configuration dump) are handled as before; at most the first file goes as a separate batch. Set it per folder in `[[paths]]` of `daemon.toml` or in the project's `.code-index/config.json`; `0` restores the old behaviour. A new value for an already watched folder takes effect after a daemon restart.
 
 The daemon resolves these values in this order (first match wins):
 
@@ -707,7 +855,7 @@ The client (`claude` CLI / Claude Code) caps a single `tool_result` streamed inl
 max_response_bytes      = 48000   # response budget in JSON bytes; 0 disables cap_response
 max_response_bytes_hard = 192000  # ceiling for a client-supplied max_response_bytes; 0/absent — 4x the budget (v0.49.0)
 cap_enabled             = true    # global on/off for cap_response (takes precedence over cap_tools)
-cap_tools               = ["get_event_subscriptions", "bsl_sql", "find_references", "get_register_writers"]
+cap_tools               = ["bsl_sql", "find_references", "get_register_writers"]
 max_function_body_chars = 15000   # get_function/get_class body threshold; 0 keeps the full body
 ```
 
@@ -827,15 +975,147 @@ All data tools return a unified JSON envelope:
 
 `_meta.dependent_files` lists files the response depends on; `_meta.file_mtimes` (0.20.0+) maps each of them to its indexed mtime (unix seconds). **As of 0.42.0 serve strips `_meta` from the client response itself** — the model only ever receives `result`. `_meta` is now an internal signal: serve has a **built-in result cache** (cross-session, local repos only) with **per-file** freshness. On a file change the daemon sends `POST /mark-dirty {repo, files:[{path, mtime}]}` (files changed on disk), then after commit `POST /invalidate {repo, file_paths}`. A response is not cached/served from cache **only** if one of its source files is dirty (disk mtime newer than the indexed mtime in `_meta.file_mtimes`); per-file invalidation drops only the cache keys depending on the changed file (a file→keys reverse index). Requests about untouched files are unaffected — no whole-repo coarsening. The channel is wired by `[[cache_targets]]` in `daemon.toml`. The same `_meta` was previously consumed by the companion caching proxy **`mcp-cache-ci`**; with serve's own cache the standalone proxy is no longer required for the ci chain. Observability: `GET /cache-stats` on serve.
 
+**Default repository (1.5.0).** The `repo` parameter may be omitted: the server fills in the alias from `default_repo` under `[mcp]` in `daemon.toml`, or the only repository when there is just one. With several repositories and no default, a call without `repo` is rejected with the list of available aliases; the same list is shown in the parameter description in `tools/list`.
+
 **Session-level re-delivery filter (0.48.0).** Rows already delivered within the same session are not sent again: whatever is dropped is marked with `rows_elided_already_delivered` plus a hint, so a shortened or empty list never silently reads as "no data" — a result that was empty to begin with carries no marker, which keeps the two cases apart. The filter scope is "tool + repository", so identical rows from different bases never cancel each other out. Turn it off with `dedup_enabled = false` under `[mcp]` in `daemon.toml`; clear its memory with `POST /dedup-reset` — useful when the client has compacted its context, an event not observable from inside MCP.
 
+**Tool call time limit (1.7.0).** A tool call that does not finish within `tool_timeout_sec` seconds (`[mcp]` in `daemon.toml`, default 120) is aborted: the client gets an error suggesting a narrower query, and the database connection goes back to the pool. Otherwise a hung call would keep a read transaction open and the daemon could not checkpoint that database's WAL. Raise the limit on a slow machine with the database on a slow disk; `0` disables it.
+
+**Waiting for a change batch (1.7.0).** While the daemon applies a batch of changes to a folder, serve no longer answers "Applying a batch of changes" right away: it waits for the batch to finish — up to `batch_wait_ms` milliseconds (`[mcp]` in `daemon.toml`, default 5000), polling the daemon every 25 ms — and answers with fresh data. The model does not have to spend a turn on a retry: a one-file batch takes milliseconds; in a 1C folder a module edit takes from a fraction of a second to a couple of seconds (measured on a stock trade configuration with 57k files: about 1.9 s, almost all of it the extras layer). If the batch is not done in time, the old answer is returned. Initial indexing (minutes) is not waited for. The wait happens before a database connection is taken and does not hold one. `0` disables waiting; raise the limit on a slow machine with 1C folders.
+
+**Two-stage readiness (1.7.0).** In a folder with an extras layer (1C) a batch becomes ready in two steps. Right after the core — file text, procedures, calls — is committed, the daemon sets the folder to `reindexing_extras` and text tools answer without waiting: `read_file`, `get_function`, `get_class`, `grep_code`, `grep_body`, `grep_text`, `find_symbol`, `get_file_summary`, `list_files`, `stat_file`, `search_function`, `search_class`, `search_text`, `get_imports`. The rest — the call graph (`get_callers`, `get_callees`, `find_path`, `get_call_tree`) and all 1C tools — wait for the extras layer (same `batch_wait_ms` limit) and answer with the edit already reflected; if it is not done in time they refuse instead of silently returning a stale graph. Measured on a stock trade configuration (57k files): an edited module is visible to `read_file` and `get_function` in 0.06–0.12 s, the updated graph 1.8–1.9 s later. Folders without an extras layer behave as before. There is no setting — the behaviour is always on.
+
+**Early readiness at startup (1.8.0).** When the daemon builds or checks a database directly on disk, the folder is declared ready right after the core, without waiting for the full-text index and the extras layer. While the full-text index is being built, `search_function`, `search_class` and `search_text` answer `{"status":"indexing","layer":"fts"}`; while the extras layer is being computed, extension (1C) tools answer `{"status":"indexing","layer":"extras"}` — retry the call later. All other tools work right away. A new database in the `auto` storage mode is usually built in memory by the daemon — such a folder opens all at once at the end of the pass. There is no setting.
+
 Diagnostic tools (`health`, `get_stats`, `stat_file`) are not wrapped — their format is unchanged.
+
+Each `get_function` record reports `mtime` and `indexed_at` for the indexed file. `stale: true` indicates a difference in on-disk size or modification time, or a deleted file. When the comparison is unavailable, `stale` is omitted. `get_object_structure` and `get_object_profile` report the same fields and the XML or MDO path in `descriptor_freshness` when the index identifies a single object descriptor. Forms, modules and extension data can have their own sources.
+
+**Data version number (1.4.1).** A database carries a number describing how its data was built, and that number is compared with the one baked into the binary. The release number is unrelated: the data number is raised only when a change alters what is collected or how it is parsed, so upgrading by itself does not mark a database stale. The number is stored only after a pass that parsed every file (`index <path> --force` or building an empty database) — a routine update over changed files does not raise it, since the remaining files were parsed the old way.
+
+`get_stats` and `health` return a `data_version` block — what built the database, what the binary has, and whether they differ; on a mismatch an explanation and a ready-to-run rebuild command are added. Responses of tools that read **extracted facts** (symbols, graphs, 1C object structure) carry the mismatch mark on errors **and** on success: next to `result` you get `data_version_stale: true`, `data_version` (`built`, `current`, `message`, plus a ready-to-run `command` for a local repository) and a short `data_version_hint`. The legacy `result.stale_index` field on errors is kept for compatibility and the tool's own `hint` is never replaced. On a fresh index none of these fields appear. For a remote node's folders the decision is made against that node's own database, and the remote machine's path is never handed to the client as an executable command. A rebuild never starts on its own — when to run it is the operator's call.
+
+Cache hits recheck the data version, removing the warning after a rebuild. In a set,
+the annotation belongs to its own group; an empty `list_files` alone does not
+warn about extracted facts.
+
+The mark exists precisely because "nothing found" on a stale database is indistinguishable from an honest zero: an empty list is very often legitimate, and telling "data was not collected" from "this is not in the configuration" is impossible without reading the source files.
+
+## Searching multiple repositories (#32)
+
+Exactly five tools support a set: `grep_code`, `grep_text`, `list_files`,
+`find_symbol` and `get_object_structure`. Pass `repos: ["app", "app-test"]`
+or a registered-alias mask such as `repo: "app-*"` (`*`, `?`).
+An exact registered alias takes precedence over a mask. Lists must be nonempty
+and contain at most eight entries; duplicates are removed in input order.
+Masks expand in alphabetical order to at most eight repositories; a mask with
+no literal part is rejected. Conflicting `repo`/`repos`, invalid types,
+empty entries, unknown aliases and invalid or overly broad masks are rejected
+before execution with the available aliases listed. A selector never opens a
+path or address. Other tools reject `repos`.
+
+In `tools/list`, the schema description explains the selector rule. Pass
+either `repo` or `repos` when calling a tool. Omit both if a default repository
+is available.
+
+A list or mask, including a one-repository set, returns `result.repos`:
+each group contains `repo`, `status` and the original single-search `payload`.
+Statuses `ok`, `partial`, `error`, `skipped` and `truncated` distinguish
+success, incompleteness, failures and stops. When byte limits omit findings,
+warnings remain in `warnings` alongside the reason. Top-level `shown`,
+`limit`, `truncated` and `complete` cover the entire set; an exact overall
+`total` is not promised. An ordinary single alias or an omitted selector with
+`default_repo` keeps the single-repository response. Sets are not cached;
+deduplication is scoped to each tool/repository pair. `content.text` and
+`structuredContent` carry identical data.
+
+Fan-out is sequential: repository concurrency is 1. The shared `limit`
+defaults to 100 and accepts 1–500; object searches default to and allow at most
+50. A unit is a matching grep line, file, symbol location or object; context
+lines do not count. Shared scan limits are 4096 files, 64 MiB compressed and
+64 MiB uncompressed, including the opposite-category pass. The deadline is
+at most 30 seconds and no greater than `tool_timeout`.
+`max_response_bytes` bounds the entire response: the normal server budget
+(default 48,000 bytes), clamped by the server ceiling. Sets still have the
+finite standard budget when the server cap is disabled. A budget too small to
+retain groups and warnings produces an explicit error. For the four core tools
+this parameter applies only to sets; `get_object_structure` also supports it
+for single-repository responses. Limits are not multiplied by repository count.
+Measured usage appears in `search_usage` and `header_usage`.
+An older federated node without the internal `bounded_search` endpoint produces
+an explicit group error, with no unbounded fallback.
+
+**Zero-result grep (#31).** With initial `shown=0`, one opposite-category pass
+uses the same normalized regex/glob/language: at most 256 files, 8 MiB compressed,
+8 MiB uncompressed and 20 matching lines. Next to `result`,
+`other_category` reports `category`, `tool`, `matched`, `complete` and reasons
+for incompleteness. With `complete=false`, the count is only a lower bound.
+An incomplete zero means an area not fully checked; a complete zero in both
+categories adds neither the field nor a new hint. Existing hints, regex/query/
+pattern precedence, literal pattern semantics and XML classification are retained.
+
+## Response annotations: criterion case, derived files, data version
+
+**The `name_like` criterion of `get_object_structure` (#30).** The substring is
+normalized to NFC and compared Unicode-case-insensitively: Cyrillic and Latin match in any case
+(`контрагенты` = `Контрагенты` = `КОНТРАГЕНТЫ`). The former SQL `LIKE` folded
+case for ASCII only, so a Cyrillic criterion silently found nothing.
+
+`LIKE` semantics are preserved and remain a **search inside** the name or
+synonym:
+
+- `%` — any sequence of characters, including an empty one;
+- `_` — exactly one Unicode character;
+- every other character is literal, a backslash does **not** escape;
+- both the object name and its synonym are matched.
+
+The reason of the match travels in every found object as `matched_by`: `["name"]`,
+`["synonym"]` or `["name", "synonym"]` (in that order). An object that matched both by name
+and by synonym is returned **once**. The 50-object cap and `truncated` are
+unchanged, as are `full_name`/`full_names`, `names_only`, `sections`, `offset`
+and response budgeting. `get_object_profile` does not extend the criterion.
+
+**Derived files in searches (#35).** `grep_code`, `grep_text`, `grep_body`,
+`search_function`, `search_class`, `search_text`, `find_symbol` and `list_files`
+add `file_annotations` to their response — keyed by the **source** paths of the
+returned findings:
+
+- `{"derived": true, "header_line": N}` — the file declares itself derived with
+  an explicit phrase in its leading comment block (`НЕ редактировать`,
+  `DO NOT EDIT`, `auto-generated`, `generated file`, `derived file`,
+  `АВТОИЗВЛЕЧЕНИЕ`);
+- `{"derived": false}` — the header was read, no explicit phrase found;
+- `{"derived_status": "unknown", "derived_reason": "…"}` — verification failed
+  (no stored content, `oversize`, corrupt blob, exhausted budget). A false
+  `derived: false` never appears in that case.
+
+The header is read from the index only (`file_contents` for code,
+`text_contents` for text); nothing is read from disk and no migrations run.
+Limits: at most 20 physical lines and 4 KiB of uncompressed text per file, at
+most 64 KiB of compressed prefix per file, at most 100 paths, 256 KiB compressed
+and 256 KiB uncompressed per request. Multi-repo groups share these limits. BOM, CRLF, indentation, line (`//`, `#`, `--`) and block
+(`/* … */`) comments and a skipped shebang are handled; scanning stops at the
+first executable text. Therefore the following are **not** signs: the file name,
+a lone `derived` word, a marker inside code (a `"DO NOT EDIT"` string literal)
+and a deep comment below the header. `source_path` is not emitted: a reliable
+link to the source is not established yet. The hint (`file_annotations_hint`) is
+emitted only for confirmed derived files; incomplete header verification is
+reported separately in `file_annotations_incomplete` and is never passed off as
+confirmed derivedness.
+
+**Counters and limits.** `shown`, `matched` and similar numbers say how much was
+found and returned, not how much exists: with `truncated: true` or a budget stop
+the number is a **lower bound**. `complete: false` means the area was not
+verified to the end (unreadable or `oversize` files, exhausted budget), and an
+empty tail of the response does not prove absence of data.
 
 ## License
 
 MIT. See [LICENSE](LICENSE).
 
 ## Acknowledgements
+
+Project contributors are listed in [CONTRIBUTORS.md](CONTRIBUTORS.md).
 
 - [tree-sitter](https://tree-sitter.github.io/tree-sitter/) — incremental parsing library
 - [tree-sitter-bsl](https://github.com/1c-syntax/tree-sitter-bsl) — BSL grammar by the 1c-syntax community

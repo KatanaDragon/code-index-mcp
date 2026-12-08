@@ -17,8 +17,10 @@ use std::sync::Arc;
 use bsl_extension::{
     schema::SCHEMA_EXTENSIONS,
     tools::{
-        FindDataPathTool, FindPathBslTool, GetDataLinksTool, GetEventSubscriptionsTool,
-        GetFormHandlersTool, GetObjectStructureTool, GetRegisterWritersTool, SearchTermsTool,
+        BslSqlTool, FindDataPathTool, FindPathBslTool, FindReferencesTool, GetDataLinksTool,
+        GetDcsSchemaTool, GetEventSubscriptionsTool, GetFormHandlersTool, GetObjectProfileTool,
+        GetObjectStructureTool, GetRegisterWritersTool, GetRoleRightsTool, PostingMapTool,
+        QueryCallSitesTool, SearchTermsTool,
     },
 };
 use code_index_core::extension::{IndexTool, ToolContext};
@@ -43,11 +45,7 @@ fn fresh_storage() -> (TempDir, Arc<StoragePool>) {
 /// для event-based cache invalidation. Тесты проверяют поле `_meta` отдельно
 /// (must exist и быть массивом), а основной result отдают наружу как раньше —
 /// чтобы сохранить совместимость существующих assert'ов по `res["..."]`.
-async fn run_tool(
-    tool: &dyn IndexTool,
-    storage: &Arc<StoragePool>,
-    args: Value,
-) -> Value {
+async fn run_tool(tool: &dyn IndexTool, storage: &Arc<StoragePool>, args: Value) -> Value {
     let ctx = ToolContext {
         repo: REPO,
         root_path: None,
@@ -62,6 +60,237 @@ async fn run_tool(
     raw["result"].clone()
 }
 
+#[tokio::test]
+async fn lookup_hints_distinguish_empty_index_from_empty_results() {
+    use code_index_core::mcp::tools::HINT_EMPTY_INDEX;
+    use code_index_core::storage::models::FileRecord;
+    use serde_json::json;
+
+    let storage = Storage::open_in_memory().unwrap();
+    storage.apply_schema_extensions(SCHEMA_EXTENSIONS).unwrap();
+    let pool = StoragePool::single(storage);
+    let cases: [(&dyn IndexTool, Value); 8] = [
+        (
+            &GetObjectStructureTool,
+            json!({"full_name": "Document.Missing"}),
+        ),
+        (
+            &GetObjectStructureTool,
+            json!({"full_names": ["Document.Missing"]}),
+        ),
+        (&GetObjectStructureTool, json!({"name_like": "Missing"})),
+        (
+            &GetObjectProfileTool,
+            json!({"full_name": "Document.Missing"}),
+        ),
+        (&GetRoleRightsTool, json!({"role": "Missing"})),
+        (&GetRoleRightsTool, json!({"object": "Document.Missing"})),
+        (
+            &GetEventSubscriptionsTool,
+            json!({"handler_module": "Missing"}),
+        ),
+        (&SearchTermsTool, json!({"query": "Missing"})),
+    ];
+    for is_empty in [true, false] {
+        if !is_empty {
+            pool.get()
+                .await
+                .unwrap()
+                .upsert_file(&FileRecord {
+                    id: None,
+                    path: "Module.bsl".into(),
+                    content_hash: "test".into(),
+                    language: "bsl".into(),
+                    lines_total: 1,
+                    indexed_at: "2026-12-01".into(),
+                    mtime: None,
+                    file_size: Some(1),
+                })
+                .unwrap();
+        }
+        for (tool, args) in &cases {
+            let response = run_tool(*tool, &pool, args.clone()).await;
+            let value = if args.get("full_names").is_some() {
+                &response["results"][0]
+            } else {
+                &response
+            };
+            assert_eq!(
+                value["hint"] == HINT_EMPTY_INDEX,
+                is_empty,
+                "{}: {response}",
+                tool.name()
+            );
+            if tool.name() == "search_terms" {
+                assert_eq!(
+                    value["hint"].as_str().unwrap().contains("--force"),
+                    !is_empty
+                );
+            }
+        }
+    }
+}
+
+// ── get_dcs_schema ────────────────────────────────────────────────────────
+
+/// Схема компоновки: одна строка `dcs_schemas`, один набор и одно ребро
+/// `dcs_query` на прочитанный объект.
+async fn seed_dcs(storage: &Arc<StoragePool>) {
+    let s = storage.get().await.unwrap();
+    let conn = s.conn();
+    conn.execute(
+        "INSERT INTO dcs_schemas (repo, template_full_name, owner_full_name, title, content_file, \
+         links_json, calculated_fields_json, totals_json, parameters_json, variants_json, \
+         templates_count, data_sets_count, fields_count, links_count, calculated_fields_count, \
+         totals_count, parameters_count, variants_count) \
+         VALUES ('default', 'Report.Отчет.Template.Схема', 'Report.Отчет', 'Схема', \
+         'Reports/Отчет/Templates/Схема/Ext/Template.xml', '[]', '[]', '[]', \
+         '[{\"name\":\"Параметр1\"}]', '[]', 0, 1, 1, 0, 0, 0, 1, 0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO dcs_datasets (repo, template_full_name, data_set_name, kind, data_source, \
+         object_name, query_text, fields_json, parent_set) \
+         VALUES ('default', 'Report.Отчет.Template.Схема', 'Набор1', 'query', 'ИсточникДанных1', \
+         NULL, 'ВЫБРАТЬ Контрагент ИЗ Справочник.Контрагенты', '[{\"name\":\"Контрагент\"}]', '')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO data_links (repo, from_object, from_path, to_object, link_kind, is_composite, \
+         is_universal, to_object_key) \
+         VALUES ('default', 'Report.Отчет', 'Схема.Набор1', 'Catalog.Контрагенты', 'dcs_query', \
+         0, 0, 'catalog.контрагенты')",
+        [],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn get_dcs_schema_by_template_and_owner() {
+    let (_tmp, storage) = fresh_storage();
+    seed_dcs(&storage).await;
+
+    // По имени макета.
+    let res = run_tool(
+        &GetDcsSchemaTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "full_name": "Report.Отчет.Template.Схема"}),
+    )
+    .await;
+    // Форма ответа одна и по макету, и по владельцу: список схем + их число.
+    assert_eq!(res["schemas_count"].as_u64(), Some(1));
+    let s = &res["schemas"][0];
+    assert_eq!(s["owner"].as_str(), Some("Report.Отчет"));
+    assert_eq!(
+        s["template_full_name"].as_str(),
+        Some("Report.Отчет.Template.Схема")
+    );
+    assert_eq!(s["data_sets"][0]["name"].as_str(), Some("Набор1"));
+    assert!(s["data_sets"][0]["query"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("Справочник.Контрагенты"));
+    assert!(s["data_sets"][0]["fields"].is_array());
+    assert_eq!(s["reads"][0].as_str(), Some("Catalog.Контрагенты"));
+
+    // По имени владельца (синоним ключа object).
+    let res = run_tool(
+        &GetDcsSchemaTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "object": "Report.Отчет"}),
+    )
+    .await;
+    assert_eq!(res["requested"].as_str(), Some("Report.Отчет"));
+    assert_eq!(
+        res["schemas"][0]["template_full_name"].as_str(),
+        Some("Report.Отчет.Template.Схема")
+    );
+
+    // include_query=false → только длина запроса.
+    let res = run_tool(
+        &GetDcsSchemaTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "template": "Report.Отчет.Template.Схема", "include_query": false}),
+    )
+    .await;
+    let s = &res["schemas"][0];
+    assert!(s["data_sets"][0]["query"].is_null());
+    assert!(s["data_sets"][0]["query_length"].as_u64().unwrap_or(0) > 0);
+
+    // sections=['parameters'] → наборов нет, параметры есть.
+    let res = run_tool(
+        &GetDcsSchemaTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "name": "Report.Отчет.Template.Схема", "sections": ["parameters"]}),
+    )
+    .await;
+    let s = &res["schemas"][0];
+    assert!(s.get("data_sets").is_none());
+    assert!(s["parameters"].is_array());
+    // Опознание и счётчики остаются при любой выборке секций.
+    assert!(s["data_sets_count"].is_number());
+    assert_eq!(
+        s["template_full_name"].as_str(),
+        Some("Report.Отчет.Template.Схема")
+    );
+
+    // sections=['data_sets'] без 'fields' → наборы без полей, с их числом.
+    let res = run_tool(
+        &GetDcsSchemaTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "full_name": "Report.Отчет.Template.Схема", "sections": ["data_sets"]}),
+    )
+    .await;
+    let s = &res["schemas"][0];
+    assert!(s["data_sets"][0].get("fields").is_none());
+    assert!(s["data_sets"][0]["fields_count"].is_number());
+
+    // «Не найдено» — ошибка и подсказка.
+    let res = run_tool(
+        &GetDcsSchemaTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "full_name": "НичегоТакого"}),
+    )
+    .await;
+    assert!(res["error"].is_string());
+    assert!(res["hint"].is_string());
+}
+
+#[tokio::test]
+async fn get_dcs_schema_truncates_under_budget() {
+    let (_tmp, storage) = fresh_storage();
+    seed_dcs(&storage).await;
+
+    let res = run_tool(
+        &GetDcsSchemaTool,
+        &storage,
+        serde_json::json!({
+            "repo": REPO,
+            "full_name": "Report.Отчет.Template.Схема",
+            "max_response_bytes": 200
+        }),
+    )
+    .await;
+    // Текст запроса ушёл первым, но его длина и признак усечения на месте.
+    let s = &res["schemas"][0];
+    assert!(s["data_sets"][0]["query_length"].is_number());
+    assert_eq!(s["data_sets"][0]["query_truncated"].as_bool(), Some(true));
+    // Опознание и счётчики не урезаются никогда.
+    assert_eq!(
+        s["template_full_name"].as_str(),
+        Some("Report.Отчет.Template.Схема")
+    );
+    assert!(s["content_file"].is_string());
+    assert!(s["parameters_count"].is_number());
+    // Подсказка называет ручку повтора.
+    assert!(res["hint"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("max_response_bytes="));
+}
+
 // ── get_object_structure ──────────────────────────────────────────────────
 
 #[tokio::test]
@@ -73,7 +302,13 @@ async fn get_object_structure_returns_existing() {
             .execute(
                 "INSERT INTO metadata_objects (repo, full_name, meta_type, name, synonym) \
                  VALUES (?, ?, ?, ?, ?)",
-                params![REPO, "Catalog.Контрагенты", "Catalog", "Контрагенты", "Контрагенты"],
+                params![
+                    REPO,
+                    "Catalog.Контрагенты",
+                    "Catalog",
+                    "Контрагенты",
+                    "Контрагенты"
+                ],
             )
             .unwrap();
     }
@@ -101,8 +336,16 @@ async fn seed_case_fixture(storage: &Arc<StoragePool>) {
     let conn = s.conn();
     for (fqn, mt, nm) in [
         ("Catalog.Организации", "Catalog", "Организации"),
-        ("Document.РеализацияТоваров", "Document", "РеализацияТоваров"),
-        ("AccumulationRegister.ВыручкаИСебестоимость", "AccumulationRegister", "ВыручкаИСебестоимость"),
+        (
+            "Document.РеализацияТоваров",
+            "Document",
+            "РеализацияТоваров",
+        ),
+        (
+            "AccumulationRegister.ВыручкаИСебестоимость",
+            "AccumulationRegister",
+            "ВыручкаИСебестоимость",
+        ),
     ] {
         conn.execute(
             "INSERT INTO metadata_objects (repo, full_name, meta_type, name, synonym) \
@@ -113,7 +356,12 @@ async fn seed_case_fixture(storage: &Arc<StoragePool>) {
     }
     bsl_extension::schema::backfill_metadata_object_keys(conn).unwrap();
     for (from, path, to, kind) in [
-        ("Document.РеализацияТоваров", "Организация", "Catalog.Организации", "attr"),
+        (
+            "Document.РеализацияТоваров",
+            "Организация",
+            "Catalog.Организации",
+            "attr",
+        ),
         (
             "Document.РеализацияТоваров",
             "Движения",
@@ -149,6 +397,71 @@ async fn object_structure_found_despite_name_case() {
 }
 
 #[tokio::test]
+async fn object_and_form_accept_decomposed_input() {
+    let (_tmp, storage) = fresh_storage();
+    {
+        let s = storage.get().await.unwrap();
+        s.conn().execute(
+            "INSERT INTO metadata_objects (repo, full_name, meta_type, name, full_name_key, attributes_json) VALUES ('default', 'Document.ТестовыйДокумент', 'Document', 'ТестовыйДокумент', 'document.тестовыйдокумент', '{}')",
+            [],
+        ).unwrap();
+        s.conn().execute(
+            "INSERT INTO metadata_forms (repo, owner_full_name, form_name, handlers_json) VALUES ('default', 'Documents.ТестовыйДокумент', 'ФормаВыбора', '[]')",
+            [],
+        ).unwrap();
+        s.conn().execute(
+            "INSERT INTO metadata_modules (repo, full_name, object_name, module_type, object_id, property_id, code_path, extension_name) VALUES ('default', 'Documents.ТестовыйДокумент.ObjectModule', 'Documents.ТестовыйДокумент', 'ObjectModule', 'obj', 'prop', 'Documents/ТестовыйДокумент/Ext/ObjectModule.bsl', '')",
+            [],
+        ).unwrap();
+        s.conn().execute(
+            "INSERT INTO data_links (repo, from_object, from_path, to_object, link_kind) VALUES ('default', 'Document.ТестовыйДокумент', '', 'AccumulationRegister.ТестовыйРегистр', 'recorder')",
+            [],
+        ).unwrap();
+    }
+    let name = "Document.Тестовыи\u{306}Документ";
+    let object = run_tool(
+        &GetObjectStructureTool,
+        &storage,
+        serde_json::json!({"full_name": name}),
+    )
+    .await;
+    assert_eq!(object["full_name"], "Document.ТестовыйДокумент");
+    let form = run_tool(
+        &GetFormHandlersTool,
+        &storage,
+        serde_json::json!({"owner_full_name": name, "form_name": "ФормаВыбора"}),
+    )
+    .await;
+    assert!(form["error"].is_null(), "{form}");
+    let profile = run_tool(
+        &GetObjectProfileTool,
+        &storage,
+        serde_json::json!({"full_name": name}),
+    )
+    .await;
+    assert_eq!(profile["forms_total"], 1);
+    assert_eq!(profile["modules_total"], 1);
+    assert_eq!(
+        profile["data_links"]["writes_to_registers"][0],
+        "AccumulationRegister.ТестовыйРегистр"
+    );
+    let posting_nfc = run_tool(
+        &PostingMapTool,
+        &storage,
+        serde_json::json!({"object": "Document.ТестовыйДокумент"}),
+    )
+    .await;
+    let posting_nfd = run_tool(
+        &PostingMapTool,
+        &storage,
+        serde_json::json!({"object": name}),
+    )
+    .await;
+    assert!(posting_nfc["error"].is_null(), "{posting_nfc}");
+    assert_eq!(posting_nfc, posting_nfd);
+}
+
+#[tokio::test]
 async fn object_structure_suggests_despite_name_case() {
     let (_tmp, storage) = fresh_storage();
     seed_case_fixture(&storage).await;
@@ -161,9 +474,12 @@ async fn object_structure_suggests_despite_name_case() {
     )
     .await;
     assert!(res["error"].is_string());
-    let dym = res["did_you_mean"].as_array().expect("did_you_mean должен быть массивом");
+    let dym = res["did_you_mean"]
+        .as_array()
+        .expect("did_you_mean должен быть массивом");
     assert!(
-        dym.iter().any(|v| v.as_str() == Some("Catalog.Организации")),
+        dym.iter()
+            .any(|v| v.as_str() == Some("Catalog.Организации")),
         "подсказка обязана предложить объект, отличающийся регистром: {res}"
     );
 }
@@ -202,6 +518,147 @@ async fn data_links_out_found_despite_name_case() {
     assert_eq!(res["out_total"].as_u64(), Some(2), "{res}");
 }
 
+// ── get_data_links: страницы ──────────────────────────────────────────────
+
+/// Записать рёбра `(источник, путь, цель)` одной транзакцией.
+async fn seed_links(storage: &Arc<StoragePool>, links: &[(String, String, String)]) {
+    let s = storage.get().await.unwrap();
+    let tx = s.conn().unchecked_transaction().unwrap();
+    for (from, path, to) in links {
+        tx.execute(
+            "INSERT INTO data_links \
+             (repo, from_object, from_path, to_object, link_kind, to_object_key) \
+             VALUES (?, ?, ?, ?, 'attr', ?)",
+            params![REPO, from, path, to, to.to_lowercase()],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+/// `n` документов, ссылающихся на `target` одним реквизитом.
+async fn seed_incoming_links(storage: &Arc<StoragePool>, target: &str, n: usize) {
+    let links: Vec<_> = (0..n)
+        .map(|i| {
+            (
+                format!("Document.Д{i}"),
+                "Ссылка".to_string(),
+                target.to_string(),
+            )
+        })
+        .collect();
+    seed_links(storage, &links).await;
+}
+
+/// Пройти направление по страницам так, как это делает клиент: следующий
+/// вызов — со смещением и `limit` из подсказки. Возвращает рёбра всех страниц.
+async fn page_through_links(
+    storage: &Arc<StoragePool>,
+    object: &str,
+    direction: &str,
+    depth: i64,
+    limit: usize,
+) -> Vec<String> {
+    let mut seen = Vec::new();
+    let mut offset = 0usize;
+    for _ in 0..200 {
+        let res = run_tool(
+            &GetDataLinksTool,
+            storage,
+            serde_json::json!({
+                "repo": REPO, "object": object, "direction": direction,
+                "depth": depth, "limit": limit, "offset": offset
+            }),
+        )
+        .await;
+        let edges = res[direction].as_array().expect("рёбра — массив");
+        assert!(
+            edges.len() <= limit,
+            "страница не длиннее limit={limit}: {}",
+            edges.len()
+        );
+        for e in edges {
+            seen.push(format!(
+                "{}|{}|{}",
+                e["from_object"], e["from_path"], e["to_object"]
+            ));
+        }
+        if res[format!("{direction}_has_more")].as_bool() != Some(true) {
+            return seen;
+        }
+        assert!(!edges.is_empty(), "пустая страница зовёт за собой: {res}");
+        offset += edges.len();
+        let hint = res["hint"].as_str().unwrap_or_default();
+        assert!(
+            hint.contains(&format!("limit={limit}, offset={offset})")),
+            "подсказка ведёт на следующую страницу того же размера: {res}"
+        );
+    }
+    panic!("листание {object} не закончилось за 200 страниц");
+}
+
+#[tokio::test]
+async fn data_links_limit_bounds_the_page() {
+    let (_tmp, storage) = fresh_storage();
+    seed_incoming_links(&storage, "Catalog.Центр", 30).await;
+    let res = run_tool(
+        &GetDataLinksTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "object": "Catalog.Центр", "direction": "in", "limit": 10}),
+    )
+    .await;
+    assert_eq!(
+        res["in"].as_array().map(|a| a.len()),
+        Some(10),
+        "limit — потолок рёбер страницы, а не только обхода: {res}"
+    );
+    assert_eq!(res["in_total"].as_u64(), Some(30), "{res}");
+    assert_eq!(res["in_has_more"].as_bool(), Some(true), "{res}");
+    assert!(
+        res["hint"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("limit=10, offset=10)"),
+        "следующая страница — того же размера: {res}"
+    );
+}
+
+#[tokio::test]
+async fn data_links_pages_reach_the_end_past_the_walk_reserve() {
+    let (_tmp, storage) = fresh_storage();
+    // limit=3 → запас обхода 30 рёбер; страницы за ним обязаны приходить.
+    seed_incoming_links(&storage, "Catalog.Центр", 35).await;
+    let seen = page_through_links(&storage, "Catalog.Центр", "in", 1, 3).await;
+    assert_eq!(seen.len(), 35, "весь набор собран");
+    let unique: std::collections::BTreeSet<&String> = seen.iter().collect();
+    assert_eq!(unique.len(), 35, "повторов нет");
+}
+
+#[tokio::test]
+async fn data_links_empty_page_does_not_promise_another() {
+    let (_tmp, storage) = fresh_storage();
+    // Рёбер больше общего потолка обхода (20 000): страница за ним пуста, и
+    // звать за ней снова с тем же смещением нельзя — клиент пошёл бы по кругу.
+    seed_incoming_links(&storage, "Catalog.Центр", 20_001).await;
+    let res = run_tool(
+        &GetDataLinksTool,
+        &storage,
+        serde_json::json!({
+            "repo": REPO, "object": "Catalog.Центр", "direction": "in",
+            "limit": 10, "offset": 20_000
+        }),
+    )
+    .await;
+    assert_eq!(res["in"].as_array().map(|a| a.len()), Some(0), "{res}");
+    assert_eq!(res["in_total"].as_u64(), Some(20_001), "{res}");
+    assert_eq!(res["in_has_more"].as_bool(), Some(false), "{res}");
+    assert_eq!(res["walk_edges_capped"].as_bool(), Some(true), "{res}");
+    assert!(
+        !res["hint"].as_str().unwrap_or_default().contains("offset="),
+        "готового вызова за пустой страницей быть не должно: {res}"
+    );
+}
+
 #[tokio::test]
 async fn register_writers_found_despite_name_case() {
     let (_tmp, storage) = fresh_storage();
@@ -219,6 +676,265 @@ async fn register_writers_found_despite_name_case() {
         "иной регистр давал writers: [] — «у регистра нет регистраторов»: {res}"
     );
     assert_eq!(writers[0].as_str(), Some("Document.РеализацияТоваров"));
+}
+
+// ── Множественная форма типа и объект, которого нет ───────────────────────
+//
+// Формы и модули хранят владельца в виде папки выгрузки (`Documents.X`), а
+// связи, обращения и права — в единственном числе (`Document.X`). Имя, взятое
+// из одной таблицы, давало по другим ноль без единого признака, что объект
+// не опознан.
+
+#[tokio::test]
+async fn plural_type_form_resolves_like_singular() {
+    let (_tmp, storage) = fresh_storage();
+    seed_case_fixture(&storage).await;
+    for name in [
+        "Documents.РеализацияТоваров",
+        "Документы.РеализацияТоваров",
+        "documents.реализациятоваров",
+    ] {
+        let res = run_tool(
+            &GetRegisterWritersTool,
+            &storage,
+            serde_json::json!({"repo": REPO, "object": name}),
+        )
+        .await;
+        assert_eq!(res["writes_to_count"].as_u64(), Some(1), "{name}: {res}");
+        assert_eq!(res["object"].as_str(), Some("Document.РеализацияТоваров"));
+        assert_eq!(res["found"].as_bool(), Some(true), "{name}: {res}");
+
+        let res = run_tool(
+            &GetDataLinksTool,
+            &storage,
+            serde_json::json!({"repo": REPO, "object": name, "direction": "out"}),
+        )
+        .await;
+        assert_eq!(res["out_total"].as_u64(), Some(2), "{name}: {res}");
+
+        let res = run_tool(
+            &GetObjectProfileTool,
+            &storage,
+            serde_json::json!({"repo": REPO, "full_name": name}),
+        )
+        .await;
+        assert_eq!(res["found"].as_bool(), Some(true), "{name}: {res}");
+    }
+    let res = run_tool(
+        &FindReferencesTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "object": "Справочники.Организации"}),
+    )
+    .await;
+    assert_eq!(res["data_refs"]["total"].as_u64(), Some(1), "{res}");
+    assert_eq!(res["found"].as_bool(), Some(true), "{res}");
+}
+
+#[tokio::test]
+async fn subordinate_object_with_rights_only_is_not_called_misnamed() {
+    let (_tmp, storage) = fresh_storage();
+    seed_case_fixture(&storage).await;
+    // Подчинённого объекта в перечне нет, ссылки на него — только в правах
+    // ролей. Имя верное: пустая секция страницы — не повод советовать другое.
+    let object = "Catalog.Организации.Attribute.ИНН";
+    {
+        let s = storage.get().await.unwrap();
+        s.conn()
+            .execute(
+                "INSERT INTO role_rights (repo, role_name, object_name, right_name, object_name_key) \
+                 VALUES (?, 'БазовыеПрава', ?, 'View', ?)",
+                params![REPO, object, object.to_lowercase()],
+            )
+            .unwrap();
+    }
+    for args in [
+        serde_json::json!({"repo": REPO, "object": object}),
+        serde_json::json!({"repo": REPO, "object": object, "section": "role_rights"}),
+        serde_json::json!({"repo": REPO, "object": object, "section": "data_refs"}),
+        serde_json::json!({"repo": REPO, "object": object, "section": "code_usages"}),
+    ] {
+        let res = run_tool(&FindReferencesTool, &storage, args.clone()).await;
+        assert_eq!(res["found"].as_bool(), Some(false), "{args}: {res}");
+        assert!(res["hint"].is_null(), "{args}: {res}");
+        assert!(res["did_you_mean"].is_null(), "{args}: {res}");
+    }
+}
+
+#[tokio::test]
+async fn missing_object_is_told_apart_from_no_links() {
+    let (_tmp, storage) = fresh_storage();
+    seed_case_fixture(&storage).await;
+    // Объекта нет в перечне: ноль — это неверное имя, а не «связей нет».
+    for (tool, args) in [
+        (
+            &GetRegisterWritersTool as &dyn IndexTool,
+            serde_json::json!({"repo": REPO, "object": "Catalog.Организациии"}),
+        ),
+        (
+            &FindReferencesTool,
+            serde_json::json!({"repo": REPO, "object": "Catalog.Организациии"}),
+        ),
+        (
+            &FindReferencesTool,
+            serde_json::json!({
+                "repo": REPO, "object": "Catalog.Организациии", "section": "data_refs"
+            }),
+        ),
+        (
+            &GetDataLinksTool,
+            serde_json::json!({"repo": REPO, "object": "Catalog.Организациии"}),
+        ),
+    ] {
+        let res = run_tool(tool, &storage, args).await;
+        assert_eq!(
+            res["found"].as_bool(),
+            Some(false),
+            "{}: {res}",
+            tool.name()
+        );
+        assert!(
+            res["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("нет в перечне")),
+            "{}: {res}",
+            tool.name()
+        );
+        assert_eq!(
+            res["did_you_mean"][0].as_str(),
+            Some("Catalog.Организации"),
+            "{}: {res}",
+            tool.name()
+        );
+    }
+    // Объект есть, связей такого вида у него нет: это уже ответ, а не ошибка имени.
+    let res = run_tool(
+        &GetRegisterWritersTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "object": "Catalog.Организации"}),
+    )
+    .await;
+    assert_eq!(res["found"].as_bool(), Some(true), "{res}");
+    assert_eq!(res["writers_count"].as_u64(), Some(0), "{res}");
+    assert!(res["hint"].is_null(), "{res}");
+    assert!(res["did_you_mean"].is_null(), "{res}");
+    // Узел, которого нет в перечне, но связи по нему есть: подсказка не нужна.
+    {
+        let s = storage.get().await.unwrap();
+        s.conn()
+            .execute(
+                "INSERT INTO data_links \
+                 (repo, from_object, from_path, to_object, link_kind, to_object_key) \
+                 VALUES (?, 'Catalog.Организации', 'Сумма', '*DefinedType.Сумма', 'attr', \
+                 '*definedtype.сумма')",
+                params![REPO],
+            )
+            .unwrap();
+    }
+    let res = run_tool(
+        &GetDataLinksTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "object": "*DefinedType.Сумма", "direction": "in"}),
+    )
+    .await;
+    assert_eq!(res["in_total"].as_u64(), Some(1), "{res}");
+    assert_eq!(res["found"].as_bool(), Some(false), "{res}");
+    assert!(res["hint"].is_null(), "{res}");
+    let outgoing = run_tool(
+        &GetDataLinksTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "object": "*DefinedType.Сумма", "direction": "out"}),
+    )
+    .await;
+    assert_eq!(outgoing["out_total"].as_u64(), Some(0), "{outgoing}");
+    assert_eq!(outgoing["found"].as_bool(), Some(false), "{outgoing}");
+    assert!(outgoing["did_you_mean"].is_null(), "{outgoing}");
+    assert!(outgoing["hint"].is_null(), "{outgoing}");
+}
+
+// ── bsl_sql: литералы запроса ─────────────────────────────────────────────
+//
+// Русский тип в литерале приводится к английскому, только когда литерал
+// целиком — ссылка на объект. Раньше замена шла по всему тексту запроса и
+// переписывала шаблоны поиска по коду: тот же шаблон через `params` находил
+// строки, а литералом — ноль.
+
+#[tokio::test]
+async fn bsl_sql_keeps_code_patterns_and_reports_rewritten_refs() {
+    let (_tmp, storage) = fresh_storage();
+    seed_case_fixture(&storage).await;
+    {
+        let s = storage.get().await.unwrap();
+        s.conn()
+            .execute(
+                "UPDATE metadata_objects SET synonym = ?1 WHERE full_name = 'Catalog.Организации'",
+                params!["ОткрытьФорму(\"Справочник.Организации.ФормаСписка\")"],
+            )
+            .unwrap();
+    }
+    let count = |res: &Value| res["rows"][0][0].as_i64();
+
+    let by_literal = run_tool(
+        &BslSqlTool,
+        &storage,
+        serde_json::json!({
+            "repo": REPO,
+            "sql": "SELECT count(*) FROM metadata_objects WHERE synonym LIKE '%(\"Справочник.%'"
+        }),
+    )
+    .await;
+    let by_param = run_tool(
+        &BslSqlTool,
+        &storage,
+        serde_json::json!({
+            "repo": REPO,
+            "sql": "SELECT count(*) FROM metadata_objects WHERE synonym LIKE ?1",
+            "params": ["%(\"Справочник.%"]
+        }),
+    )
+    .await;
+    assert_eq!(count(&by_param), Some(1), "{by_param}");
+    assert_eq!(
+        count(&by_literal),
+        count(&by_param),
+        "литерал и параметр — один шаблон, ответ один: {by_literal}"
+    );
+    assert!(by_literal["normalized_literals"].is_null(), "{by_literal}");
+
+    // Ссылка на объект по-прежнему находит строку, и замена названа в ответе.
+    let by_ref = run_tool(
+        &BslSqlTool,
+        &storage,
+        serde_json::json!({
+            "repo": REPO,
+            "sql": "SELECT count(*) FROM data_links WHERE to_object = 'Справочник.Организации'"
+        }),
+    )
+    .await;
+    assert_eq!(count(&by_ref), Some(1), "{by_ref}");
+    assert_eq!(
+        by_ref["normalized_literals"],
+        serde_json::json!([{
+            "from": "'Справочник.Организации'",
+            "to": "'Catalog.Организации'"
+        }]),
+        "{by_ref}"
+    );
+
+    let raw = run_tool(
+        &BslSqlTool,
+        &storage,
+        serde_json::json!({
+            "repo": REPO,
+            "sql": "SELECT 'Документ.Записать', 'Документы.X.СоздатьДокумент'",
+            "normalize_object_literals": false,
+        }),
+    )
+    .await;
+    assert_eq!(
+        raw["rows"],
+        serde_json::json!([["Документ.Записать", "Документы.X.СоздатьДокумент"]])
+    );
+    assert!(raw["normalized_literals"].is_null(), "{raw}");
 }
 
 #[tokio::test]
@@ -254,7 +970,10 @@ async fn data_path_reports_depth_exhausted() {
         Some(true),
         "«пути нет» обязано отличаться от «не хватило шагов»: {res}"
     );
-    assert!(res["hint"].is_string(), "нужна подсказка со следующим вызовом: {res}");
+    assert!(
+        res["hint"].is_string(),
+        "нужна подсказка со следующим вызовом: {res}"
+    );
 
     // Той же глубины хватает — путь есть и признака обрыва нет.
     let ok = run_tool(
@@ -337,7 +1056,11 @@ async fn get_object_structure_batch_full_names() {
     let results = res["results"]
         .as_array()
         .expect("массовый режим должен вернуть массив results");
-    assert_eq!(results.len(), 3, "три запрошенных объекта — три результата по порядку");
+    assert_eq!(
+        results.len(),
+        3,
+        "три запрошенных объекта — три результата по порядку"
+    );
     assert_eq!(results[0]["meta_type"].as_str(), Some("Catalog"));
     assert_eq!(results[0]["name"].as_str(), Some("Контрагенты"));
     assert_eq!(results[1]["meta_type"].as_str(), Some("Document"));
@@ -359,7 +1082,13 @@ async fn get_object_structure_batch_non_string_element() {
             .execute(
                 "INSERT INTO metadata_objects (repo, full_name, meta_type, name, synonym) \
                  VALUES (?, ?, ?, ?, ?)",
-                params![REPO, "Catalog.Контрагенты", "Catalog", "Контрагенты", "Контрагенты"],
+                params![
+                    REPO,
+                    "Catalog.Контрагенты",
+                    "Catalog",
+                    "Контрагенты",
+                    "Контрагенты"
+                ],
             )
             .unwrap();
     }
@@ -396,7 +1125,9 @@ async fn get_object_structure_batch_empty_list() {
         serde_json::json!({"repo": REPO, "full_names": []}),
     )
     .await;
-    let results = res["results"].as_array().expect("пустой батч → пустой results");
+    let results = res["results"]
+        .as_array()
+        .expect("пустой батч → пустой results");
     assert!(results.is_empty());
 }
 
@@ -417,7 +1148,12 @@ async fn get_form_handlers_returns_array() {
             .execute(
                 "INSERT INTO metadata_forms (repo, owner_full_name, form_name, handlers_json) \
                  VALUES (?, ?, ?, ?)",
-                params![REPO, "Documents.Реализация", "ФормаДокумента", handlers_json],
+                params![
+                    REPO,
+                    "Documents.Реализация",
+                    "ФормаДокумента",
+                    handlers_json
+                ],
             )
             .unwrap();
     }
@@ -487,7 +1223,10 @@ async fn get_form_handlers_unknown_form_lists_available() {
         }),
     )
     .await;
-    assert!(res["error"].as_str().unwrap_or("").contains("form not found"));
+    assert!(res["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("form not found"));
     let available: Vec<&str> = res["available_forms"]
         .as_array()
         .expect("available_forms — массив")
@@ -507,7 +1246,10 @@ async fn get_form_handlers_unknown_form_lists_available() {
         }),
     )
     .await;
-    assert!(res2["error"].as_str().unwrap_or("").contains("form not found"));
+    assert!(res2["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("form not found"));
     assert!(res2["hint"].as_str().unwrap_or("").contains("Document.X"));
     assert!(res2["available_forms"].is_null());
 }
@@ -595,7 +1337,11 @@ async fn get_event_subscriptions_filters_by_source() {
         serde_json::json!({"repo": REPO, "source": "Document.ЗаказКлиента"}),
     )
     .await;
-    assert_eq!(res["count"].as_u64(), Some(2), "ЗаказКлиента в двух подписках");
+    assert_eq!(
+        res["count"].as_u64(),
+        Some(2),
+        "ЗаказКлиента в двух подписках"
+    );
     assert_eq!(res["total"].as_u64(), Some(2));
 
     // Короткое имя (без типа) — тот же результат, регистр игнорируется.
@@ -617,6 +1363,242 @@ async fn get_event_subscriptions_filters_by_source() {
     assert_eq!(res3["count"].as_u64(), Some(0));
 }
 
+// ── Регистр и русские имена в фильтрах ────────────────────────────────────
+//
+// Имена в 1С регистронезависимы, а сравнение шло побайтно: роль, форма,
+// элемент формы, событие и модуль подписки в другом регистре давали пустой
+// ответ или «not found».
+
+#[tokio::test]
+async fn role_rights_accept_role_in_any_case_and_russian_prefix() {
+    let (_tmp, storage) = fresh_storage();
+    seed_case_fixture(&storage).await;
+    {
+        let s = storage.get().await.unwrap();
+        let conn = s.conn();
+        conn.execute(
+            "INSERT INTO metadata_objects (repo, full_name, meta_type, name) \
+             VALUES (?, 'Role.БазовыеПрава', 'Role', 'БазовыеПрава')",
+            params![REPO],
+        )
+        .unwrap();
+        bsl_extension::schema::backfill_metadata_object_keys(conn).unwrap();
+        for object in ["Catalog.Организации", "Catalog.Организации.Attribute.ИНН"]
+        {
+            conn.execute(
+                "INSERT INTO role_rights (repo, role_name, object_name, right_name, object_name_key) \
+                 VALUES (?, 'БазовыеПрава', ?, 'Read', ?)",
+                params![REPO, object, object.to_lowercase()],
+            )
+            .unwrap();
+        }
+    }
+    for role in [
+        "БазовыеПрава",
+        "базовыеправа",
+        "Role.БАЗОВЫЕПРАВА",
+        "Роль.БазовыеПрава",
+        "роль.базовыеправа",
+    ] {
+        let res = run_tool(
+            &GetRoleRightsTool,
+            &storage,
+            serde_json::json!({"repo": REPO, "role": role}),
+        )
+        .await;
+        assert_eq!(res["objects_count"].as_u64(), Some(2), "{role}: {res}");
+        // В ответе роль названа так, как записана в конфигурации.
+        assert_eq!(res["role"].as_str(), Some("БазовыеПрава"), "{role}: {res}");
+    }
+    // Подчинённый объект: русский вид и иной регистр имени.
+    for object in [
+        "Catalog.Организации.Attribute.ИНН",
+        "Справочник.Организации.Реквизит.ИНН",
+        "справочник.организации.реквизит.инн",
+    ] {
+        let res = run_tool(
+            &GetRoleRightsTool,
+            &storage,
+            serde_json::json!({"repo": REPO, "object": object}),
+        )
+        .await;
+        assert_eq!(res["roles_count"].as_u64(), Some(1), "{object}: {res}");
+    }
+}
+
+#[tokio::test]
+async fn form_handlers_ignore_case_of_owner_form_and_element() {
+    let (_tmp, storage) = fresh_storage();
+    seed_case_fixture(&storage).await;
+    let handlers_json = serde_json::json!([
+        {"event": "ПриОткрытии", "handler": "ПриОткрытии"},
+        {"event": "ПриИзменении", "handler": "ТоварыПриИзменении", "element": "Товары"},
+        {"event": "Выбор", "handler": "ТоварыВыбор", "element": "Товары"}
+    ])
+    .to_string();
+    {
+        let s = storage.get().await.unwrap();
+        s.conn()
+            .execute(
+                "INSERT INTO metadata_forms (repo, owner_full_name, form_name, handlers_json) \
+                 VALUES (?, 'Documents.РеализацияТоваров', 'ФормаДокумента', ?)",
+                params![REPO, handlers_json],
+            )
+            .unwrap();
+    }
+    for (owner, form) in [
+        ("Document.РеализацияТоваров", "ФормаДокумента"),
+        ("document.реализациятоваров", "ФормаДокумента"),
+        ("Document.РеализацияТоваров", "формадокумента"),
+        ("Документ.РЕАЛИЗАЦИЯТОВАРОВ", "ФОРМАДОКУМЕНТА"),
+    ] {
+        let res = run_tool(
+            &GetFormHandlersTool,
+            &storage,
+            serde_json::json!({"repo": REPO, "owner_full_name": owner, "form_name": form}),
+        )
+        .await;
+        assert_eq!(
+            res["handlers_total"].as_u64(),
+            Some(3),
+            "{owner}/{form}: {res}"
+        );
+        // Имена в ответе — из базы: их копируют в следующий вызов.
+        assert_eq!(res["form_name"].as_str(), Some("ФормаДокумента"), "{res}");
+        assert_eq!(
+            res["owner_full_name"].as_str(),
+            Some("Documents.РеализацияТоваров"),
+            "{res}"
+        );
+    }
+    // Все формы объекта — владелец в другом регистре.
+    let res = run_tool(
+        &GetFormHandlersTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "owner_full_name": "document.реализациятоваров"}),
+    )
+    .await;
+    assert_eq!(res["forms_total"].as_u64(), Some(1), "{res}");
+    // Фильтр по элементу формы.
+    for element in ["Товары", "товары", "ТОВАРЫ"] {
+        let res = run_tool(
+            &GetFormHandlersTool,
+            &storage,
+            serde_json::json!({
+                "repo": REPO,
+                "owner_full_name": "Document.РеализацияТоваров",
+                "form_name": "ФормаДокумента",
+                "element": element
+            }),
+        )
+        .await;
+        assert_eq!(res["handlers_shown"].as_u64(), Some(2), "{element}: {res}");
+    }
+}
+
+#[tokio::test]
+async fn form_handlers_find_stored_decomposed_names_without_metadata_owner() {
+    let storage = Storage::open_in_memory().unwrap();
+    storage.apply_schema_extensions(SCHEMA_EXTENSIONS).unwrap();
+    let owner = "Documents.Краи\u{306}";
+    let form = "Основнои\u{306}";
+    let handlers = serde_json::json!([{"event": "Выбор", "element": "Краи\u{306}"}]).to_string();
+    storage
+        .conn()
+        .execute(
+            "INSERT INTO metadata_forms (repo, owner_full_name, form_name, handlers_json)
+             VALUES (?, ?, ?, ?)",
+            params![REPO, owner, form, handlers],
+        )
+        .unwrap();
+    let pool = StoragePool::single(storage);
+    for query in ["Document.КРАЙ", "documents.край", "Документ.Край"] {
+        let response = run_tool(
+            &GetFormHandlersTool,
+            &pool,
+            serde_json::json!({
+                "repo": REPO, "owner_full_name": query, "form_name": "основной", "element": "край"
+            }),
+        )
+        .await;
+        assert_eq!(response["owner_full_name"], owner, "{query}: {response}");
+        assert_eq!(response["form_name"], form, "{query}: {response}");
+        assert_eq!(response["handlers_shown"], 1, "{query}: {response}");
+    }
+}
+
+#[tokio::test]
+async fn event_subscriptions_find_stored_decomposed_module_name() {
+    let storage = Storage::open_in_memory().unwrap();
+    storage.apply_schema_extensions(SCHEMA_EXTENSIONS).unwrap();
+    let module = "CommonModule.И\u{306}од";
+    storage
+        .conn()
+        .execute(
+            "INSERT INTO event_subscriptions
+             (repo, name, event, handler_module, handler_proc, sources_json)
+             VALUES (?, 'Example', 'ПриЗаписи', ?, 'Handle', '[]')",
+            params![REPO, module],
+        )
+        .unwrap();
+    let pool = StoragePool::single(storage);
+    for query in [module, "CommonModule.Йод", "йод", "и\u{306}од"] {
+        let response = run_tool(
+            &GetEventSubscriptionsTool,
+            &pool,
+            serde_json::json!({"repo": REPO, "handler_module": query, "event": "onwrite"}),
+        )
+        .await;
+        assert_eq!(response["total"], 1, "{query}: {response}");
+        assert_eq!(response["subscriptions"][0]["handler_module"], module);
+    }
+}
+
+#[tokio::test]
+async fn event_subscriptions_filters_ignore_case() {
+    let (_tmp, storage) = fresh_storage();
+    {
+        let s = storage.get().await.unwrap();
+        for (name, event, module) in [
+            ("ЗаписьАудита", "ПриЗаписи", "CommonModule.АудитСобытия"),
+            (
+                "ПроверкаОбмена",
+                "ПередЗаписью",
+                "CommonModule.ОбменДанными",
+            ),
+        ] {
+            s.conn()
+                .execute(
+                    "INSERT INTO event_subscriptions \
+                     (repo, name, event, handler_module, handler_proc, sources_json) \
+                     VALUES (?, ?, ?, ?, 'Обработать', '[]')",
+                    params![REPO, name, event, module],
+                )
+                .unwrap();
+        }
+    }
+    for filter in [
+        serde_json::json!({"event": "ПриЗаписи"}),
+        serde_json::json!({"event": "призаписи"}),
+        serde_json::json!({"event": "OnWrite"}),
+        serde_json::json!({"event": "onwrite"}),
+        serde_json::json!({"handler_module": "АудитСобытия"}),
+        serde_json::json!({"handler_module": "аудитсобытия"}),
+        serde_json::json!({"handler_module": "CommonModule.АудитСобытия"}),
+        serde_json::json!({"handler_module": "commonmodule.АУДИТСОБЫТИЯ"}),
+    ] {
+        let mut args = filter.clone();
+        args["repo"] = serde_json::json!(REPO);
+        let res = run_tool(&GetEventSubscriptionsTool, &storage, args).await;
+        assert_eq!(res["total"].as_u64(), Some(1), "{filter}: {res}");
+        assert_eq!(
+            res["subscriptions"][0]["name"].as_str(),
+            Some("ЗаписьАудита"),
+            "{filter}: {res}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn get_event_subscriptions_rejects_unknown_param() {
     let (_tmp, storage) = fresh_storage();
@@ -627,10 +1609,59 @@ async fn get_event_subscriptions_rejects_unknown_param() {
     )
     .await;
     let err = res["error"].as_str().unwrap_or("");
-    assert!(err.contains("object"), "ошибка называет неизвестный параметр: {}", err);
+    assert!(
+        err.contains("object"),
+        "ошибка называет неизвестный параметр: {}",
+        err
+    );
     assert!(
         res["hint"].as_str().unwrap_or("").contains("source"),
         "hint перечисляет допустимые фильтры"
+    );
+}
+
+#[tokio::test]
+async fn get_event_subscriptions_next_page_hint_keeps_limit() {
+    let (_tmp, storage) = fresh_storage();
+    {
+        let s = storage.get().await.unwrap();
+        for i in 0..5 {
+            s.conn()
+                .execute(
+                    "INSERT INTO event_subscriptions (repo, name, event, handler_module, handler_proc, sources_json) \
+                     VALUES (?, ?, 'ПриЗаписи', 'Аудит', 'Проверить', '[]')",
+                    params![REPO, format!("Sub{i}")],
+                )
+                .unwrap();
+        }
+    }
+    let res = run_tool(
+        &GetEventSubscriptionsTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "limit": 2}),
+    )
+    .await;
+    assert_eq!(res["count"].as_u64(), Some(2), "{res}");
+    assert_eq!(res["total"].as_u64(), Some(5), "{res}");
+    assert!(
+        res["hint"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("limit=2, offset=2)"),
+        "следующая страница — того же размера: {res}"
+    );
+    let bounded = run_tool(
+        &GetEventSubscriptionsTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "limit": 2, "max_response_bytes": 2048}),
+    )
+    .await;
+    assert!(
+        bounded["hint"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("limit=2, max_response_bytes=2048, offset="),
+        "следующая страница сохраняет предел строк и бюджет ответа: {bounded}"
     );
 }
 
@@ -681,9 +1712,49 @@ async fn find_path_walks_two_hops() {
         serde_json::json!({"repo": REPO, "from": "A", "to": "C", "max_depth": 3}),
     )
     .await;
-    assert_eq!(res["found"].as_bool(), Some(true), "путь A→B→C должен находиться");
+    assert_eq!(
+        res["found"].as_bool(),
+        Some(true),
+        "путь A→B→C должен находиться"
+    );
     let path = res["path"].as_array().unwrap();
     assert_eq!(path.len(), 2);
+    assert_eq!(
+        res["from_key"].as_str(),
+        Some("A"),
+        "from_key — начало пути, а не промежуточный вызывающий"
+    );
+}
+
+/// Голое имя разворачивается в несколько стартовых ключей: `from_key` должен
+/// назвать тот, с которого реально начался найденный путь (регресс: отдавался
+/// вызывающий последнего ребра).
+#[tokio::test]
+async fn find_path_from_key_is_start_of_found_path() {
+    let (_tmp, storage) = fresh_storage();
+    {
+        let s = storage.get().await.unwrap();
+        s.conn()
+            .execute(
+                "INSERT INTO proc_call_graph (repo, caller_proc_key, callee_proc_name, callee_proc_key, call_type) VALUES \
+                 (?1, 'm1.bsl::Старт', 'Икс', 'm1.bsl::Икс', 'direct'), \
+                 (?1, 'm2.bsl::Старт', 'Промежуточная', 'm2.bsl::Промежуточная', 'direct'), \
+                 (?1, 'm2.bsl::Промежуточная', 'Цель', 'm3.bsl::Цель', 'direct')",
+                params![REPO],
+            )
+            .unwrap();
+    }
+    let res = run_tool(
+        &FindPathBslTool,
+        &storage,
+        serde_json::json!({"repo": REPO, "from": "Старт", "to": "Цель", "max_depth": 3}),
+    )
+    .await;
+    assert_eq!(res["found"].as_bool(), Some(true));
+    assert_eq!(res["from_key"].as_str(), Some("m2.bsl::Старт"));
+    let path = res["path"].as_array().unwrap();
+    assert_eq!(path.len(), 2);
+    assert_eq!(path[0]["caller"].as_str(), Some("m2.bsl::Старт"));
 }
 
 #[tokio::test]
@@ -737,14 +1808,23 @@ async fn seed_enrichment(storage: &Arc<StoragePool>) {
     let s = storage.get().await.unwrap();
     let conn = s.conn();
     for (proc_key, terms) in &[
-        ("Расчёт.Старт",         "запуск, инициализация, проведение"),
-        ("Продажи.СоздатьЗаказ", "товары, склад, заказ клиента, скидки"),
+        ("Расчёт.Старт", "запуск, инициализация, проведение"),
+        (
+            "Продажи.СоздатьЗаказ",
+            "товары, склад, заказ клиента, скидки",
+        ),
         ("Логирование.Записать", "журнал, аудит, ошибка, отладка"),
     ] {
         conn.execute(
             "INSERT INTO procedure_enrichment (repo, proc_key, terms, signature, updated_at) \
              VALUES (?, ?, ?, ?, ?)",
-            params![REPO, proc_key, terms, "openai_compatible:claude-haiku-4.5", 0i64],
+            params![
+                REPO,
+                proc_key,
+                terms,
+                "openai_compatible:claude-haiku-4.5",
+                0i64
+            ],
         )
         .unwrap();
     }
@@ -764,7 +1844,10 @@ async fn search_terms_multiword_rewritten_to_or() {
         serde_json::json!({"repo": REPO, "query": "склад журнал недостижимое"}),
     )
     .await;
-    assert_eq!(res["fts_query"].as_str(), Some("\"склад\" OR \"журнал\" OR \"недостижимое\""));
+    assert_eq!(
+        res["fts_query"].as_str(),
+        Some("\"склад\" OR \"журнал\" OR \"недостижимое\"")
+    );
     let keys: Vec<&str> = res["results"]
         .as_array()
         .unwrap()
@@ -798,7 +1881,10 @@ async fn search_terms_finds_by_simple_word() {
     .await;
     let results = res["results"].as_array().expect("results — массив");
     assert_eq!(results.len(), 1);
-    assert_eq!(results[0]["proc_key"].as_str(), Some("Продажи.СоздатьЗаказ"));
+    assert_eq!(
+        results[0]["proc_key"].as_str(),
+        Some("Продажи.СоздатьЗаказ")
+    );
     assert!(results[0]["terms"].as_str().unwrap().contains("склад"));
     assert!(results[0]["signature"].as_str().is_some());
     // BM25 ранжирование возвращает отрицательные числа (меньше = лучше).
@@ -836,7 +1922,10 @@ async fn search_terms_supports_and_or() {
     .await;
     let and_results = res_and["results"].as_array().unwrap();
     assert_eq!(and_results.len(), 1);
-    assert_eq!(and_results[0]["proc_key"].as_str(), Some("Продажи.СоздатьЗаказ"));
+    assert_eq!(
+        and_results[0]["proc_key"].as_str(),
+        Some("Продажи.СоздатьЗаказ")
+    );
 }
 
 #[tokio::test]
@@ -851,7 +1940,10 @@ async fn search_terms_returns_empty_for_unknown_word() {
     )
     .await;
     let results = res["results"].as_array().unwrap();
-    assert!(results.is_empty(), "слово, которого нет в termах, не должно совпадать");
+    assert!(
+        results.is_empty(),
+        "слово, которого нет в termах, не должно совпадать"
+    );
 }
 
 #[tokio::test]
@@ -875,7 +1967,10 @@ async fn search_terms_filters_by_repo() {
     )
     .await;
     let results = res["results"].as_array().unwrap();
-    assert!(results.is_empty(), "запись из другого repo не должна находиться");
+    assert!(
+        results.is_empty(),
+        "запись из другого repo не должна находиться"
+    );
 }
 
 #[tokio::test]
@@ -887,7 +1982,10 @@ async fn search_terms_empty_query_returns_error() {
         serde_json::json!({"repo": REPO, "query": "   "}),
     )
     .await;
-    assert!(res["error"].as_str().is_some(), "пустой query должен возвращать error");
+    assert!(
+        res["error"].as_str().is_some(),
+        "пустой query должен возвращать error"
+    );
 }
 
 #[tokio::test]
@@ -957,7 +2055,10 @@ async fn search_terms_weights_tags_and_returns_comment_head() {
         "процедура с тегом должна быть первой: {results:?}"
     );
     assert_eq!(results[0]["tags"].as_str(), Some("весы"));
-    assert_eq!(results[0]["comment_head"].as_str(), Some("Читает настройки службы."));
+    assert_eq!(
+        results[0]["comment_head"].as_str(),
+        Some("Читает настройки службы.")
+    );
     assert_eq!(results[0]["module_tags"].as_str(), Some("весы, служба"));
     // У записи без тегов пустые поля не показываются вовсе.
     assert!(results[1]["tags"].is_null(), "{:?}", results[1]);
@@ -1022,12 +2123,22 @@ async fn seed_form_with_handler(
 #[tokio::test]
 async fn form_handler_binding_is_reported_as_caller() {
     let (_tmp, storage) = fresh_storage();
-    seed_form_with_handler(&storage, "Catalogs", "Контрагенты", "ФормаЭлемента", "ПередЗаписью1")
-        .await;
+    seed_form_with_handler(
+        &storage,
+        "Catalogs",
+        "Контрагенты",
+        "ФормаЭлемента",
+        "ПередЗаписью1",
+    )
+    .await;
 
     let s = storage.get().await.unwrap();
     let found = bsl_extension::form_bindings::form_bindings(&s, "ПередЗаписью1");
-    assert_eq!(found.len(), 1, "привязка обработчика должна находиться: {found:?}");
+    assert_eq!(
+        found.len(),
+        1,
+        "привязка обработчика должна находиться: {found:?}"
+    );
     assert_eq!(found[0]["kind"].as_str(), Some("form_binding"));
     assert_eq!(found[0]["event"].as_str(), Some("ПередЗаписьюНаСервере"));
     assert_eq!(
@@ -1036,7 +2147,10 @@ async fn form_handler_binding_is_reported_as_caller() {
         "путь описания нужен для сброса кэша по файлу"
     );
     assert!(
-        found[0]["caller"].as_str().unwrap().contains("ФормаЭлемента"),
+        found[0]["caller"]
+            .as_str()
+            .unwrap()
+            .contains("ФормаЭлемента"),
         "в caller должна быть видна форма"
     );
 }
@@ -1047,8 +2161,14 @@ async fn same_handler_name_in_other_form_is_not_mixed_in() {
     // модуля, поэтому чужая форма с тем же именем обработчика подмешаться
     // не должна — иначе выдача полна ложных привязок.
     let (_tmp, storage) = fresh_storage();
-    seed_form_with_handler(&storage, "Catalogs", "Контрагенты", "ФормаЭлемента", "ПриОткрытии")
-        .await;
+    seed_form_with_handler(
+        &storage,
+        "Catalogs",
+        "Контрагенты",
+        "ФормаЭлемента",
+        "ПриОткрытии",
+    )
+    .await;
     {
         // Вторая форма: запись в metadata_forms с тем же обработчиком есть,
         // а объявления процедуры в её модуле нет.
@@ -1099,7 +2219,9 @@ async fn shared_event_name_yields_one_record_pointing_at_get_form_handlers() {
     assert_eq!(found[0]["kind"].as_str(), Some("form_binding_ambiguous"));
     let hint = found[0]["hint"].as_str().unwrap();
     assert!(
-        hint.contains("get_form_handlers(owner_full_name='Catalogs.Объект0', form_name='ФормаЭлемента')"),
+        hint.contains(
+            "get_form_handlers(owner_full_name='Catalogs.Объект0', form_name='ФормаЭлемента')"
+        ),
         "подсказка должна нести образец вызова: {hint}"
     );
 }
@@ -1122,9 +2244,11 @@ async fn same_name_in_form_modules_without_binding_is_not_reported() {
         )
         .unwrap();
         let file_id: i64 = conn
-            .query_row("SELECT id FROM files WHERE path = ?", params![&module_path], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT id FROM files WHERE path = ?",
+                params![&module_path],
+                |r| r.get(0),
+            )
             .unwrap();
         conn.execute(
             "INSERT INTO functions (file_id, name, line_start, line_end) VALUES (?, ?, ?, ?)",
@@ -1145,7 +2269,10 @@ async fn same_name_in_form_modules_without_binding_is_not_reported() {
         .unwrap();
     }
     let found = bsl_extension::form_bindings::form_bindings(&s, "ЗначениеРеквизитаОбъекта");
-    assert!(found.is_empty(), "привязок нет — и говорить о них нельзя: {found:?}");
+    assert!(
+        found.is_empty(),
+        "привязок нет — и говорить о них нельзя: {found:?}"
+    );
 }
 
 #[tokio::test]
@@ -1158,7 +2285,11 @@ async fn ordinary_procedure_has_no_form_bindings() {
         let conn = s.conn();
         conn.execute(
             "INSERT INTO files (path, content_hash, language) VALUES (?, ?, ?)",
-            params!["base/CommonModules/ОбщегоНазначения/Ext/Module.bsl", "hash", "bsl"],
+            params![
+                "base/CommonModules/ОбщегоНазначения/Ext/Module.bsl",
+                "hash",
+                "bsl"
+            ],
         )
         .unwrap();
         let file_id: i64 = conn
@@ -1172,4 +2303,142 @@ async fn ordinary_procedure_has_no_form_bindings() {
     }
     let s = storage.get().await.unwrap();
     assert!(bsl_extension::form_bindings::form_bindings(&s, "ЗначениеРеквизита").is_empty());
+}
+
+// ── query_call_sites ──────────────────────────────────────────────────────
+
+/// Модули с вызовом метода платформы в цикле. Метод платформы в граф вызовов
+/// не попадает, поэтому рёбер `proc_call_graph` нет — только строки `calls`.
+async fn seed_platform_call_in_loop(storage: &Arc<StoragePool>, modules: usize) {
+    let s = storage.get().await.unwrap();
+    let content = "Процедура Тест()\n    Для Каждого Строка Из Таблица Цикл\n        \
+                   ЗаписьЖурналаРегистрации(\"Событие\");\n    КонецЦикла;\nКонецПроцедуры";
+    for i in 0..modules {
+        let path = format!("CommonModules/Модуль{i:03}/Ext/Module.bsl");
+        let conn = s.conn();
+        conn.execute(
+            "INSERT INTO files (path, content_hash, language) VALUES (?1, 'h', 'bsl')",
+            params![path],
+        )
+        .unwrap();
+        let file_id: i64 = conn
+            .query_row("SELECT id FROM files WHERE path = ?1", params![path], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        conn.execute(
+            "INSERT INTO calls (file_id, caller, callee, line) \
+             VALUES (?1, 'Тест', 'ЗаписьЖурналаРегистрации', 3)",
+            params![file_id],
+        )
+        .unwrap();
+        s.upsert_file_content(file_id, content, 5 * 1024 * 1024)
+            .unwrap();
+    }
+}
+
+async fn run_query_call_sites(storage: &Arc<StoragePool>, args: Value) -> Value {
+    let ctx = ToolContext {
+        repo: REPO,
+        root_path: None,
+        language: Some("bsl"),
+        storage,
+    };
+    QueryCallSitesTool.execute(args, ctx).await
+}
+
+/// Вызов метода платформы в цикле находится по одному `callee`, без `path`.
+#[tokio::test]
+async fn query_call_sites_finds_platform_method_without_graph_edges() {
+    let (_tmp, storage) = fresh_storage();
+    seed_platform_call_in_loop(&storage, 1).await;
+    let res = run_query_call_sites(
+        &storage,
+        serde_json::json!({"callee": "ЗаписьЖурналаРегистрации", "in_loop": true}),
+    )
+    .await;
+    assert_eq!(res["files_candidates"], 1, "{res}");
+    assert_eq!(res["count"], 1, "{res}");
+    assert_eq!(res["calls"][0]["in_loop"], true, "{res}");
+    assert!(res.get("candidates_truncated").is_none(), "{res}");
+}
+
+#[tokio::test]
+async fn query_call_sites_matches_expression_method_by_short_name() {
+    let (_tmp, storage) = fresh_storage();
+    let s = storage.get().await.unwrap();
+    let conn = s.conn();
+    conn.execute(
+        "INSERT INTO files (path, content_hash, language) VALUES ('Example.bsl', 'h', 'bsl')",
+        [],
+    )
+    .unwrap();
+    let file_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO calls (file_id, caller, callee, line) VALUES (?1, 'Тест', '().Выбрать', 2)",
+        params![file_id],
+    )
+    .unwrap();
+    s.upsert_file_content(
+        file_id,
+        "Процедура Тест()\nЗапрос.Выполнить().Выбрать();\nКонецПроцедуры",
+        5 * 1024 * 1024,
+    )
+    .unwrap();
+    drop(s);
+    for callee in ["Выбрать", "().Выбрать"] {
+        let res = run_query_call_sites(&storage, serde_json::json!({"callee": callee})).await;
+        assert_eq!(res["files_candidates"], 1, "{res}");
+        assert_eq!(res["count"], 1, "{res}");
+        assert_eq!(res["calls"][0]["callee"], "().Выбрать", "{res}");
+    }
+}
+
+#[tokio::test]
+async fn query_call_sites_finds_calls_in_modules_missing_from_partial_graph() {
+    let (_tmp, storage) = fresh_storage();
+    seed_platform_call_in_loop(&storage, 2).await;
+    let first = "CommonModules/Модуль000/Ext/Module.bsl";
+    let second = "CommonModules/Модуль001/Ext/Module.bsl";
+    storage
+        .get()
+        .await
+        .unwrap()
+        .conn()
+        .execute(
+            "INSERT INTO proc_call_graph (repo, caller_proc_key, callee_proc_name, call_type) \
+             VALUES (?1, ?2, 'ЗаписьЖурналаРегистрации', 'direct')",
+            params![REPO, format!("{first}::Тест")],
+        )
+        .unwrap();
+
+    let res = run_query_call_sites(
+        &storage,
+        serde_json::json!({"callee": "ЗаписьЖурналаРегистрации", "in_loop": true}),
+    )
+    .await;
+    assert_eq!(res["files_candidates"], 2, "{res}");
+    assert_eq!(res["files_scanned"], 2, "{res}");
+    assert_eq!(res["count"], 2, "{res}");
+    assert_eq!(res["calls"][0]["path"], first, "{res}");
+    assert_eq!(res["calls"][1]["path"], second, "{res}");
+}
+
+/// Кандидатов больше потолка разбора — ответ обязан это сказать.
+#[tokio::test]
+async fn query_call_sites_reports_candidates_over_limit() {
+    let (_tmp, storage) = fresh_storage();
+    seed_platform_call_in_loop(&storage, 60).await;
+    let res = run_query_call_sites(
+        &storage,
+        serde_json::json!({"callee": "ЗаписьЖурналаРегистрации", "limit": 500}),
+    )
+    .await;
+    assert_eq!(
+        res["files_candidates"], 60,
+        "полное число кандидатов: {res}"
+    );
+    assert_eq!(res["files_scanned"], 50, "{res}");
+    assert_eq!(res["candidates_truncated"], true, "{res}");
+    assert!(res["hint"].is_string(), "{res}");
 }

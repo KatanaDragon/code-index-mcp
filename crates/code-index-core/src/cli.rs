@@ -15,7 +15,11 @@ use crate::storage::memory::StorageConfig;
 use crate::storage::Storage;
 
 #[derive(Parser)]
-#[command(name = "code-index", version, about = "Высокопроизводительный индексатор кода с MCP-протоколом")]
+#[command(
+    name = "code-index",
+    version,
+    about = "Высокопроизводительный индексатор кода с MCP-протоколом"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -51,6 +55,12 @@ enum Commands {
 
         /// HTTP: адрес биндинга. Если не задан и есть `serve.toml` —
         /// берётся `[me].ip`. Иначе по умолчанию `127.0.0.1`.
+        ///
+        /// Этот адрес автоматически разрешается как значение заголовка
+        /// `Host` для роута `/mcp` (защита rmcp от DNS-rebinding пропускает
+        /// иначе только loopback). Прочие имена клиентов перечисляются в
+        /// `[me].allowed_hosts` (serve.toml) или в `CODE_INDEX_ALLOWED_HOSTS`
+        /// через запятую; при `--host 0.0.0.0` — только так.
         #[arg(long)]
         host: Option<String>,
 
@@ -439,6 +449,77 @@ fn build_repo_entries(
     Ok(entries)
 }
 
+/// Язык записи одиночного режима. Записи взяты из `[[paths]]` конфигурации —
+/// язык оттуда (явный или автоопределённый, см. `path_languages`); записи
+/// из `--path` — автоопределение по корню, как у команды `index`.
+fn mono_repo_language(
+    alias: &str,
+    root: &Path,
+    config_languages: Option<&std::collections::BTreeMap<String, String>>,
+) -> Option<String> {
+    match config_languages {
+        Some(map) => map.get(alias).cloned(),
+        None => crate::daemon_core::language_detect::detect_language(root).map(str::to_string),
+    }
+}
+
+/// Переменная окружения с дополнительными значениями заголовка `Host` для
+/// роута `/mcp` (через запятую). Действует в обоих режимах serve — и в
+/// федеративном, и в моно.
+const ENV_ALLOWED_HOSTS: &str = "CODE_INDEX_ALLOWED_HOSTS";
+
+/// Разобрать список хостов из строки: через запятую, с обрезкой пробелов;
+/// пустые элементы отбрасываются, порядок сохраняется.
+fn parse_allowed_hosts_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Дополнительные хосты из `CODE_INDEX_ALLOWED_HOSTS`. Переменная не задана
+/// или пуста → пустой список (поведение не меняется).
+fn env_allowed_hosts() -> Vec<String> {
+    std::env::var(ENV_ALLOWED_HOSTS)
+        .map(|raw| parse_allowed_hosts_list(&raw))
+        .unwrap_or_default()
+}
+
+/// Запись для адреса привязки. Слушающий узел обязан принимать собственный
+/// адрес: иначе LAN-клиент получает `403` от проверки Host внутри rmcp.
+/// Дикие адреса (`0.0.0.0`, `::`) значением заголовка `Host` не бывают —
+/// для них адреса перечисляет оператор.
+fn bind_host_allowed_entry(bind_host: &str) -> Option<String> {
+    let host = bind_host.trim();
+    if host.is_empty() || host == "0.0.0.0" || host == "::" || host == "[::]" {
+        return None;
+    }
+    Some(host.to_string())
+}
+
+/// Полный список значений заголовка `Host`, которые принимает `/mcp`:
+/// адрес привязки, затем перечисленное в `serve.toml` и в окружении.
+/// Повторы (без учёта регистра) схлопываются.
+///
+/// Пустой результат НЕ означает «разрешить всё»: rmcp остаётся на своих
+/// дефолтах (`localhost`, `127.0.0.1`, `::1`) — защита от DNS-rebinding
+/// не отключается ни этим списком, ни его отсутствием.
+fn resolve_allowed_hosts(bind_host: &str, configured: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(entry) = bind_host_allowed_entry(bind_host) {
+        out.push(entry);
+    }
+    for raw in configured {
+        let entry = raw.trim();
+        if entry.is_empty() || out.iter().any(|h| h.eq_ignore_ascii_case(entry)) {
+            continue;
+        }
+        out.push(entry.to_string());
+    }
+    out
+}
+
 /// Запуск MCP-сервера по HTTP (Streamable HTTP) на `host:port`.
 ///
 /// Роут `/mcp` — точка подключения MCP-клиента (url из `.mcp.json`).
@@ -447,12 +528,20 @@ fn build_repo_entries(
 /// `LocalSessionManager` держит сессии in-memory. На каждую сессию фабрика
 /// клонирует уже собранный `CodeIndexServer` (он реализует `Clone`), так что
 /// все сессии разделяют общий набор открытых SQLite-баз.
+///
+/// `allowed_hosts` дополняет дефолтный список rmcp: без него узел,
+/// слушающий LAN-адрес, отклонял любого внешнего клиента (`403 Forbidden:
+/// Host header is not allowed`). Список собирает `resolve_allowed_hosts`.
 async fn serve_http(
     server: crate::mcp::CodeIndexServer,
     host: &str,
     port: u16,
+    allowed_hosts: Vec<String>,
     federate_router: Option<axum::Router>,
-    whitelist: Option<std::sync::Arc<std::collections::HashSet<std::net::IpAddr>>>,
+    whitelist: Option<
+        std::sync::Arc<arc_swap::ArcSwap<std::collections::HashSet<std::net::IpAddr>>>,
+    >,
+    config_reloader: Option<crate::federation::reload::ServeConfigReloader>,
 ) -> anyhow::Result<()> {
     use rmcp::transport::streamable_http_server::{
         session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
@@ -460,13 +549,28 @@ async fn serve_http(
     use std::net::SocketAddr;
     use std::sync::Arc;
 
-    let session_manager = Arc::new(LocalSessionManager::default());
+    // rmcp закрывает сессию после простоя (`SessionConfig::keep_alive`, по умолчанию 300 с).
+    // Клиент, который не обращается к серверу дольше этого времени, на следующем запросе
+    // получает 404 «Not Found: Session not found» и вынужден переподключаться — в журнале
+    // LibreChat это выглядело как обрыв сессии каждые ~5 минут. Держим сессию час: с запасом
+    // больше любого клиентского цикла, но мёртвые сессии всё равно убираются.
+    let mut session_manager = LocalSessionManager::default();
+    session_manager.session_config.keep_alive = Some(std::time::Duration::from_secs(3600));
+    let session_manager = Arc::new(session_manager);
     let svc_server = server.clone();
-    let http_service = StreamableHttpService::new(
-        move || Ok(svc_server.clone()),
-        session_manager,
-        StreamableHttpServerConfig::default(),
-    );
+    let mut http_config = StreamableHttpServerConfig::default();
+    for entry in &allowed_hosts {
+        if !http_config
+            .allowed_hosts
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(entry))
+        {
+            http_config.allowed_hosts.push(entry.clone());
+        }
+    }
+    tracing::info!("MCP /mcp принимает Host: {:?}", http_config.allowed_hosts);
+    let http_service =
+        StreamableHttpService::new(move || Ok(svc_server.clone()), session_manager, http_config);
 
     let mut app = axum::Router::new().nest_service("/mcp", http_service);
     // Роуты per-file свежести кэша serve (сигналы от демона при переиндексации):
@@ -483,13 +587,22 @@ async fn serve_http(
     if let Some(fr) = federate_router {
         app = app.merge(fr);
     }
+    if let Some(reloader) = config_reloader {
+        let reload_routes = axum::Router::new()
+            .route("/reload", axum::routing::post(reload_config_route))
+            .with_state(reloader);
+        app = app.merge(reload_routes);
+    }
     if let Some(allowed) = whitelist {
-        let count = allowed.len();
+        let count = allowed.load().len();
         app = app.layer(axum::middleware::from_fn_with_state(
             allowed,
             crate::federation::whitelist::middleware,
         ));
-        tracing::info!("IP-whitelist активен ({} адресов, включая loopback).", count);
+        tracing::info!(
+            "IP-whitelist активен ({} адресов, включая loopback).",
+            count
+        );
     }
 
     let addr: SocketAddr = format!("{}:{}", host, port)
@@ -507,6 +620,14 @@ async fn serve_http(
     .await
     .map_err(|e| anyhow::anyhow!("axum serve error: {}", e))?;
     Ok(())
+}
+
+async fn reload_config_route(
+    axum::extract::State(reloader): axum::extract::State<
+        crate::federation::reload::ServeConfigReloader,
+    >,
+) -> axum::Json<crate::federation::reload::ReloadResult> {
+    axum::Json(reloader.reload().await)
 }
 
 /// `GET /cache-stats` — наблюдаемость кэша serve (для смоука и /health-обвязки):
@@ -582,7 +703,11 @@ async fn invalidate_route(
     let paths: Vec<String> = body
         .get("file_paths")
         .and_then(|f| f.as_array())
-        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
     let removed = match repo {
         // Per-file: снести только ключи, зависящие от изменённых файлов.
@@ -631,7 +756,9 @@ pub async fn run(registry: ProcessorRegistry) -> anyhow::Result<()> {
     // перезапускает себя отвязанным от консоли, и открывать файл журнала
     // должен именно отвязанный клон (см. handle_daemon).
     match &cli.command {
-        Commands::Daemon { action: DaemonAction::Run } => {}
+        Commands::Daemon {
+            action: DaemonAction::Run,
+        } => {}
         Commands::Serve { .. } => {
             match crate::daemon_core::paths::serve_log_file() {
                 Ok(p) => {
@@ -658,13 +785,27 @@ pub async fn run(registry: ProcessorRegistry) -> anyhow::Result<()> {
             // I/O + печать пути наружу: путь показывается оператору как есть,
             // verbatim-префикс здесь был бы мусором.
             let root = crate::paths::canonicalize(Path::new(&path));
-            println!("{}", crate::index_location::directory_for_path(&root, None)?.display());
+            println!(
+                "{}",
+                crate::index_location::directory_for_path(&root, None)?.display()
+            );
         }
-        Commands::Serve { path, transport, host, port, config, serve_config } => {
+        Commands::Serve {
+            path,
+            transport,
+            host,
+            port,
+            config,
+            serve_config,
+        } => {
             cmd_serve(path, transport, host, port, config, serve_config, registry).await?;
         }
 
-        Commands::Index { path, path_named, force } => {
+        Commands::Index {
+            path,
+            path_named,
+            force,
+        } => {
             // Обе формы равноправны; не задана ни одна — текущий каталог,
             // как у соседних команд.
             let path = path_named.or(path).unwrap_or_else(|| ".".to_string());
@@ -675,7 +816,12 @@ pub async fn run(registry: ProcessorRegistry) -> anyhow::Result<()> {
             cmd_stats(path, json)?;
         }
 
-        Commands::Query { symbol, path, language, json } => {
+        Commands::Query {
+            symbol,
+            path,
+            language,
+            json,
+        } => {
             cmd_query(symbol, path, language, json)?;
         }
 
@@ -688,50 +834,80 @@ pub async fn run(registry: ProcessorRegistry) -> anyhow::Result<()> {
         }
 
         // ── Новые команды: JSON-вывод ─────────────────────────────────────────
-
-        Commands::SearchFunction { query, path, language, limit } => {
+        Commands::SearchFunction {
+            query,
+            path,
+            language,
+            limit,
+        } => {
             let db_path = get_db_path(&path)?;
             let storage = Storage::open_file_readonly(&db_path)?;
             let results = storage.search_functions(&query, limit, language.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&results)?);
         }
 
-        Commands::SearchClass { query, path, language, limit } => {
+        Commands::SearchClass {
+            query,
+            path,
+            language,
+            limit,
+        } => {
             let db_path = get_db_path(&path)?;
             let storage = Storage::open_file_readonly(&db_path)?;
             let results = storage.search_classes(&query, limit, language.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&results)?);
         }
 
-        Commands::GetFunction { name, path, language: _ } => {
+        Commands::GetFunction {
+            name,
+            path,
+            language: _,
+        } => {
             let db_path = get_db_path(&path)?;
             let storage = Storage::open_file_readonly(&db_path)?;
             let results = storage.get_function_by_name(&name)?;
             println!("{}", serde_json::to_string_pretty(&results)?);
         }
 
-        Commands::GetClass { name, path, language: _ } => {
+        Commands::GetClass {
+            name,
+            path,
+            language: _,
+        } => {
             let db_path = get_db_path(&path)?;
             let storage = Storage::open_file_readonly(&db_path)?;
             let results = storage.get_class_by_name(&name)?;
             println!("{}", serde_json::to_string_pretty(&results)?);
         }
 
-        Commands::GetCallers { function_name, path, language } => {
+        Commands::GetCallers {
+            function_name,
+            path,
+            language,
+        } => {
             let db_path = get_db_path(&path)?;
             let storage = Storage::open_file_readonly(&db_path)?;
             let results = storage.get_callers(&function_name, language.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&results)?);
         }
 
-        Commands::GetCallees { function_name, path, language } => {
+        Commands::GetCallees {
+            function_name,
+            path,
+            language,
+        } => {
             let db_path = get_db_path(&path)?;
             let storage = Storage::open_file_readonly(&db_path)?;
             let results = storage.get_callees(&function_name, language.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&results)?);
         }
 
-        Commands::GetImports { path, file_id, module, language } => {
+        Commands::GetImports {
+            path,
+            file_id,
+            module,
+            language,
+        } => {
             let db_path = get_db_path(&path)?;
             let storage = Storage::open_file_readonly(&db_path)?;
 
@@ -755,7 +931,12 @@ pub async fn run(registry: ProcessorRegistry) -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
 
-        Commands::SearchText { query, path, language, limit } => {
+        Commands::SearchText {
+            query,
+            path,
+            language,
+            limit,
+        } => {
             let db_path = get_db_path(&path)?;
             let storage = Storage::open_file_readonly(&db_path)?;
             let results = storage.search_text(&query, limit, language.as_deref())?;
@@ -774,7 +955,13 @@ pub async fn run(registry: ProcessorRegistry) -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&json_results)?);
         }
 
-        Commands::GrepBody { path, pattern, regex, language, limit } => {
+        Commands::GrepBody {
+            path,
+            pattern,
+            regex,
+            language,
+            limit,
+        } => {
             if pattern.is_none() && regex.is_none() {
                 return Err(anyhow::anyhow!(
                     "Укажите --pattern <подстрока> или --regex <выражение>"
@@ -833,7 +1020,11 @@ async fn cmd_serve(
             Some(p)
         } else {
             let p = federation::config::default_path()?;
-            if p.exists() { Some(p) } else { None }
+            if p.exists() {
+                Some(p)
+            } else {
+                None
+            }
         }
     } else {
         None
@@ -845,6 +1036,10 @@ async fn cmd_serve(
             serve_cfg_path.display()
         );
         let serve_cfg = federation::config::load_from(&serve_cfg_path)?;
+        let daemon_cfg_path = match config.as_deref() {
+            Some(path) => path.to_path_buf(),
+            None => crate::daemon_core::paths::config_path()?,
+        };
         let daemon_cfg = match config.as_deref() {
             Some(p) => crate::daemon_core::config::load_from(p)?,
             None => crate::daemon_core::config::load_or_default()?,
@@ -891,8 +1086,7 @@ async fn cmd_serve(
         }
 
         let repos = federation::repos::merge(&serve_cfg, &daemon_cfg)?;
-        let aliases: Vec<&str> =
-            repos.iter().map(|r| r.alias.as_str()).collect();
+        let aliases: Vec<&str> = repos.iter().map(|r| r.alias.as_str()).collect();
         let local_count = repos.iter().filter(|r| r.is_local).count();
         tracing::info!(
             "Реестр федерации: {} репо ({} local, {} remote): {:?}",
@@ -907,19 +1101,14 @@ async fn cmd_serve(
         // чтобы extension-tools (`get_object_structure` и др.)
         // регистрировались в `tools/list` сразу при старте,
         // а не только после первого file-watch-события.
+        // Язык берётся явный из `[[paths]]` или автоопределённый по корню
+        // (см. `path_languages`): запись без `language` тоже получает
+        // инструменты языка и привязанный процессор.
         // remote-репо приходят без языка — для них tools
         // зарегистрированы только если такой же язык уже активен
         // у local-репо на этой ноде (что естественно для
         // 1С-конфигураций, где BSL-репо есть и тут, и там).
-        let local_languages: std::collections::BTreeMap<String, String> = daemon_cfg
-            .paths
-            .iter()
-            .filter_map(|p| {
-                p.language
-                    .as_ref()
-                    .map(|lang| (p.effective_alias(), lang.clone()))
-            })
-            .collect();
+        let local_languages = crate::mcp::config_watch::path_languages(&daemon_cfg);
         // Whitelist tools из daemon.toml [tools].enabled применяется
         // прямо в chain'е после конструктора. Логи и warning о
         // неизвестных именах — внутри `apply_tools_whitelist`.
@@ -932,14 +1121,35 @@ async fn cmd_serve(
         )?
         .apply_tools_whitelist(&daemon_cfg.tools.enabled)
         .apply_mass_mode_tools(&daemon_cfg.mcp.mass_mode_tools)
-        .apply_dedup_enabled(daemon_cfg.mcp.dedup_enabled);
+        .apply_dedup_enabled(daemon_cfg.mcp.dedup_enabled)
+        .apply_default_repo(daemon_cfg.mcp.default_repo.as_deref())
+        .apply_tool_timeout_sec(daemon_cfg.mcp.tool_timeout_sec);
         crate::mcp::cap::set_response_cap(daemon_cfg.cap.max_response_bytes);
         crate::mcp::cap::set_response_cap_hard(daemon_cfg.cap.max_response_bytes_hard);
         crate::mcp::cap::set_function_body_cap(daemon_cfg.cap.max_function_body_chars);
         crate::mcp::cap::set_cap_tools(Some(daemon_cfg.cap.cap_tools.clone()));
         crate::mcp::cap::set_cap_enabled(daemon_cfg.cap.cap_enabled);
+        crate::mcp::tools::set_batch_wait_ms(daemon_cfg.mcp.batch_wait_ms);
+        // Настройки git-слоя применяем ДО старта транспорта, в том числе когда
+        // daemon.toml взят по стандартному пути: git-инструменты обязаны быть
+        // доступны первому же вызову, а не после события watcher'а.
+        server.apply_repo_git_configs(&crate::mcp::config_watch::path_git_configs(&daemon_cfg));
         let federate_router = federation::server::federate_router(server.clone());
-        let allowed = std::sync::Arc::new(federation::whitelist::build(&serve_cfg));
+        let allowed = std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(
+            federation::whitelist::build(&serve_cfg),
+        ));
+        let config_reloader = federation::reload::ServeConfigReloader::new(
+            server.clone(),
+            allowed.clone(),
+            serve_cfg_path.clone(),
+            daemon_cfg_path.clone(),
+            serve_cfg.me.ip.clone(),
+            serve_cfg.pool.resolve(),
+            // Отпечатки секций, которые перечитка не применяет (`[mcp]`,
+            // `[tools]`, `[cap]`): их правка назовётся в `restart_required`,
+            // а не растворится в «перечитана без изменений» (issue #22).
+            federation::reload::StartupOnlySections::of(&daemon_cfg),
+        )?;
 
         // Языки из daemon.toml применяем ДО старта транспорта: клиент,
         // спросивший перечень инструментов первым же запросом, обязан
@@ -956,75 +1166,40 @@ async fn cmd_serve(
             }
         }
 
-        // File-watch на daemon.toml — реактивно подменяем
-        // active_languages при правке (этап 1.7). config может быть
-        // не задан — тогда watcher не запускаем (active set
-        // задаётся только содержимым serve.toml, который тут не
-        // меняется).
-        let _config_watch = if let Some(cfg_path) = config.as_deref() {
-            Some(crate::mcp::config_watch::spawn_watch(
-                server.clone(),
-                cfg_path.to_path_buf(),
-            ))
-        } else {
-            None
-        };
+        // Один watcher следит за согласованной парой файлов. Он запускается
+        // всегда, в том числе при использовании default daemon.toml.
+        let _config_watch =
+            crate::mcp::config_watch::spawn_federated_watch(config_reloader.clone());
 
         // Bind: --host имеет приоритет, иначе [me].ip.
         let bind_host = host.unwrap_or_else(|| serve_cfg.me.ip.clone());
-        serve_http(server, &bind_host, port, Some(federate_router), Some(allowed))
-            .await?;
+        // Значения Host для /mcp: адрес привязки + [me].allowed_hosts + env.
+        // Список зашивается в rmcp-сервис на старте — правка конфига
+        // подхватывается перезапуском serve, не горячей перезагрузкой.
+        let mut configured_hosts = serve_cfg.me.allowed_hosts.clone();
+        configured_hosts.extend(env_allowed_hosts());
+        let allowed_hosts = resolve_allowed_hosts(&bind_host, &configured_hosts);
+        serve_http(
+            server,
+            &bind_host,
+            port,
+            allowed_hosts,
+            Some(federate_router),
+            Some(allowed.clone()),
+            Some(config_reloader),
+        )
+        .await?;
         return Ok(());
     }
 
     // Моно-режим (rc5-совместимый): нет serve.toml или явно указан --path.
+    // Источник записей запоминаем до вызова: `path` перемещается в
+    // `build_repo_entries`.
+    let entries_from_config = path.is_empty();
     let entries = build_repo_entries(path, config.as_deref())?;
     let aliases: Vec<&str> = entries.iter().map(|(a, _, _)| a.as_str()).collect();
     tracing::info!("MCP read-only ({}), репо: {:?}", transport, aliases);
 
-    // Если передан реестр — собираем сервер сразу с ним. Если конфига
-    // нет (`--path`-режим), language ещё не известен — extension_tools
-    // окажутся пусты, file-watch их не активирует (нечему watch'ить),
-    // но это разумно: в `--path`-режиме оператор обычно знает что
-    // подключает (моно-репо без 1С-специфики).
-    // Если конфиг есть — daemon уже отработал auto-detect и записал
-    // language обратно в TOML; build_repo_entries прочитал свежий
-    // TOML, передал repos с пустым `language` (моно-конструктор не
-    // подцепляет language из конфига), но file-watch в spawn_watch
-    // ниже подхватит и сделает первый rebuild.
-    let server = match registry {
-        Some(reg) => {
-            let mut map = std::collections::BTreeMap::new();
-            for (alias, root_path, db_path) in entries {
-                // Недоступная база помечает только свой репо: остальные
-                // обслуживаются (см. `CodeIndexServer::from_federated`).
-                let (storage, unavailable) = match crate::storage::StoragePool::open_file_readonly(
-                    &db_path,
-                    crate::storage::PoolConfig::default(),
-                ) {
-                    Ok(pool) => (Some(pool), None),
-                    Err(e) => {
-                        let причина =
-                            format!("База индекса {} не открыта: {:#}", db_path.display(), e);
-                        tracing::error!("репо '{}' недоступен: {}", alias, причина);
-                        (None, Some(причина))
-                    }
-                };
-                map.insert(alias, crate::mcp::RepoEntry {
-                    root_path: Some(root_path),
-                    storage,
-                    ip: "127.0.0.1".to_string(),
-                    port: crate::federation::client::DEFAULT_REMOTE_PORT,
-                    is_local: true,
-                    language: None,
-                    processor: None,
-                    unavailable,
-                });
-            }
-            CodeIndexServer::with_repos_and_registry(map, reg)
-        }
-        None => CodeIndexServer::open_readonly_multi(entries)?,
-    };
     // Настройки из daemon.toml: перечень разрешённых инструментов, массовый
     // режим, отсев повторной выдачи и четыре параметра стража размера ответа.
     //
@@ -1042,11 +1217,61 @@ async fn cmd_serve(
         ),
         None => None,
     };
+    // Записи из `[[paths]]` получают язык оттуда; записи из `--path` —
+    // автоопределением по корню (см. `mono_repo_language`).
+    let config_languages = match (&daemon_cfg, entries_from_config) {
+        (Some(cfg), true) => Some(crate::mcp::config_watch::path_languages(cfg)),
+        _ => None,
+    };
+    // Язык каждой записи определяется сразу. Без него к записи не
+    // привязывается процессор языка, и инструменты, которым он нужен
+    // (привязки форм, вызовы с квалификатором в `get_callers`),
+    // в одиночном режиме отдают неполный ответ.
+    let server = match registry {
+        Some(reg) => {
+            let mut map = std::collections::BTreeMap::new();
+            for (alias, root_path, db_path) in entries {
+                let language = mono_repo_language(&alias, &root_path, config_languages.as_ref());
+                // Недоступная база помечает только свой репо: остальные
+                // обслуживаются (см. `CodeIndexServer::from_federated`).
+                let (storage, unavailable) = match crate::storage::StoragePool::open_file_readonly(
+                    &db_path,
+                    crate::storage::PoolConfig::default(),
+                ) {
+                    Ok(pool) => (Some(pool), None),
+                    Err(e) => {
+                        let причина =
+                            format!("База индекса {} не открыта: {:#}", db_path.display(), e);
+                        tracing::error!("репо '{}' недоступен: {}", alias, причина);
+                        (None, Some(причина))
+                    }
+                };
+                map.insert(
+                    alias,
+                    crate::mcp::RepoEntry {
+                        root_path: Some(root_path),
+                        storage,
+                        ip: "127.0.0.1".to_string(),
+                        port: crate::federation::client::DEFAULT_REMOTE_PORT,
+                        is_local: true,
+                        language,
+                        processor: None,
+                        unavailable,
+                        git_config: Default::default(),
+                    },
+                );
+            }
+            CodeIndexServer::with_repos_and_registry(map, reg)
+        }
+        None => CodeIndexServer::open_readonly_multi(entries)?,
+    };
     let server = match &daemon_cfg {
         Some(cfg) => server
             .apply_tools_whitelist(&cfg.tools.enabled)
             .apply_mass_mode_tools(&cfg.mcp.mass_mode_tools)
-            .apply_dedup_enabled(cfg.mcp.dedup_enabled),
+            .apply_dedup_enabled(cfg.mcp.dedup_enabled)
+            .apply_default_repo(cfg.mcp.default_repo.as_deref())
+            .apply_tool_timeout_sec(cfg.mcp.tool_timeout_sec),
         None => server,
     };
     if let Some(cfg) = &daemon_cfg {
@@ -1055,8 +1280,15 @@ async fn cmd_serve(
         crate::mcp::cap::set_function_body_cap(cfg.cap.max_function_body_chars);
         crate::mcp::cap::set_cap_tools(Some(cfg.cap.cap_tools.clone()));
         crate::mcp::cap::set_cap_enabled(cfg.cap.cap_enabled);
+        crate::mcp::tools::set_batch_wait_ms(cfg.mcp.batch_wait_ms);
     }
     let bind_host = host.unwrap_or_else(|| "127.0.0.1".to_string());
+
+    // Git-слой одиночного режима: конфигурация из --config, до старта
+    // транспорта. Без конфигурации настройки остаются выключенными.
+    if let Some(cfg) = &daemon_cfg {
+        server.apply_repo_git_configs(&crate::mcp::config_watch::path_git_configs(cfg));
+    }
 
     // Если запуск с --config — подписываемся на изменения daemon.toml,
     // чтобы реактивно пересобирать active_languages/extension_tools
@@ -1079,14 +1311,9 @@ async fn cmd_serve(
         }
     }
 
-    let _config_watch = if let Some(cfg_path) = config.as_deref() {
-        Some(crate::mcp::config_watch::spawn_watch(
-            server.clone(),
-            cfg_path.to_path_buf(),
-        ))
-    } else {
-        None
-    };
+    let _config_watch = config.as_deref().map(|cfg_path| {
+        crate::mcp::config_watch::spawn_watch(server.clone(), cfg_path.to_path_buf())
+    });
 
     match transport.as_str() {
         "stdio" => {
@@ -1101,7 +1328,10 @@ async fn cmd_serve(
                 .map_err(|e| anyhow::anyhow!("MCP wait error: {}", e))?;
         }
         "http" => {
-            serve_http(server, &bind_host, port, None, None).await?;
+            // Моно-режим: serve.toml не читается, поэтому к адресу привязки
+            // добавляется только `CODE_INDEX_ALLOWED_HOSTS`.
+            let allowed_hosts = resolve_allowed_hosts(&bind_host, &env_allowed_hosts());
+            serve_http(server, &bind_host, port, allowed_hosts, None, None, None).await?;
         }
         other => {
             return Err(anyhow::anyhow!(
@@ -1114,11 +1344,7 @@ async fn cmd_serve(
 }
 
 /// Ветка `index`: однократная индексация каталога.
-fn cmd_index(
-    path: String,
-    force: bool,
-    registry: Option<ProcessorRegistry>,
-) -> anyhow::Result<()> {
+fn cmd_index(path: String, force: bool, registry: Option<ProcessorRegistry>) -> anyhow::Result<()> {
     tracing::info!("Индексация: path={}, force={}", path, force);
 
     // 1. Разрешить путь до абсолютного
@@ -1146,16 +1372,14 @@ fn cmd_index(
     // способом, каким демон заполняет это поле на старте. Так результат
     // не зависит от того, кто индексировал: демон или эта команда.
     if config.repo_language.is_none() {
-        config.repo_language = crate::daemon_core::language_detect::detect_language(&abs_path)
-            .map(|s| s.to_string());
+        config.repo_language =
+            crate::daemon_core::language_detect::detect_language(&abs_path).map(|s| s.to_string());
     }
 
     // A2: PID-lock на целевую БД — два `index --force` по одному пути
     // не должны драться за SQLite. RAII, держится до конца команды.
-    let _index_lock = crate::daemon_core::lock::acquire_at(
-        db_dir.join("index.lock"),
-        "Индексация пути",
-    )?;
+    let _index_lock =
+        crate::daemon_core::lock::acquire_at(db_dir.join("index.lock"), "Индексация пути")?;
 
     // A1: при --force пересоздаём БД с нуля. full_reindex(force) поверх
     // большой существующей index.db патологически медленный (грузит всю
@@ -1200,11 +1424,7 @@ fn cmd_index(
     if let Some(reg) = registry.as_ref() {
         if let Some(proc) = reg.resolve(None, &abs_path) {
             if let Err(e) = proc.migrate_schema(storage.conn()) {
-                tracing::warn!(
-                    "migrate_schema процессора '{}' упал: {}",
-                    proc.name(),
-                    e
-                );
+                tracing::warn!("migrate_schema процессора '{}' упал: {}", proc.name(), e);
             }
             let exts = proc.schema_extensions();
             if !exts.is_empty() {
@@ -1240,9 +1460,11 @@ fn cmd_index(
     // если бы мы дописали в conn после flush, записи остались бы
     // только в памяти и пропали бы при выходе.
     let extras_start = std::time::Instant::now();
+    let mut extras_ok = true;
     if let Some(reg) = registry.as_ref() {
         if let Some(proc) = reg.resolve(None, &abs_path) {
             if let Err(e) = proc.index_extras(&abs_path, &mut storage) {
+                extras_ok = false;
                 tracing::warn!(
                     "index_extras процессора '{}' завершился с ошибкой: {}. \
                      Базовая индексация при этом сохранена.",
@@ -1253,6 +1475,41 @@ fn cmd_index(
         }
     }
     let extras_ms = extras_start.elapsed().as_millis();
+
+    // 6a2. Отложенный полнотекст: CLI собирает его синхронно (`defer_fts` у
+    // разовой команды выключен). Сюда попадаем, если в базе остался флаг от
+    // прерванной сборки демона — тогда дособираем до записи версии данных.
+    if storage.fts_build_pending() {
+        let t0 = std::time::Instant::now();
+        crate::logging::stage_begin("полнотекстовый поиск");
+        let outcome = storage.build_fts_deferred();
+        crate::logging::stage_done("полнотекстовый поиск", t0.elapsed());
+        match outcome {
+            Ok(()) => tracing::info!(
+                "отложенный полнотекстовый поиск собран за {} мс",
+                t0.elapsed().as_millis()
+            ),
+            Err(e) => tracing::warn!("сборка отложенного полнотекста упала: {}", e),
+        }
+    }
+
+    // 6b. Номер версии данных. Пишется только после прохода, разобравшего КАЖДЫЙ
+    // файл (`--force` или пустая база) и успешной надстройки: иначе номер
+    // объявил бы текущей версией данные, собранные прежней. Провал записи не
+    // фатален — базовая индексация уже сохранена, а расхождение следующий запуск
+    // увидит по отсутствию номера.
+    //
+    // ВАЖНО: строго ДО flush_to_disk — в in-memory режиме запись после сброса
+    // осталась бы только в памяти и пропала бы при выходе.
+    if result.full_rebuild && extras_ok {
+        if let Err(e) = storage.set_data_version(Storage::INDEX_DATA_VERSION) {
+            tracing::warn!(
+                "не удалось записать номер версии данных: {}. \
+                 Базовая индексация при этом сохранена.",
+                e
+            );
+        }
+    }
 
     // 7. Если работаем в in-memory режиме — сохранить результаты на диск.
     // Должно идти ПОСЛЕ index_extras, иначе записи расширения
@@ -1275,7 +1532,7 @@ fn cmd_index(
     // журнал к файлу отношения не имеет.
     let wal_start = std::time::Instant::now();
     match Storage::open_file(&db_path).and_then(|s| s.checkpoint_truncate()) {
-        Ok((busy, log_pages, _)) if busy == 0 => {
+        Ok((0, log_pages, _)) => {
             tracing::info!(
                 "журнал WAL схлопнут за {} мс (вытеснено страниц {})",
                 wal_start.elapsed().as_millis(),
@@ -1547,13 +1804,16 @@ fn cmd_init(path: String) -> anyhow::Result<()> {
 
     println!("Создан файл конфигурации: {}", config_path.display());
     println!("Отредактируйте его при необходимости:");
-    println!("  exclude_dirs          — дополнительные директории для исключения");
+    println!(
+        "  exclude_dirs          — дополнительные директории для исключения \
+         (встроенно исключаются всегда: {})",
+        crate::indexer::file_types::EXCLUDE_DIRS.join(", ")
+    );
     println!("  extra_text_extensions — дополнительные расширения для FTS-индексации");
     println!("  max_file_size         — макс. размер текстового файла в байтах (по умолчанию 1 МБ, не влияет на код)");
     println!("  max_files             — лимит файлов (0 = без лимита)");
     Ok(())
 }
-
 
 /// На Windows Rust собирается как console-subsystem приложение. При запуске
 /// в пользовательской сессии (Scheduled Task LogonType=Interactive, ручной
@@ -1675,8 +1935,7 @@ fn print_status_text(h: &crate::daemon_core::ipc::HealthResponse) {
     println!("  uptime:    {}с", h.uptime_sec);
     println!("  папок:     {}", h.paths.len());
     for p in &h.paths {
-        let status_s = serde_json::to_string(&p.status)
-            .unwrap_or_else(|_| "\"?\"".into());
+        let status_s = serde_json::to_string(&p.status).unwrap_or_else(|_| "\"?\"".into());
         let status_s = status_s.trim_matches('"');
         let progress_s = match &p.progress {
             Some(pr) => match pr.percent {
@@ -1685,10 +1944,103 @@ fn print_status_text(h: &crate::daemon_core::ipc::HealthResponse) {
             },
             None => String::new(),
         };
-        let err_s = p.error.as_ref().map(|e| format!(" err: {}", e)).unwrap_or_default();
+        let err_s = p
+            .error
+            .as_ref()
+            .map(|e| format!(" err: {}", e))
+            .unwrap_or_default();
         let db = crate::index_location::db_for_path(&p.path, None)
             .map(|path| path.display().to_string())
             .unwrap_or_else(|error| format!("ошибка пути индекса: {error}"));
-        println!("    - [{}] {} -> {}{}{}", status_s, p.path.display(), db, progress_s, err_s);
+        println!(
+            "    - [{}] {} -> {}{}{}",
+            status_s,
+            p.path.display(),
+            db,
+            progress_s,
+            err_s
+        );
+    }
+}
+
+#[cfg(test)]
+mod mono_language_tests {
+    use super::*;
+
+    /// Язык записи одиночного режима: из конфигурации (если она есть) либо
+    /// автоопределением по корню, как у команды `index`.
+    #[test]
+    fn язык_записи_одиночного_режима() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::File::create(root.join("Configuration.xml")).unwrap();
+
+        assert_eq!(
+            mono_repo_language("a", &root, None),
+            Some("bsl".to_string())
+        );
+
+        // Язык из конфигурации важнее признаков корня.
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("a".to_string(), "python".to_string());
+        assert_eq!(
+            mono_repo_language("a", &root, Some(&map)),
+            Some("python".to_string())
+        );
+
+        let empty = std::collections::BTreeMap::new();
+        assert_eq!(mono_repo_language("a", &root, Some(&empty)), None);
+    }
+}
+
+#[cfg(test)]
+mod allowed_hosts_tests {
+    use super::*;
+
+    /// Дикие адреса и пустая строка не становятся значением заголовка Host:
+    /// после них список остаётся пустым, то есть rmcp работает на дефолтах.
+    #[test]
+    fn дикие_адреса_ничего_не_добавляют() {
+        assert!(resolve_allowed_hosts("0.0.0.0", &[]).is_empty());
+        assert!(resolve_allowed_hosts("::", &[]).is_empty());
+        assert!(resolve_allowed_hosts("", &[]).is_empty());
+    }
+
+    /// Узел, слушающий конкретный адрес, обязан принимать его в Host —
+    /// иначе LAN-клиент получает 403 (issue #19).
+    #[test]
+    fn адрес_привязки_разрешается_сам_собой() {
+        assert_eq!(
+            resolve_allowed_hosts("192.0.2.10", &[]),
+            vec!["192.0.2.10".to_string()]
+        );
+    }
+
+    /// Конфиг и окружение дополняют адрес привязки; повторы без учёта
+    /// регистра и пустые записи схлопываются.
+    #[test]
+    fn конфиг_дополняет_адрес_привязки_без_повторов() {
+        let configured = vec![
+            "192.0.2.10".to_string(),
+            " ci.internal:8011 ".to_string(),
+            String::new(),
+            "CI.INTERNAL:8011".to_string(),
+        ];
+        assert_eq!(
+            resolve_allowed_hosts("192.0.2.10", &configured),
+            vec!["192.0.2.10".to_string(), "ci.internal:8011".to_string()]
+        );
+    }
+
+    /// Список из переменной окружения: разделитель — запятая, пробелы
+    /// обрезаются, пустые элементы отбрасываются.
+    #[test]
+    fn список_из_строки_обрезается_и_чистится() {
+        assert_eq!(
+            parse_allowed_hosts_list(" a , ,b:1 , "),
+            vec!["a".to_string(), "b:1".to_string()]
+        );
+        assert!(parse_allowed_hosts_list("   ").is_empty());
     }
 }

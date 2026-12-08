@@ -14,6 +14,8 @@
 //! Теперь справочник постоянный: собирается целиком при полном пересборе
 //! графа и ведётся пофайлово при точечных обновлениях.
 
+use std::collections::HashSet;
+
 use anyhow::Result;
 use rusqlite::params;
 
@@ -36,25 +38,38 @@ const EXPORT_MARK: &str = "%) Экспорт%";
 /// * `other`   — прочие модули; участвуют только в проверке «это имя
 ///   где-нибудь экспортно» (отсев платформенного балласта).
 pub(crate) fn classify_module(path: &str) -> (&'static str, Option<String>, Option<String>) {
-    const CM: &str = "CommonModules/";
-    if path.ends_with("/Module.bsl") {
-        if let Some(idx) = path.find(CM) {
-            let seg = &path[idx + CM.len()..];
-            if let Some(slash) = seg.find('/') {
-                return ("common", Some(seg[..slash].to_string()), None);
-            }
-        }
+    if let Some(owner) = common_module_name(path) {
+        return ("common", Some(owner.to_owned()), None);
     }
-    let manager = path
-        .strip_suffix("/Ext/ManagerModule.bsl")
-        .or_else(|| path.strip_suffix("/ManagerModule.bsl"));
-    if let Some(prefix) = manager {
-        let mut segs = prefix.rsplit('/');
-        if let (Some(object), Some(folder)) = (segs.next(), segs.next()) {
-            return ("manager", Some(object.to_string()), Some(folder.to_string()));
-        }
+    let Some(dir) = path.strip_suffix("/ManagerModule.bsl") else {
+        return ("other", None, None);
+    };
+    let is_folder = |folder: &str| {
+        ALL_OBJECT_FOLDERS
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(folder))
+    };
+    let mut parts = dir.rsplit('/');
+    let manager = match (parts.next(), parts.next(), parts.next()) {
+        (Some("Ext"), Some(object), Some(folder)) if is_folder(folder) => Some((object, folder)),
+        (Some(object), Some(folder), _) if is_folder(folder) => Some((object, folder)),
+        _ => None,
+    };
+    match manager {
+        Some((object, folder)) => ("manager", Some(object.to_owned()), Some(folder.to_owned())),
+        None => ("other", None, None),
     }
-    ("other", None, None)
+}
+
+/// Общий модуль находится в хвосте пути (Конфигуратор или EDT).
+pub(crate) fn common_module_name(path: &str) -> Option<&str> {
+    let mut parts = path.strip_suffix("/Module.bsl")?.rsplit('/');
+    let common = |folder: &str| folder.eq_ignore_ascii_case("CommonModules");
+    match (parts.next()?, parts.next()?, parts.next()) {
+        ("Ext", name, Some(folder)) if common(folder) => Some(name),
+        (name, folder, _) if common(folder) => Some(name),
+        _ => None,
+    }
 }
 
 /// Собрать справочник заново по всей конфигурации. Зовётся при полном
@@ -92,40 +107,101 @@ pub(crate) fn rebuild_exported_procs(conn: &rusqlite::Connection) -> Result<usiz
     Ok(rows.len())
 }
 
-/// Переписать строки справочника для одного модуля: удалить прежние и внести
-/// его текущие экспортные процедуры. Для удалённого файла строк в `functions`
-/// уже нет — остаётся только удаление. Стоимость — по числу процедур модуля.
+#[derive(Eq, Hash, PartialEq)]
+struct Export {
+    name: String,
+    kind: String,
+    owner: Option<String>,
+    folder: Option<String>,
+}
+
+/// Обновить справочник и вернуть имена квалифицированных вызовов, у которых
+/// изменилась цель, и признак модуля менеджера с подтверждённым неизменным
+/// набором экспортов. Для удалённого файла строк в `functions` уже нет,
+/// но прежние объявления ещё можно прочитать из справочника.
 pub(crate) fn update_exported_procs_for_file(
     conn: &rusqlite::Connection,
     rel_path: &str,
-) -> Result<()> {
-    let names: Vec<String> = {
-        let mut st = conn.prepare(
+) -> Result<(HashSet<String>, bool)> {
+    let (kind, owner, folder) = classify_module(rel_path);
+    let current: HashSet<Export> = {
+        let mut st = conn.prepare_cached(
             "SELECT fn.name FROM functions fn JOIN files fl ON fl.id = fn.file_id \
              WHERE fl.path = ?1 AND fn.name IS NOT NULL AND fn.name != '' AND fn.args LIKE ?2",
         )?;
-        let v = st
-            .query_map(params![rel_path, EXPORT_MARK], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        v
+        let rows = st.query_map(params![rel_path, EXPORT_MARK], |r| {
+            Ok(Export {
+                name: r.get(0)?,
+                kind: kind.to_owned(),
+                owner: owner.clone(),
+                folder: folder.clone(),
+            })
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
     };
-
-    conn.execute(
-        "DELETE FROM exported_procs WHERE repo = ?1 AND path = ?2",
-        params![REPO_DEFAULT, rel_path],
-    )?;
-    if names.is_empty() {
-        return Ok(());
+    let previous: HashSet<Export> = {
+        let mut st = conn.prepare_cached(
+            "SELECT name, kind, owner, folder FROM exported_procs WHERE repo = ?1 AND path = ?2",
+        )?;
+        let rows = st.query_map(params![REPO_DEFAULT, rel_path], |r| {
+            Ok(Export {
+                name: r.get(0)?,
+                kind: r.get(1)?,
+                owner: r.get(2)?,
+                folder: r.get(3)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    if current == previous {
+        // Пустой набор не доказывает, что файл существовал: менеджер без
+        // экспортов тоже влияет на однозначность другого модуля того же объекта.
+        return Ok((HashSet::new(), kind == "manager" && !current.is_empty()));
     }
-    let (kind, owner, folder) = classify_module(rel_path);
-    let mut ins = conn.prepare(
+
+    let mut del = conn
+        .prepare_cached("DELETE FROM exported_procs WHERE repo = ?1 AND path = ?2 AND name = ?3")?;
+    for old in previous.difference(&current) {
+        del.execute(params![REPO_DEFAULT, rel_path, old.name])?;
+    }
+    let mut ins = conn.prepare_cached(
         "INSERT OR IGNORE INTO exported_procs (repo, path, name, kind, owner, folder) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
-    for name in &names {
-        ins.execute(params![REPO_DEFAULT, rel_path, name, kind, owner, folder])?;
+    for new in current.difference(&previous) {
+        ins.execute(params![
+            REPO_DEFAULT,
+            rel_path,
+            new.name,
+            new.kind,
+            new.owner,
+            new.folder
+        ])?;
     }
-    Ok(())
+
+    let mut affected = HashSet::new();
+    let collections = crate::code_usages::collection_folder_pairs();
+    for export in previous.symmetric_difference(&current) {
+        match (
+            export.kind.as_str(),
+            export.owner.as_deref(),
+            export.folder.as_deref(),
+        ) {
+            ("common", Some(owner), _) => {
+                affected.insert(format!("{owner}.{}", export.name));
+            }
+            ("manager", Some(owner), Some(folder)) => {
+                affected.extend(
+                    collections
+                        .iter()
+                        .filter(|(_, mapped)| *mapped == folder)
+                        .map(|(name, _)| format!("{name}.{owner}.{}", export.name)),
+                );
+            }
+            _ => {}
+        }
+    }
+    Ok((affected, false))
 }
 
 /// Пуст ли справочник. База, проиндексированная прежней версией, справочника

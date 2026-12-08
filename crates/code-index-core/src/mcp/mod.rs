@@ -7,13 +7,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{
-        CallToolRequestParams, CallToolResult, Implementation, ListToolsResult,
-        PaginatedRequestParams, ServerCapabilities, ServerInfo, Tool,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, CustomRequest,
+        CustomResult, ErrorCode, Implementation, ListToolsResult, PaginatedRequestParams,
+        ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
     },
     service::{NotificationContext, Peer, RequestContext},
     tool, tool_router, ErrorData, RoleServer, ServerHandler,
@@ -23,15 +25,33 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::extension::{IndexTool, LanguageProcessor, ProcessorRegistry};
-use crate::serve_cache::ServeCache;
-use crate::serve_dedup::SessionDedup;
 use crate::federation::client::RemoteClientPool;
 use crate::federation::repos::FederatedRepo;
+use crate::serve_cache::ServeCache;
+use crate::serve_dedup::SessionDedup;
 use crate::storage::{PoolConfig, Storage, StoragePool};
 
 pub mod cap;
 pub mod config_watch;
+pub mod git_tools;
+pub mod multi_repo;
 pub mod tools;
+
+/// Настройки git-слоя одной локальной записи репозитория.
+///
+/// Приходят из `daemon.toml` (`[[paths]].git` / `[[paths]].git_path`) и
+/// применяются к записи атомарно при загрузке конфигурации и на каждое
+/// перечитывание. Включение эффективно только при `enabled == true`
+/// (`git = true` в TOML); отсутствие настройки, `git = false` и удаление
+/// `git_path` возвращают узел в выключенное состояние.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepoGitConfig {
+    /// Git-слой включён для этого репозитория.
+    pub enabled: bool,
+    /// Настроенный путь к git-репозиторию; `None` — брать `PathEntry.path`.
+    /// Заполняется только вместе с `enabled`.
+    pub git_path: Option<PathBuf>,
+}
 
 /// IP по умолчанию для legacy-конструкторов (моно-режим без serve.toml).
 /// Все репо считаются local на этом IP.
@@ -44,6 +64,7 @@ pub(crate) const LEGACY_OWN_IP: &str = "127.0.0.1";
 /// Для local-репо заполнены `root_path` и `storage` — tool-handler читает
 /// данные из локального SQLite. Для remote — оба поля `None`, `is_local=false`,
 /// и tool-handler форвардит запрос через `RemoteClientPool` по `ip`.
+#[derive(Clone)]
 pub struct RepoEntry {
     /// Канонический путь к корню проекта (только для local).
     pub root_path: Option<PathBuf>,
@@ -80,6 +101,9 @@ pub struct RepoEntry {
     /// 01.10.2026 — один путь в состоянии «ошибка» делал MCP недоступным
     /// сразу во всех клиентах).
     pub unavailable: Option<String>,
+    /// Настройки git-слоя (только для local-записей). Legacy-конструкторы
+    /// без конфигурации оставляют git выключенным.
+    pub git_config: RepoGitConfig,
 }
 
 impl RepoEntry {
@@ -87,7 +111,10 @@ impl RepoEntry {
     /// диспатчера: tools::* не должны вызываться для remote).
     pub fn local_root(&self) -> &Path {
         self.root_path.as_ref().unwrap_or_else(|| {
-            panic!("local_root() вызван для remote-репо ip={} — это баг диспатчера", self.ip)
+            panic!(
+                "local_root() вызван для remote-репо ip={} — это баг диспатчера",
+                self.ip
+            )
         })
     }
 
@@ -134,6 +161,11 @@ pub struct NameParams {
     pub language: Option<String>,
     /// Glob по path (Phase 1, post-filter).
     pub path_glob: Option<String>,
+    /// Синоним `path_glob`: имя ключа переносится из встроенных инструментов
+    /// чтения (`path`), и раньше он отбрасывался — отбор по файлу не срабатывал,
+    /// а ответ выглядел исправным (issue #23).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// Параметры для get_function/get_class с поддержкой МАССОВОГО режима:
@@ -153,6 +185,33 @@ pub struct MultiNameParams {
     pub language: Option<String>,
     /// Glob по path (Phase 1, post-filter).
     pub path_glob: Option<String>,
+    /// Синоним `path_glob` — см. `NameParams::path` (issue #23).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl NameParams {
+    /// Свести синоним `path` в `path_glob` ДО любых отборов и пересылки на
+    /// удалённый узел: иначе ключ принимается, но не применяется — ответ
+    /// выглядит исправным, а отбор по файлу пропущен (issue #23).
+    fn normalize_path_alias(mut self) -> Self {
+        if self.path_glob.is_none() {
+            self.path_glob = self.path.take();
+        }
+        self.path = None;
+        self
+    }
+}
+
+impl MultiNameParams {
+    /// Синоним `path` → `path_glob` (issue #23), см. [`NameParams`].
+    fn normalize_path_alias(mut self) -> Self {
+        if self.path_glob.is_none() {
+            self.path_glob = self.path.take();
+        }
+        self.path = None;
+        self
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -170,6 +229,11 @@ pub struct FunctionNameParams {
     /// Cap на число рёбер графа вызовов (default 200). При обрезке в ответе —
     /// {truncated, total, limit}. Защищает от мегабайтных ответов на «горячих» функциях.
     pub limit: Option<usize>,
+    /// Glob по ПУТИ ФАЙЛА-ИСТОЧНИКА вызова (SQL-pushdown). Нужен там, где имя
+    /// неоднозначно: у `Dispose`, `RunAsync`, `new` вызовы разных классов
+    /// ложатся в один список, а класса (типа приёмника) в ребре графа нет —
+    /// отбор по файлу остаётся единственным проверяемым сужением.
+    pub path_glob: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -199,10 +263,19 @@ pub struct CallTreeParams {
     pub direction: Option<String>,
     /// Глубина дерева (число уровней), [1..10]. По умолчанию 3.
     pub max_depth: Option<i64>,
+    /// Алиас для `max_depth`: у соседних инструментов (и в системных промптах)
+    /// тот же смысл носит короткое имя `depth`. Ключ принимался молча и не
+    /// применялся — обход шёл на дефолтной глубине (issue #22). Если заданы
+    /// оба, главнее `max_depth`.
+    pub depth: Option<i64>,
     /// Cap на число рёбер, [1..5000]. По умолчанию 200; при обрезке — truncated=true.
     pub max_nodes: Option<i64>,
     /// Опциональный фильтр по языку файла-источника ребра.
     pub language: Option<String>,
+    /// Бюджет размера ответа в байтах; по умолчанию — бюджет сервера.
+    /// Не уместившиеся дальние рёбра отбрасываются — в ответе truncated,
+    /// edges_total, edges_shown и hint.
+    pub max_response_bytes: Option<usize>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -243,6 +316,9 @@ pub struct GrepBodyParams {
     pub limit: Option<usize>,
     /// Glob по path для сужения поиска. SQL-pushdown.
     pub path_glob: Option<String>,
+    /// Алиас для `path_glob` — как у `grep_code`/`grep_text`: одно имя не должно
+    /// значить в семействе разное (issue #22).
+    pub glob: Option<String>,
     /// Сколько строк до/после совпадения возвращать в `context`.
     /// 0 (по умолчанию) — без контекста, как раньше.
     pub context_lines: Option<usize>,
@@ -252,6 +328,15 @@ pub struct GrepBodyParams {
 pub struct StatsParams {
     /// Алиас репозитория. Если не указан — возвращается статистика по всем подключённым репо.
     pub repo: Option<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+pub struct HealthParams {
+    #[serde(default)]
+    #[schemars(
+        description = "Вернуть версию, статус демона и число репозиториев по состояниям без списка алиасов и путей. По умолчанию возвращается полный отчёт."
+    )]
+    pub brief: bool,
 }
 
 // ── Phase 1 параметры (v0.7.0) ──
@@ -272,12 +357,116 @@ pub struct ListFilesParams {
     pub repo: String,
     /// Glob по path (`**/*.py`, `Documents/**/*.bsl`). Опционально.
     pub pattern: Option<String>,
+    /// Синоним pattern. Если заданы оба параметра, используется pattern.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glob: Option<String>,
     /// Префикс по path (`src/auth/`). Опционально.
     pub path_prefix: Option<String>,
     pub language: Option<String>,
     /// Максимум файлов в ответе. Default 500. При обрезке в ответе —
     /// {truncated, total, shown, limit}.
     pub limit: Option<usize>,
+}
+
+impl ListFilesParams {
+    pub(crate) fn normalize_pattern_alias(mut self) -> Self {
+        let glob = self.glob.take();
+        self.pattern = self.pattern.or(glob);
+        self
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GitLogParams {
+    /// ОБЯЗАТЕЛЕН. Алиас репозитория (из --path alias=dir при запуске сервера).
+    /// Git-слой должен быть включён: `git = true` в [[paths]] daemon.toml.
+    pub repo: String,
+    /// Ревизия: хеш, ветка, тег или локальная дата (`YYYY-MM-DD`,
+    /// `YYYY-MM-DD HH:MM`, `YYYY-MM-DDTHH:MM`). По умолчанию HEAD.
+    pub rev: Option<String>,
+    /// Буквальный путь от корня индекса. Ограничивает историю одним файлом
+    /// или каталогом.
+    pub path: Option<String>,
+    /// Максимум коммитов в ответе (default 20). `total` считается по всей
+    /// подходящей истории до обрезки.
+    pub limit: Option<usize>,
+    /// Часовой пояс для дат без смещения: `+03:00` (или `UTC`). Не задан —
+    /// локальный пояс исполняющей машины.
+    pub tz: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GitChangedFilesParams {
+    /// ОБЯЗАТЕЛЕН. Алиас репозитория; git-слой должен быть включён.
+    pub repo: String,
+    /// Нижняя граница диапазона: ревизия или локальная дата. Без `from`
+    /// диапазон пуст (снимок сравнивается сам с собой).
+    pub from: Option<String>,
+    /// Верхняя граница диапазона: ревизия или локальная дата. По умолчанию HEAD.
+    pub to: Option<String>,
+    /// Glob по индексному пути, сужающий список изменений.
+    pub path_glob: Option<String>,
+    /// Максимум файлов в ответе (default 200).
+    pub limit: Option<usize>,
+    /// Часовой пояс для дат без смещения: `+03:00` (или `UTC`). Не задан —
+    /// локальный пояс исполняющей машины.
+    pub tz: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GitChangesByObjectParams {
+    /// ОБЯЗАТЕЛЕН. Алиас репозитория; git-слой должен быть включён.
+    pub repo: String,
+    /// Нижняя граница диапазона: ревизия или локальная дата.
+    pub from: Option<String>,
+    /// Верхняя граница диапазона: ревизия или локальная дата. По умолчанию HEAD.
+    pub to: Option<String>,
+    /// Максимум объектов в ответе (default 100). `totals` и `objects_total`
+    /// всегда полные.
+    pub limit: Option<usize>,
+    /// Отдавать пути файлов внутри объектов (default false).
+    pub include_files: Option<bool>,
+    /// Часовой пояс для дат без смещения: `+03:00` (или `UTC`). Не задан —
+    /// локальный пояс исполняющей машины.
+    pub tz: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GitDiffParams {
+    /// ОБЯЗАТЕЛЕН. Алиас репозитория; git-слой должен быть включён.
+    pub repo: String,
+    /// ОБЯЗАТЕЛЕН. Буквальный путь от корня индекса.
+    pub path: String,
+    /// Нижняя граница диапазона: ревизия или локальная дата.
+    pub from: Option<String>,
+    /// Верхняя граница диапазона: ревизия или локальная дата. По умолчанию HEAD.
+    pub to: Option<String>,
+    /// Контекст unified diff (default 3).
+    pub context_lines: Option<usize>,
+    /// Предел длины патча в Unicode-символах (default 20000).
+    pub max_chars: Option<usize>,
+    /// Часовой пояс для дат без смещения: `+03:00` (или `UTC`). Не задан —
+    /// локальный пояс исполняющей машины.
+    pub tz: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GitShowFileParams {
+    /// ОБЯЗАТЕЛЕН. Алиас репозитория; git-слой должен быть включён.
+    pub repo: String,
+    /// ОБЯЗАТЕЛЕН. Буквальный путь от корня индекса.
+    pub path: String,
+    /// Ревизия: хеш, ветка, тег или локальная дата. По умолчанию HEAD.
+    pub rev: Option<String>,
+    /// Начало диапазона строк, 1-based inclusive (default 1).
+    pub line_start: Option<usize>,
+    /// Конец диапазона строк, 1-based inclusive (default — конец файла).
+    pub line_end: Option<usize>,
+    /// Предел длины содержимого в Unicode-символах (default 20000).
+    pub max_chars: Option<usize>,
+    /// Часовой пояс для дат без смещения: `+03:00` (или `UTC`). Не задан —
+    /// локальный пояс исполняющей машины.
+    pub tz: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -291,6 +480,12 @@ pub struct ReadFileParams {
     pub line_start: Option<usize>,
     /// 1-based, inclusive. None — до конца.
     pub line_end: Option<usize>,
+    /// Алиас для `line_start` — так называется начало диапазона у встроенных
+    /// инструментов чтения и у соседних MCP-серверов. Раньше ключ отбрасывался
+    /// молча, и вместо строк 1-5 приходил файл целиком (issue #22).
+    pub start_line: Option<usize>,
+    /// Алиас для `line_end` (см. `start_line`).
+    pub end_line: Option<usize>,
 }
 
 /// Свести входные ключи grep-инструментов к одному регулярному выражению.
@@ -313,6 +508,95 @@ pub fn grep_regex_from_params(
     filled(pattern).map(|p| format!("(?i){}", ::regex::escape(&p)))
 }
 
+/// Свести ключи фильтра по пути к одному значению.
+///
+/// Приоритет: `path_glob` → `glob` (алиас: так называется тот же фильтр у
+/// встроенного поиска в ряде клиентов). Пустая строка равносильна незаданному
+/// ключу. Молча отброшенный `glob` — худший исход из возможных: ответ выглядит
+/// исправным, а отбор не сработал (issue #22).
+pub fn path_glob_from_params(path_glob: Option<String>, glob: Option<String>) -> Option<String> {
+    let filled = |v: Option<String>| v.filter(|s| !s.trim().is_empty());
+    filled(path_glob).or_else(|| filled(glob))
+}
+
+/// Подсказка для ПУСТОЙ выдачи `grep_code`, когда поиск шёл по `pattern=`, а в
+/// значении есть метасимволы regex.
+///
+/// `pattern=` — буквальная подстрока (issue #22), поэтому `a|b` ищется как
+/// текст «a|b» и честно даёт ноль. Раньше в такой выдаче единственной
+/// конкретной зацепкой была оговорка про oversize, и она уводила в сторону:
+/// автор записал несуществующий дефект «файл на 750 КБ выпал из индекса»
+/// (issue #23). Подсказка обязана назвать настоящую причину.
+fn grep_pattern_meta_hint(p: &GrepCodeParams) -> Option<String> {
+    // Пустая строка равносильна незаданному ключу (см. grep_regex_from_params):
+    // `regex=""` вместе с `pattern=` — это поиск по pattern, и подсказку он
+    // заслуживает так же, как вызов без regex вовсе.
+    let filled = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if filled(&p.regex) || filled(&p.query) {
+        return None;
+    }
+    let pattern = p.pattern.as_deref().filter(|s| !s.trim().is_empty())?;
+    let meta: Vec<String> = ['|', '(', '[', '?', '\\', '^', '$', '+', '*', '.', '{', '}']
+        .into_iter()
+        .filter(|c| pattern.contains(*c))
+        .map(|c| format!("`{}`", c))
+        .collect();
+    if meta.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "0 совпадений: поиск шёл по pattern= — это БУКВАЛЬНАЯ подстрока, \
+         а в значении есть метасимволы regex ({}). Если задумана альтернатива, \
+         нужен regex= (синтаксис crate regex).",
+        meta.join(", ")
+    ))
+}
+
+/// Дополнить ПУСТУЮ выдачу `grep_code` подсказкой о причине пустоты. Нужен для
+/// ответа удалённого узла: там ключ `pattern` уже сведён в `regex`, и причину
+/// «значение взято буквально» восстановить нечем (issue #23).
+///
+/// Ответ, где совпадения есть или который не разбирается как JSON, не трогаем:
+/// диагностика не должна ломать выдачу.
+fn inject_empty_grep_hint(body: String, hint: Option<String>) -> String {
+    let Some(hint) = hint else { return body };
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return body;
+    };
+    let shown = value.get("shown").and_then(|v| v.as_u64()).or_else(|| {
+        value
+            .get("result")
+            .and_then(|r| r.get("shown"))
+            .and_then(|v| v.as_u64())
+    });
+    if shown != Some(0) {
+        return body;
+    }
+    if let Some(obj) = value.as_object_mut() {
+        // Подсказку узла НЕ выбрасываем: в ней число oversize-файлов, которого
+        // у нас нет. Свою причину ставим первой — она объясняет сам вызов.
+        let combined = match obj.get("hint").and_then(|v| v.as_str()) {
+            Some(existing) if !existing.trim().is_empty() => format!("{hint} {existing}"),
+            _ => hint,
+        };
+        obj.insert("hint".to_string(), serde_json::Value::String(combined));
+    }
+    serde_json::to_string(&value).unwrap_or(body)
+}
+
+/// Свести ключи диапазона строк `read_file` к канонической паре.
+///
+/// Приоритет: `line_start`/`line_end` → `start_line`/`end_line` (имена
+/// встроенных инструментов чтения и соседних MCP-серверов).
+pub fn read_range_from_params(
+    line_start: Option<usize>,
+    line_end: Option<usize>,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> (Option<usize>, Option<usize>) {
+    (line_start.or(start_line), line_end.or(end_line))
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct GrepTextParams {
     /// ОБЯЗАТЕЛЕН. Алиас репозитория (из --path alias=dir при запуске сервера).
@@ -331,6 +615,10 @@ pub struct GrepTextParams {
     /// Glob по path. Хотя бы один из {path_glob, language} желателен —
     /// иначе работает full-scan по всем text-файлам.
     pub path_glob: Option<String>,
+    /// Алиас для `path_glob` — так называется тот же фильтр у встроенного
+    /// поиска в ряде клиентов. Ключ отбрасывался молча, и ответ без отбора
+    /// выглядел исправным (issue #22). Если заданы оба, главнее `path_glob`.
+    pub glob: Option<String>,
     pub language: Option<String>,
     /// Максимум находок в ответе (default 100; при заданном path_glob/language — 500). При обрезке — `truncated=true`.
     pub limit: Option<usize>,
@@ -361,6 +649,10 @@ pub struct GrepCodeParams {
     /// Glob по path. Хотя бы один из {path_glob, language} желателен —
     /// иначе full-scan по всем code-файлам репо (zstd-decode каждого) дорогой.
     pub path_glob: Option<String>,
+    /// Алиас для `path_glob` (см. одноимённое поле `grep_text`): молча
+    /// отброшенный ключ опаснее отказа — ответ выглядит исправным, а отбор не
+    /// сработал (issue #22).
+    pub glob: Option<String>,
     pub language: Option<String>,
     /// Максимум совпадений в ответе. Default 100. При достижении — `truncated=true`.
     pub limit: Option<usize>,
@@ -421,7 +713,7 @@ pub(crate) const MASS_MODE_PARAMS: &[(&str, &str)] = &[
 #[derive(Clone)]
 pub struct CodeIndexServer {
     /// Карта alias → RepoEntry. BTreeMap для детерминированного порядка в логах и /health.
-    pub repos: Arc<BTreeMap<String, RepoEntry>>,
+    pub repos: Arc<ArcSwap<BTreeMap<String, RepoEntry>>>,
     /// Собственный IP машины (из `serve.toml [me].ip`) — для логов и диагностики.
     pub own_ip: Arc<String>,
     /// Пул HTTP-клиентов к удалённым serve-нодам (lazy init).
@@ -459,6 +751,21 @@ pub struct CodeIndexServer {
     /// отбивает вызов с ним. Управляется `daemon.toml [mcp].mass_mode_tools`.
     /// Перечень массовых инструментов — [`MASS_MODE_PARAMS`].
     pub mass_mode_tools: Arc<BTreeSet<String>>,
+    /// Алиас репозитория по умолчанию из `daemon.toml [mcp].default_repo`.
+    /// Подставляется в `arguments` инструмента, принимающего `repo`, когда
+    /// клиент `repo` не передал (шаг «0c» в `call_tool`). `None` — умолчание
+    /// не задано: подходит единственный репозиторий, когда он один; при
+    /// нескольких репо вызов без `repo` отклоняется с перечнем доступных
+    /// алиасов. Хранится в `Arc<Option<..>>`, чтобы разделяться клонами
+    /// сервера на сессии.
+    pub default_repo: Arc<Option<String>>,
+    /// Предел времени одного вызова инструмента из `daemon.toml
+    /// [mcp].tool_timeout_sec`. `None` — предел выключен (значение `0` в
+    /// конфиге). По истечении предела вызов прерывается, клиент получает
+    /// ошибку, а соединение возвращается в пул: иначе зависший обработчик
+    /// держит соединение (и открытое чтение базы) и не даёт демону схлопнуть
+    /// журнал WAL.
+    pub tool_timeout: Option<Duration>,
     /// In-process кэш результатов tool-вызовов (встроенная форма прокси
     /// mcp-cache-ci для ci-цепочки). Общий на все сессии (поле `Arc`, сервер
     /// клонируется на сессию). Кэшируются только LOCAL-репо (federation
@@ -468,9 +775,22 @@ pub struct CodeIndexServer {
     /// Сессионный дедуп ре-доставки строк результата (ключ — mcp-session-id).
     /// Общий на сессии (Arc), состояние внутри ключуется по session_id.
     pub dedup: Arc<SessionDedup>,
+    /// Итог последней попытки перечитать федеративные конфиги. В монорежиме
+    /// и до первой попытки остаётся `None`.
+    pub config_reload: Arc<ArcSwapOption<crate::federation::reload::ReloadResult>>,
 }
 
 impl CodeIndexServer {
+    /// Роутер core-инструментов с пометкой `readOnlyHint` на каждом — см.
+    /// [`mark_read_only`].
+    fn read_only_tool_router() -> ToolRouter<Self> {
+        let mut router = Self::tool_router();
+        for route in router.map.values_mut() {
+            mark_read_only(&mut route.attr);
+        }
+        router
+    }
+
     /// Создать сервер из уже собранной карты репо. own_ip и clients задаются
     /// дефолтами для legacy-сценария (моно-режим, локальный пул).
     /// Активные языки и extension-tools вычисляются по `RepoEntry.language`
@@ -479,20 +799,23 @@ impl CodeIndexServer {
     pub fn with_repos(repos: BTreeMap<String, RepoEntry>) -> Self {
         let active_languages = collect_active_languages(&repos);
         Self {
-            repos: Arc::new(repos),
+            repos: Arc::new(ArcSwap::from_pointee(repos)),
             own_ip: Arc::new(LEGACY_OWN_IP.to_string()),
             clients: Arc::new(RemoteClientPool::with_defaults()),
-            tool_router: Self::tool_router(),
+            tool_router: Self::read_only_tool_router(),
             active_languages: Arc::new(ArcSwap::from_pointee(active_languages)),
             extension_tools: Arc::new(ArcSwap::from_pointee(Vec::new())),
             registry: Arc::new(None),
             peer: Arc::new(Mutex::new(None)),
             allowed_tools: Arc::new(None),
             mass_mode_tools: Arc::new(BTreeSet::new()),
+            default_repo: Arc::new(None),
+            tool_timeout: Some(Duration::from_secs(120)),
             // TTL 3600с — подстраховка; основной механизм корректности —
             // инвалидация по scope от демона при переиндексации.
             cache: Arc::new(ServeCache::new(3600, true)),
             dedup: Arc::new(SessionDedup::new(true)),
+            config_reload: Arc::new(ArcSwapOption::empty()),
         }
     }
 
@@ -508,20 +831,23 @@ impl CodeIndexServer {
         let active_languages = collect_active_languages(&repos);
         let extension_tools = collect_extension_tools(&active_languages, &registry);
         Self {
-            repos: Arc::new(repos),
+            repos: Arc::new(ArcSwap::from_pointee(repos)),
             own_ip: Arc::new(LEGACY_OWN_IP.to_string()),
             clients: Arc::new(RemoteClientPool::with_defaults()),
-            tool_router: Self::tool_router(),
+            tool_router: Self::read_only_tool_router(),
             active_languages: Arc::new(ArcSwap::from_pointee(active_languages)),
             extension_tools: Arc::new(ArcSwap::from_pointee(extension_tools)),
             registry: Arc::new(Some(registry)),
             peer: Arc::new(Mutex::new(None)),
             allowed_tools: Arc::new(None),
             mass_mode_tools: Arc::new(BTreeSet::new()),
+            default_repo: Arc::new(None),
+            tool_timeout: Some(Duration::from_secs(120)),
             // TTL 3600с — подстраховка; основной механизм корректности —
             // инвалидация по scope от демона при переиндексации.
             cache: Arc::new(ServeCache::new(3600, true)),
             dedup: Arc::new(SessionDedup::new(true)),
+            config_reload: Arc::new(ArcSwapOption::empty()),
         }
     }
 
@@ -540,85 +866,37 @@ impl CodeIndexServer {
         local_languages: BTreeMap<String, String>,
         pool_cfg: PoolConfig,
     ) -> anyhow::Result<Self> {
-        let mut map = BTreeMap::new();
-        for repo in repos {
-            let entry = if repo.is_local {
-                let db_path = repo.db_path.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Локальный репо '{}' (ip={}) без db_path — баг merge.",
-                        repo.alias,
-                        repo.ip
-                    )
-                })?;
-                // База открывается ПО ПУТИ: недоступный репо помечается и
-                // отвечает причиной, а остальные продолжают работать. Общий
-                // отказ сервера из-за одного пути (дефект 01.10.2026) делал
-                // MCP недоступным во всех клиентах, включая исправные репо.
-                match StoragePool::open_file_readonly(db_path, pool_cfg.clone()) {
-                    Ok(storage) => RepoEntry {
-                        root_path: repo.root_path,
-                        storage: Some(storage),
-                        ip: repo.ip,
-                        port: repo.port,
-                        is_local: true,
-                        language: local_languages.get(&repo.alias).cloned(),
-                        processor: None,
-                        unavailable: None,
-                    },
-                    Err(e) => {
-                        let причина = format!(
-                            "База индекса {} не открыта: {:#}",
-                            db_path.display(),
-                            e
-                        );
-                        tracing::error!("репо '{}' недоступен: {}", repo.alias, причина);
-                        RepoEntry {
-                            root_path: repo.root_path,
-                            storage: None,
-                            ip: repo.ip,
-                            port: repo.port,
-                            is_local: true,
-                            language: local_languages.get(&repo.alias).cloned(),
-                            processor: None,
-                            unavailable: Some(причина),
-                        }
-                    }
-                }
-            } else {
-                RepoEntry {
-                    root_path: None,
-                    storage: None,
-                    ip: repo.ip,
-                    port: repo.port,
-                    is_local: false,
-                    language: None,
-                    processor: None,
-                    unavailable: None,
-                }
-            };
-            map.insert(repo.alias, entry);
-        }
-        attach_processors(&mut map, registry.as_ref());
+        let map = build_federated_repo_map(
+            repos,
+            registry.as_ref(),
+            &local_languages,
+            pool_cfg,
+            None,
+            false,
+        )?;
         let active_languages = collect_active_languages(&map);
         let extension_tools = match registry.as_ref() {
             Some(reg) => collect_extension_tools(&active_languages, reg),
             None => Vec::new(),
         };
         Ok(Self {
-            repos: Arc::new(map),
+            repos: Arc::new(ArcSwap::from_pointee(map)),
             own_ip: Arc::new(own_ip),
             clients: Arc::new(RemoteClientPool::with_defaults()),
-            tool_router: Self::tool_router(),
+            tool_router: Self::read_only_tool_router(),
             active_languages: Arc::new(ArcSwap::from_pointee(active_languages)),
             extension_tools: Arc::new(ArcSwap::from_pointee(extension_tools)),
             registry: Arc::new(registry),
             peer: Arc::new(Mutex::new(None)),
             allowed_tools: Arc::new(None),
             mass_mode_tools: Arc::new(BTreeSet::new()),
+            default_repo: Arc::new(None),
+            tool_timeout: Some(Duration::from_secs(120)),
             // TTL 3600с — подстраховка; основной механизм корректности —
             // инвалидация по scope от демона при переиндексации.
             cache: Arc::new(ServeCache::new(3600, true)),
             dedup: Arc::new(SessionDedup::new(true)),
+            config_reload: Arc::new(ArcSwapOption::empty()),
         })
     }
 
@@ -640,44 +918,78 @@ impl CodeIndexServer {
                         (None, Some(причина))
                     }
                 };
-            map.insert(alias, RepoEntry {
-                root_path: Some(root_path),
-                storage,
-                ip: LEGACY_OWN_IP.to_string(),
-                port: crate::federation::client::DEFAULT_REMOTE_PORT,
-                is_local: true,
-                language: None,
-                processor: None,
-                unavailable,
-            });
+            map.insert(
+                alias,
+                RepoEntry {
+                    root_path: Some(root_path),
+                    storage,
+                    ip: LEGACY_OWN_IP.to_string(),
+                    port: crate::federation::client::DEFAULT_REMOTE_PORT,
+                    is_local: true,
+                    language: None,
+                    processor: None,
+                    unavailable,
+                    git_config: RepoGitConfig::default(),
+                },
+            );
         }
         Ok(Self::with_repos(map))
     }
 
     /// Legacy-совместимый конструктор: одно репо под алиасом `default`.
     pub fn open_readonly(root_path: PathBuf, db_path: &Path) -> anyhow::Result<Self> {
-        Self::open_readonly_multi(vec![("default".to_string(), root_path, db_path.to_path_buf())])
+        Self::open_readonly_multi(vec![(
+            "default".to_string(),
+            root_path,
+            db_path.to_path_buf(),
+        )])
     }
 
     /// Конструктор для тестов/встраивания — принимает уже открытое хранилище под alias.
     pub fn with_storage(alias: impl Into<String>, root_path: PathBuf, storage: Storage) -> Self {
         let mut map = BTreeMap::new();
-        map.insert(alias.into(), RepoEntry {
-            root_path: Some(root_path),
-            storage: Some(StoragePool::single(storage)),
-            ip: LEGACY_OWN_IP.to_string(),
-            port: crate::federation::client::DEFAULT_REMOTE_PORT,
-            is_local: true,
-            language: None,
-            processor: None,
-            unavailable: None,
-        });
+        map.insert(
+            alias.into(),
+            RepoEntry {
+                root_path: Some(root_path),
+                storage: Some(StoragePool::single(storage)),
+                ip: LEGACY_OWN_IP.to_string(),
+                port: crate::federation::client::DEFAULT_REMOTE_PORT,
+                is_local: true,
+                language: None,
+                processor: None,
+                unavailable: None,
+                git_config: RepoGitConfig::default(),
+            },
+        );
         Self::with_repos(map)
     }
 
     /// Список алиасов для описаний и диагностики.
     pub fn repo_aliases(&self) -> Vec<String> {
-        self.repos.keys().cloned().collect()
+        self.repos.load().keys().cloned().collect()
+    }
+
+    /// Принимает ли инструмент обязательный параметр `repo`.
+    ///
+    /// Основные инструменты (tool_router) берутся из реестра роутера,
+    /// extension-инструменты — из `self.extension_tools` (`input_schema()`).
+    /// Признак — схема объявляет обязательный `repo` (ключ есть в `properties`
+    /// и он же перечислен в `required`). `get_stats`, где `repo` опционален,
+    /// и `health` без параметров сюда не попадают: подстановка умолчания им
+    /// не нужна (без `repo` `get_stats` осмысленно отдаёт сводку по всем репо).
+    fn tool_accepts_repo(&self, name: &str) -> bool {
+        if let Some(tool) = self.tool_router.get(name) {
+            return schema_declares_repo(&tool.input_schema);
+        }
+        let snapshot = self.extension_tools.load();
+        match snapshot.iter().find(|t| t.name() == name) {
+            Some(ext) => match ext.input_schema() {
+                serde_json::Value::Object(map) => schema_declares_repo(&map),
+                _ => false,
+            },
+            None => false,
+        }
     }
 
     /// Builder для опционального whitelist'а MCP-инструментов
@@ -728,9 +1040,7 @@ impl CodeIndexServer {
     /// ```
     pub fn apply_tools_whitelist(self, enabled: &[String]) -> Self {
         if enabled.is_empty() {
-            tracing::info!(
-                "[tools].enabled пуст — whitelist выключен, все tools доступны"
-            );
+            tracing::info!("[tools].enabled пуст — whitelist выключен, все tools доступны");
             return self;
         }
         let allowed: BTreeSet<String> = enabled.iter().cloned().collect();
@@ -772,7 +1082,10 @@ impl CodeIndexServer {
             return self.with_mass_mode_tools(BTreeSet::new());
         }
         let known: BTreeSet<&str> = MASS_MODE_PARAMS.iter().map(|(n, _)| *n).collect();
-        let unknown: Vec<&String> = names.iter().filter(|n| !known.contains(n.as_str())).collect();
+        let unknown: Vec<&String> = names
+            .iter()
+            .filter(|n| !known.contains(n.as_str()))
+            .collect();
         if !unknown.is_empty() {
             tracing::warn!(
                 "[mcp].mass_mode_tools содержит имена без массового режима (опечатка?): {:?}. \
@@ -794,7 +1107,9 @@ impl CodeIndexServer {
     /// Единственная точка интеграции для обеих веток serve.
     pub fn apply_dedup_enabled(mut self, enabled: bool) -> Self {
         if enabled {
-            tracing::info!("[mcp].dedup_enabled = true — сессионный отсев повторной выдачи включён");
+            tracing::info!(
+                "[mcp].dedup_enabled = true — сессионный отсев повторной выдачи включён"
+            );
         } else {
             tracing::info!(
                 "[mcp].dedup_enabled = false — сессионный отсев выключен, результаты идут как есть"
@@ -802,6 +1117,87 @@ impl CodeIndexServer {
         }
         self.dedup = Arc::new(SessionDedup::new(enabled));
         self
+    }
+
+    /// Применить предел времени одного вызова инструмента из `daemon.toml
+    /// [mcp].tool_timeout_sec`. `0` → предел выключен (вызов ждёт сколько
+    /// угодно). Предел нужен, чтобы зависший обработчик не держал соединение
+    /// пула и не мешал демону схлопнуть журнал WAL. Единственная точка
+    /// интеграции `[mcp]` для обеих веток serve.
+    pub fn apply_tool_timeout_sec(mut self, secs: u64) -> Self {
+        if secs == 0 {
+            tracing::info!(
+                "[mcp].tool_timeout_sec = 0 — предел времени вызова инструмента выключен"
+            );
+            self.tool_timeout = None;
+        } else {
+            tracing::info!(
+                "[mcp].tool_timeout_sec = {} — предел времени одного вызова инструмента",
+                secs
+            );
+            self.tool_timeout = Some(Duration::from_secs(secs));
+        }
+        self
+    }
+
+    /// Применить алиас по умолчанию из `daemon.toml [mcp].default_repo`.
+    /// Пустая строка (и отсутствие настройки) трактуются как «умолчания нет».
+    /// Значение сохраняется даже если такого алиаса сейчас нет среди репо —
+    /// таблица репозиториев перечитывается на лету, и настройка догонит её;
+    /// при этом пишется warning. Единственная точка интеграции `[mcp]` для
+    /// обеих веток serve.
+    pub fn apply_default_repo(mut self, alias: Option<&str>) -> Self {
+        let configured: Option<String> = alias
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let known = match configured.as_deref() {
+            Some(a) => self.repos.load().contains_key(a),
+            None => false,
+        };
+        match configured.as_deref() {
+            Some(a) if known => {
+                tracing::info!(
+                    "[mcp].default_repo = '{}' — подставляется в вызовы без параметра `repo`",
+                    a
+                );
+            }
+            Some(a) => {
+                tracing::warn!(
+                    "[mcp].default_repo = '{}' не найден среди репозиториев {:?}. \
+                     Значение сохранено: таблица репозиториев перечитывается на лету, \
+                     до тех пор вызов без `repo` разрешится по общим правилам.",
+                    a,
+                    self.repo_aliases()
+                );
+            }
+            None => {
+                tracing::info!(
+                    "[mcp].default_repo не задан — вызов без `repo` возможен только при единственном репозитории"
+                );
+            }
+        }
+        self.default_repo = Arc::new(configured);
+        self
+    }
+
+    /// Эффективный алиас по умолчанию для вызова без `repo`.
+    ///
+    /// Заданный `[mcp].default_repo`, если он есть в текущей таблице репо;
+    /// иначе — единственный репозиторий, когда он один. Несколько репо без
+    /// (или с несуществующей) настройкой → `None`: первый по списку не берётся.
+    /// Вычисляется на каждый вызов — таблица меняется при перечитке конфигов.
+    pub(crate) fn effective_default_repo(&self) -> Option<String> {
+        let snapshot = self.repos.load();
+        if let Some(configured) = self.default_repo.as_deref() {
+            if snapshot.contains_key(configured) {
+                return Some(configured.to_string());
+            }
+        }
+        if snapshot.len() == 1 {
+            return snapshot.keys().next().cloned();
+        }
+        None
     }
 
     /// Проверить, какие имена из whitelist'а НЕ соответствуют ни одному
@@ -863,20 +1259,65 @@ impl CodeIndexServer {
         let prev_languages = self.active_languages.load_full();
         let changed = (*prev_languages) != new_active_languages;
 
-        self.active_languages
-            .store(Arc::new(new_active_languages));
+        self.active_languages.store(Arc::new(new_active_languages));
         self.extension_tools.store(Arc::new(new_tools));
 
         if changed {
             tracing::info!(
                 "Состав активных языков изменился: {:?} → {:?}. Отправляю tools/list_changed.",
                 prev_languages.iter().collect::<Vec<_>>(),
-                self.active_languages
-                    .load()
-                    .iter()
-                    .collect::<Vec<_>>()
+                self.active_languages.load().iter().collect::<Vec<_>>()
             );
             self.notify_tools_changed_if_peer().await;
+        }
+    }
+
+    /// Проставить local-записям язык из `languages` (алиас → язык) и заново
+    /// привязать процессоры. Remote-записи и записи, чьего алиаса нет в карте,
+    /// остаются как были. Карта подменяется атомарно и только при изменении.
+    pub(crate) fn apply_repo_languages(&self, languages: &BTreeMap<String, String>) {
+        let old = self.repos.load_full();
+        let mut map = (*old).clone();
+        let mut changed = false;
+        for (alias, entry) in map.iter_mut() {
+            if !entry.is_local {
+                continue;
+            }
+            if let Some(lang) = languages.get(alias) {
+                if entry.language.as_deref() != Some(lang.as_str()) {
+                    entry.language = Some(lang.clone());
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            attach_processors(&mut map, self.registry.as_ref().as_ref());
+            self.repos.store(Arc::new(map));
+        }
+    }
+
+    /// Атомарно применить настройки git-слоя к локальным записям.
+    ///
+    /// Записи, которых нет в `configs` (алиас исчез из `[[paths]]`), получают
+    /// выключенное состояние с путём по умолчанию; remote-записи не трогаются
+    /// вовсе — их конфигурация живёт на исполняющей ноде. Карта подменяется
+    /// одним `store` и только если хоть одна запись изменилась.
+    pub fn apply_repo_git_configs(&self, configs: &BTreeMap<String, RepoGitConfig>) {
+        let old = self.repos.load_full();
+        let mut map = (*old).clone();
+        let mut changed = false;
+        for (alias, entry) in map.iter_mut() {
+            if !entry.is_local {
+                continue;
+            }
+            let desired = configs.get(alias).cloned().unwrap_or_default();
+            if entry.git_config != desired {
+                entry.git_config = desired;
+                changed = true;
+            }
+        }
+        if changed {
+            self.repos.store(Arc::new(map));
         }
     }
 
@@ -906,29 +1347,36 @@ impl CodeIndexServer {
     /// Репо с недоступной базой отвечает на ЛЮБОЙ инструмент причиной отказа по
     /// этому пути — остальные репо сервера при этом работают (дефект
     /// 01.10.2026: один сбойный путь в daemon.toml ронял сервер выдачи целиком).
-    pub(crate) fn resolve_repo(&self, alias: &str) -> Result<&RepoEntry, String> {
-        let entry = self.repos.get(alias).ok_or_else(|| {
+    pub(crate) fn resolve_repo(&self, alias: &str) -> Result<RepoEntry, String> {
+        let entry = self.repos.load().get(alias).cloned().ok_or_else(|| {
             tools::format_unavailable(crate::daemon_core::ipc::ToolUnavailable::UnknownRepo {
-                message: format!(
-                    "Неизвестный repo '{}'. Доступные: {:?}. Укажите один из алиасов, переданных в --path alias=dir при запуске сервера.",
-                    alias,
-                    self.repo_aliases()
-                ),
+                message: unknown_repo_message(alias, &self.repo_aliases()),
             })
         })?;
         if let Some(причина) = entry.unavailable.as_ref() {
             return Err(tools::format_unavailable(
                 crate::daemon_core::ipc::ToolUnavailable::Error {
-                    message: format!(
-                        "Репо '{}' сейчас не обслуживается: {}",
-                        alias, причина
-                    ),
+                    message: format!("Репо '{}' сейчас не обслуживается: {}", alias, причина),
                 },
             ));
         }
         Ok(entry)
     }
 }
+
+/// Сообщение `unknown_repo` — одно на все ветки.
+///
+/// `get_stats` разбирает алиас сам, до `resolve_repo`, и своя строка там
+/// расходилась с общей: `health` и `grep_code` объясняли, что список алиасов
+/// снят при старте `serve`, а `get_stats` с чужим алиасом отвечал прежним
+/// текстом (issue #23 — «правка daemon.toml не видна» упиралась именно в него).
+pub(crate) fn unknown_repo_message(alias: &str, aliases: &[String]) -> String {
+    format!("Неизвестный repo '{alias}'. Доступные: {aliases:?}. {REPO_ALIASES_NOTE}")
+}
+
+pub(crate) const REPO_ALIASES_NOTE: &str = "В нефедеративном режиме измените параметры запуска (--path alias=dir) или [[paths]] в конфигурации, переданной через --config, и перезапустите serve. \
+    В федеративном HTTP-режиме для нового локального алиаса добавьте [[paths]] и в daemon.toml (путь), и в serve.toml (алиас и IP). \
+    Если изменения ещё не видны, вызовите POST /reload на HTTP-порту serve. POST /reload на порту демона перечитывает его конфигурацию и не обновляет список алиасов serve.";
 
 // ── Conditional registration helpers ──────────────────────────────────────
 //
@@ -945,7 +1393,7 @@ impl CodeIndexServer {
 /// сборке сервера: tool-слой обращается к процессору по каждому вызову
 /// (декларативные привязки), и искать его в реестре каждый раз незачем.
 /// Для remote-репо и репо без языка поле остаётся `None`.
-fn attach_processors(
+pub(crate) fn attach_processors(
     repos: &mut BTreeMap<String, RepoEntry>,
     registry: Option<&ProcessorRegistry>,
 ) {
@@ -962,11 +1410,120 @@ fn attach_processors(
     }
 }
 
+/// Собрать полный снимок федеративной таблицы. При reload неизменившиеся
+/// локальные записи переиспользуют прежний пул, а для новых путей функция
+/// проверяет корень и при необходимости создаёт только `.code-index/index.db`.
+pub(crate) fn build_federated_repo_map(
+    repos: Vec<FederatedRepo>,
+    registry: Option<&ProcessorRegistry>,
+    local_languages: &BTreeMap<String, String>,
+    pool_cfg: PoolConfig,
+    previous: Option<&BTreeMap<String, RepoEntry>>,
+    create_missing_db: bool,
+) -> anyhow::Result<BTreeMap<String, RepoEntry>> {
+    let mut map = BTreeMap::new();
+    for repo in repos {
+        let alias = repo.alias.clone();
+        let entry = if repo.is_local {
+            let root = repo.root_path.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Локальный репо '{}' (ip={}) без root_path — баг merge.",
+                    alias,
+                    repo.ip
+                )
+            })?;
+            let db_path = repo.db_path.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Локальный репо '{}' (ip={}) без db_path — баг merge.",
+                    alias,
+                    repo.ip
+                )
+            })?;
+            let reused = previous
+                .and_then(|old| old.get(&alias))
+                .filter(|old| old.is_local && old.root_path.as_ref() == Some(&root))
+                .and_then(|old| old.storage.clone());
+            let mut unavailable = None;
+            let storage = match reused {
+                Some(storage) => Some(storage),
+                None => {
+                    if create_missing_db {
+                        if !root.is_dir() {
+                            anyhow::bail!(
+                                "Корень локального репо '{}' не существует или не является каталогом: {}",
+                                alias,
+                                root.display()
+                            );
+                        }
+                        if !db_path.exists() {
+                            std::fs::create_dir_all(db_path.parent().ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "У {} нет родительского каталога",
+                                    db_path.display()
+                                )
+                            })?)?;
+                            let storage = Storage::open_file(&db_path)?;
+                            drop(storage);
+                        }
+                    }
+                    if create_missing_db {
+                        // Перечитка — действие оператора: сбой открытия
+                        // отклоняет её целиком, прежняя таблица остаётся.
+                        Some(StoragePool::open_file_readonly(&db_path, pool_cfg)?)
+                    } else {
+                        // На старте база открывается ПО ПУТИ: недоступный репо
+                        // помечается и отвечает причиной, а остальные
+                        // продолжают работать. Общий отказ сервера из-за
+                        // одного пути (дефект 01.10.2026) делал MCP
+                        // недоступным во всех клиентах, включая исправные репо.
+                        match StoragePool::open_file_readonly(&db_path, pool_cfg) {
+                            Ok(storage) => Some(storage),
+                            Err(e) => {
+                                let причина = format!(
+                                    "База индекса {} не открыта: {:#}",
+                                    db_path.display(),
+                                    e
+                                );
+                                tracing::error!("репо '{}' недоступен: {}", alias, причина);
+                                unavailable = Some(причина);
+                                None
+                            }
+                        }
+                    }
+                }
+            };
+            RepoEntry {
+                root_path: Some(root),
+                storage,
+                ip: repo.ip,
+                port: repo.port,
+                is_local: true,
+                language: local_languages.get(&alias).cloned(),
+                processor: None,
+                unavailable,
+                git_config: repo.git_config,
+            }
+        } else {
+            RepoEntry {
+                root_path: None,
+                storage: None,
+                ip: repo.ip,
+                port: repo.port,
+                is_local: false,
+                language: None,
+                processor: None,
+                unavailable: None,
+                git_config: RepoGitConfig::default(),
+            }
+        };
+        map.insert(alias, entry);
+    }
+    attach_processors(&mut map, registry);
+    Ok(map)
+}
+
 fn collect_active_languages(repos: &BTreeMap<String, RepoEntry>) -> BTreeSet<String> {
-    repos
-        .values()
-        .filter_map(|e| e.language.clone())
-        .collect()
+    repos.values().filter_map(|e| e.language.clone()).collect()
 }
 
 fn collect_extension_tools(
@@ -1008,9 +1565,8 @@ fn mass_rows_to_results(rows: Vec<Result<String, String>>) -> String {
                     if let Some(meta) = o.remove("_meta") {
                         if let Some(files) = meta.get("dependent_files").and_then(|d| d.as_array())
                         {
-                            dependent_files.extend(
-                                files.iter().filter_map(|f| f.as_str().map(String::from)),
-                            );
+                            dependent_files
+                                .extend(files.iter().filter_map(|f| f.as_str().map(String::from)));
                         }
                         if let Some(mt) = meta.get("file_mtimes").and_then(|m| m.as_object()) {
                             for (path, mtime) in mt {
@@ -1046,56 +1602,89 @@ fn mass_rows_to_results(rows: Vec<Result<String, String>>) -> String {
 
 #[tool_router]
 impl CodeIndexServer {
-    #[tool(description = "Нечёткий FTS-поиск функций по СЛОВАМ (bm25, OR между словами, префиксные термы): имя важнее qualified_name/docstring. Принимает и точное имя, и описание из слов ('расчёт цены продажи реализация'). Выдача БЕЗ тел — только локации (имя/путь/строки/сигнатура/обрезанный docstring). Тело конкретной функции — get_function; локации по ТОЧНОМУ имени — find_symbol; regex по коду — grep_code. path_glob — фильтр по пути. При 0 совпадений — hint; на BSL-репо он подсказывает search_terms (поиск процедур по смысловым термам).")]
+    #[tool(
+        description = "Нечёткий FTS-поиск функций по СЛОВАМ (bm25, OR между словами, префиксные термы): имя важнее qualified_name/docstring. Принимает и точное имя, и описание из слов ('расчёт цены продажи реализация'); запрос из одного имени ставит функции с этим именем (без учёта регистра) первыми. Выдача БЕЗ тел — только локации (имя/путь/строки/сигнатура/обрезанный docstring). Тело конкретной функции — get_function; локации по ТОЧНОМУ имени — find_symbol; regex по коду — grep_code. path_glob — фильтр по пути. При 0 совпадений — hint; на BSL-репо он подсказывает search_terms (поиск процедур по смысловым термам)."
+    )]
     async fn search_function(&self, Parameters(p): Parameters<SearchParams>) -> String {
-        let entry = match self.resolve_repo(&p.repo) { Ok(e) => e, Err(j) => return j };
+        let entry = match self.resolve_repo(&p.repo) {
+            Ok(e) => e,
+            Err(j) => return j,
+        };
         if !entry.is_local {
             return crate::federation::dispatcher::dispatch_remote(
-                &self.clients, &entry.ip, entry.port, "search_function", &p,
-            ).await;
+                &self.clients,
+                &entry.ip,
+                entry.port,
+                "search_function",
+                &p,
+            )
+            .await;
         }
-        tools::search_function(entry, p.query, p.limit, p.language, p.path_glob).await
+        tools::search_function(&entry, p.query, p.limit, p.language, p.path_glob).await
     }
 
-    #[tool(description = "Нечёткий FTS-поиск классов/структур по СЛОВАМ (bm25): имя важнее docstring. Выдача БЕЗ тел — только локации (имя/путь/строки/bases). Тело конкретного класса — get_class; локации по ТОЧНОМУ имени — find_symbol. path_glob — фильтр по пути. При 0 совпадений — hint.")]
+    #[tool(
+        description = "Нечёткий FTS-поиск классов/структур по СЛОВАМ (bm25): имя важнее docstring; запрос из одного имени ставит классы с этим именем (без учёта регистра) первыми. Выдача БЕЗ тел — только локации (имя/путь/строки/bases). Тело конкретного класса — get_class; локации по ТОЧНОМУ имени — find_symbol. path_glob — фильтр по пути. При 0 совпадений — hint."
+    )]
     async fn search_class(&self, Parameters(p): Parameters<SearchParams>) -> String {
-        let entry = match self.resolve_repo(&p.repo) { Ok(e) => e, Err(j) => return j };
+        let entry = match self.resolve_repo(&p.repo) {
+            Ok(e) => e,
+            Err(j) => return j,
+        };
         if !entry.is_local {
             return crate::federation::dispatcher::dispatch_remote(
-                &self.clients, &entry.ip, entry.port, "search_class", &p,
-            ).await;
+                &self.clients,
+                &entry.ip,
+                entry.port,
+                "search_class",
+                &p,
+            )
+            .await;
         }
-        tools::search_class(entry, p.query, p.limit, p.language, p.path_glob).await
+        tools::search_class(&entry, p.query, p.limit, p.language, p.path_glob).await
     }
 
-    #[tool(description = "Тело функции по ТОЧНОМУ имени (с исходником). Уникальное имя → одно тело. НЕуникальное (совпадений > порога) → тела опускаются, возвращаются локации + hint: уточните path_glob к нужному файлу. Навигация «где символ» без тел — find_symbol; поиск по словам — search_function. Возвращает JSON-массив FunctionRecord (или облегчённые локации при множестве). МАССОВЫЙ РЕЖИМ ('names'): батчи список ТОЛЬКО когда точно нужны тела ВСЕХ этих функций и результат одной не отменит надобность в остальных (например, правишь их все). Если ОТБИРАЕШЬ, какие из кандидатов релевантны, — НЕ батчи, бери по одному с остановкой по ходу. Сомневаешься — по одному. Ответ на батч — {results:[...]} в порядке запроса.")]
+    #[tool(
+        description = "Тело функции по ТОЧНОМУ имени (с исходником). Уникальное имя → одно тело. НЕуникальное (совпадений > порога) → тела опускаются, возвращаются локации + hint: уточните path_glob к нужному файлу. Навигация «где символ» без тел — find_symbol; поиск по словам — search_function. Возвращает JSON-массив FunctionRecord (или облегчённые локации при множестве). МАССОВЫЙ РЕЖИМ ('names'): батчи список ТОЛЬКО когда точно нужны тела ВСЕХ этих функций и результат одной не отменит надобность в остальных (например, правишь их все). Если ОТБИРАЕШЬ, какие из кандидатов релевантны, — НЕ батчи, бери по одному с остановкой по ходу. Сомневаешься — по одному. Ответ на батч — {results:[...]} в порядке запроса."
+    )]
     async fn get_function(&self, Parameters(p): Parameters<MultiNameParams>) -> String {
-        let entry = match self.resolve_repo(&p.repo) { Ok(e) => e, Err(j) => return j };
+        let p = p.normalize_path_alias();
+        let entry = match self.resolve_repo(&p.repo) {
+            Ok(e) => e,
+            Err(j) => return j,
+        };
         if !entry.is_local {
             return crate::federation::dispatcher::dispatch_remote(
-                &self.clients, &entry.ip, entry.port, "get_function", &p,
-            ).await;
+                &self.clients,
+                &entry.ip,
+                entry.port,
+                "get_function",
+                &p,
+            )
+            .await;
         }
         if let Some(names) = p.names {
             // Массовый режим — конкуррентно: каждый элемент берёт своё соединение
             // из пула и исполняется в spawn_blocking (tools::mass_map). Статус
             // папки проверяется один раз на весь батч.
-            if let Some(json) = tools::check_path_status(entry).await {
+            if let Some(json) = tools::check_path_status_text(&entry).await {
                 return json;
             }
             if names.is_empty() {
                 return serde_json::json!({ "results": [] }).to_string();
             }
             let pool = entry.storage_pool().clone();
+            let root = entry.local_root().to_owned();
             let glob = p.path_glob.clone();
+            let bsl = entry.language.as_deref() == Some("bsl");
             let rows = tools::mass_map(&pool, names, move |st, nm| {
-                tools::get_function_with(st, nm, glob.clone())
+                tools::get_function_with(st, &root, nm, glob.clone(), bsl)
             })
             .await;
             return mass_rows_to_results(rows);
         }
         match p.name {
-            Some(nm) => tools::get_function(entry, nm, p.path_glob).await,
+            Some(nm) => tools::get_function(&entry, nm, p.path_glob).await,
             None => serde_json::json!({
                 "error": "missing parameter: передайте 'name' — точное имя символа (строка)"
             })
@@ -1103,17 +1692,28 @@ impl CodeIndexServer {
         }
     }
 
-    #[tool(description = "Тело класса/структуры по ТОЧНОМУ имени (с исходником). НЕуникальное имя (совпадений > порога) → тела опускаются, локации + hint, уточните path_glob. Навигация без тел — find_symbol; поиск по словам — search_class. Возвращает JSON-массив ClassRecord (или локации при множестве). МАССОВЫЙ РЕЖИМ ('names'): батчи список ТОЛЬКО когда точно нужны тела ВСЕХ этих классов и результат одного не отменит надобность в остальных (например, правишь их все). Если ОТБИРАЕШЬ, какие из кандидатов релевантны, — НЕ батчи, бери по одному с остановкой по ходу. Сомневаешься — по одному. Ответ на батч — {results:[...]} в порядке запроса.")]
+    #[tool(
+        description = "Тело класса/структуры по ТОЧНОМУ имени (с исходником). НЕуникальное имя (совпадений > порога) → тела опускаются, локации + hint, уточните path_glob. Навигация без тел — find_symbol; поиск по словам — search_class. Возвращает JSON-массив ClassRecord (или локации при множестве). МАССОВЫЙ РЕЖИМ ('names'): батчи список ТОЛЬКО когда точно нужны тела ВСЕХ этих классов и результат одного не отменит надобность в остальных (например, правишь их все). Если ОТБИРАЕШЬ, какие из кандидатов релевантны, — НЕ батчи, бери по одному с остановкой по ходу. Сомневаешься — по одному. Ответ на батч — {results:[...]} в порядке запроса."
+    )]
     async fn get_class(&self, Parameters(p): Parameters<MultiNameParams>) -> String {
-        let entry = match self.resolve_repo(&p.repo) { Ok(e) => e, Err(j) => return j };
+        let p = p.normalize_path_alias();
+        let entry = match self.resolve_repo(&p.repo) {
+            Ok(e) => e,
+            Err(j) => return j,
+        };
         if !entry.is_local {
             return crate::federation::dispatcher::dispatch_remote(
-                &self.clients, &entry.ip, entry.port, "get_class", &p,
-            ).await;
+                &self.clients,
+                &entry.ip,
+                entry.port,
+                "get_class",
+                &p,
+            )
+            .await;
         }
         if let Some(names) = p.names {
             // Массовый режим — конкуррентно, зеркало get_function (см. выше).
-            if let Some(json) = tools::check_path_status(entry).await {
+            if let Some(json) = tools::check_path_status_text(&entry).await {
                 return json;
             }
             if names.is_empty() {
@@ -1121,14 +1721,15 @@ impl CodeIndexServer {
             }
             let pool = entry.storage_pool().clone();
             let glob = p.path_glob.clone();
+            let bsl = entry.language.as_deref() == Some("bsl");
             let rows = tools::mass_map(&pool, names, move |st, nm| {
-                tools::get_class_with(st, nm, glob.clone())
+                tools::get_class_with(st, nm, glob.clone(), bsl)
             })
             .await;
             return mass_rows_to_results(rows);
         }
         match p.name {
-            Some(nm) => tools::get_class(entry, nm, p.path_glob).await,
+            Some(nm) => tools::get_class(&entry, nm, p.path_glob).await,
             None => serde_json::json!({
                 "error": "missing parameter: передайте 'name' — точное имя символа (строка)"
             })
@@ -1136,117 +1737,241 @@ impl CodeIndexServer {
         }
     }
 
-    #[tool(description = "Найти вызывателей функции (callers) в указанном репо. Квалифицированное `Модуль.Имя` означает процедуру этого модуля, включая её вызовы без префикса изнутри модуля. limit — cap (default 200); на «горячих» функциях ответ обрезается с {truncated,total,limit}. Возвращает JSON-массив CallRecord.")]
+    #[tool(
+        description = "Найти вызывателей функции (callers) в указанном репо. Квалифицированное `Модуль.Имя` означает процедуру этого модуля, включая её вызовы без префикса изнутри модуля. limit — cap (default 200); на «горячих» функциях ответ обрезается с {truncated,total,limit}. Возвращает JSON-массив CallRecord. Для 1С к вызовам из кода добавляются декларативные привязки (поле kind): обработчик события формы, обработчик команды формы (binding=command), подписка на событие, перехват расширением, обработчик по соглашению об имени — вызова в коде у них нет, процедуру зовёт платформа. path_glob — фильтр по пути файла-ИСТОЧНИКА вызова: на одноимённых методах (`Dispose`, `RunAsync`) вызовы разных классов идут одним списком, и сузить его можно только файлом; тогда же в ответе появляется `ambiguous_name` с перечнем определений этого имени."
+    )]
     async fn get_callers(&self, Parameters(p): Parameters<FunctionNameParams>) -> String {
-        let entry = match self.resolve_repo(&p.repo) { Ok(e) => e, Err(j) => return j };
+        let entry = match self.resolve_repo(&p.repo) {
+            Ok(e) => e,
+            Err(j) => return j,
+        };
         if !entry.is_local {
             return crate::federation::dispatcher::dispatch_remote(
-                &self.clients, &entry.ip, entry.port, "get_callers", &p,
-            ).await;
+                &self.clients,
+                &entry.ip,
+                entry.port,
+                "get_callers",
+                &p,
+            )
+            .await;
         }
-        tools::get_callers(entry, p.function_name, p.language, p.limit).await
+        tools::get_callers(&entry, p.function_name, p.language, p.limit, p.path_glob).await
     }
 
-    #[tool(description = "Что вызывает данная функция (callees) — весь список за ОДИН вызов. Квалифицированное `Модуль.Имя` означает процедуру этого модуля, включая её вызовы без префикса изнутри модуля. В каждой записи уже есть caller, callee, line, path файла с вызовом, а для однозначных имён ещё и callee_path/callee_line — место, где вызываемая процедура ОПРЕДЕЛЕНА. Искать каждое вызываемое имя отдельным find_symbol/get_function НЕ нужно; если callee_path нет, значит имя носят несколько процедур — тогда спрашивай их одним grep_code с перечислением через | , а не по вызову на имя. limit — cap (default 200); при обрезке {truncated,total,limit}. Цепочка до конкретной функции — find_path, дерево на несколько уровней — get_call_tree.")]
+    #[tool(
+        description = "Что вызывает данная функция (callees) — весь список за ОДИН вызов. Квалифицированное `Модуль.Имя` означает процедуру этого модуля, включая её вызовы без префикса изнутри модуля. В каждой записи уже есть caller, callee, line, path файла с вызовом, а для однозначных имён ещё и callee_path/callee_line — место, где вызываемая процедура ОПРЕДЕЛЕНА. Искать каждое вызываемое имя отдельным find_symbol/get_function НЕ нужно; если callee_path нет, значит имя носят несколько процедур — тогда спрашивай их одним grep_code с перечислением через | , а не по вызову на имя. limit — cap (default 200); при обрезке {truncated,total,limit}. Цепочка до конкретной функции — find_path, дерево на несколько уровней — get_call_tree. path_glob — фильтр по пути файла-источника вызова; если имя делят несколько функций, в ответе есть `ambiguous_name` с их определениями."
+    )]
     async fn get_callees(&self, Parameters(p): Parameters<FunctionNameParams>) -> String {
-        let entry = match self.resolve_repo(&p.repo) { Ok(e) => e, Err(j) => return j };
+        let entry = match self.resolve_repo(&p.repo) {
+            Ok(e) => e,
+            Err(j) => return j,
+        };
         if !entry.is_local {
             return crate::federation::dispatcher::dispatch_remote(
-                &self.clients, &entry.ip, entry.port, "get_callees", &p,
-            ).await;
+                &self.clients,
+                &entry.ip,
+                entry.port,
+                "get_callees",
+                &p,
+            )
+            .await;
         }
-        tools::get_callees(entry, p.function_name, p.language, p.limit).await
+        tools::get_callees(&entry, p.function_name, p.language, p.limit, p.path_glob).await
     }
 
-    #[tool(description = "Цепочка вызовов между двумя функциями за ОДИН вызов. Бери его на вопросы вида «есть ли путь от A до B», «как из A попадают в B», «через что A вызывает B»: кратчайший путь по графу ищет сервер. НЕ восстанавливай цепочку вручную — обход через get_callers/get_callees по одному узлу и чтение тел стоит десятки вызовов и даёт тот же ответ. Параметры: from, to — имена функций; max_depth по умолчанию 5, [1..10]. Универсальный, любой язык. Возвращает {from,to,found,path:[{caller,callee,line}]}. Пути нет — ответ различает «дошли до потолка» и «подграф исчерпан». Для 1С есть отдельный find_path_bsl (учитывает вид вызова).")]
+    #[tool(
+        description = "Цепочка вызовов между двумя функциями за ОДИН вызов. Бери его на вопросы вида «есть ли путь от A до B», «как из A попадают в B», «через что A вызывает B»: кратчайший путь по графу ищет сервер. НЕ восстанавливай цепочку вручную — обход через get_callers/get_callees по одному узлу и чтение тел стоит десятки вызовов и даёт тот же ответ. Параметры: from, to — имена функций; max_depth по умолчанию 5, [1..10]. Универсальный, любой язык. Возвращает {from,to,found,path:[{caller,callee,line}]}. Пути нет — ответ различает «дошли до потолка» и «подграф исчерпан». Для 1С есть отдельный find_path_bsl (учитывает вид вызова)."
+    )]
     async fn find_path(&self, Parameters(p): Parameters<FindPathParams>) -> String {
-        let entry = match self.resolve_repo(&p.repo) { Ok(e) => e, Err(j) => return j };
+        let entry = match self.resolve_repo(&p.repo) {
+            Ok(e) => e,
+            Err(j) => return j,
+        };
         if !entry.is_local {
             return crate::federation::dispatcher::dispatch_remote(
-                &self.clients, &entry.ip, entry.port, "find_path", &p,
-            ).await;
+                &self.clients,
+                &entry.ip,
+                entry.port,
+                "find_path",
+                &p,
+            )
+            .await;
         }
-        tools::find_path(entry, p.from, p.to, p.max_depth, p.language).await
+        tools::find_path(&entry, p.from, p.to, p.max_depth, p.language).await
     }
 
-    #[tool(description = "Дерево вызовов на НЕСКОЛЬКО уровней за ОДИН вызов. Бери его на вопросы вида «кто вызывает того, кто вызывает X», «цепочка вызовов вверх/вниз», «дерево вызовов на N уровней»: обход по уровням делает сервер. НЕ собирай такое дерево вручную — перебор узлов через get_callers/get_callees/grep_code/find_symbol стоит десятки лишних вызовов и даёт тот же ответ. Параметры: root — имя функции (квалифицированное `Модуль.Имя` — процедура этого модуля, включая её вызовы без префикса изнутри модуля); direction: callers/up (кто вызывает root — для вопросов «кто выше по цепочке») либо callees/down (что вызывает сам root, по умолчанию); max_depth по умолчанию 3, [1..10]; max_nodes cap (default 200). Универсальный, любой язык. Возвращает {root,direction,edges:[{caller,callee,line,depth}],tree:{name,children}}.")]
-    async fn get_call_tree(&self, Parameters(p): Parameters<CallTreeParams>) -> String {
-        let entry = match self.resolve_repo(&p.repo) { Ok(e) => e, Err(j) => return j };
+    #[tool(
+        description = "Дерево вызовов на НЕСКОЛЬКО уровней за ОДИН вызов. Бери его на вопросы вида «кто вызывает того, кто вызывает X», «цепочка вызовов вверх/вниз», «дерево вызовов на N уровней»: обход по уровням делает сервер. НЕ собирай такое дерево вручную — перебор узлов через get_callers/get_callees/grep_code/find_symbol стоит десятки лишних вызовов и даёт тот же ответ. Параметры: root — имя функции (квалифицированное `Модуль.Имя` — процедура этого модуля, включая её вызовы без префикса изнутри модуля); direction: callers/up (кто вызывает root — для вопросов «кто выше по цепочке») либо callees/down (что вызывает сам root, по умолчанию); max_depth (синоним depth) по умолчанию 3, [1..10]; max_nodes cap (default 200). Для 1С обход ВВЕРХ добавляет платформенные точки входа, которых нет в таблице calls: событие и команда формы, подписка на событие, перехват расширением, обработчик по соглашению об имени. Большой ответ сокращается по размеру: дальние рёбра отбрасываются, поля tree нет, в ответе truncated, edges_total, edges_shown и hint — как сузить запрос. Универсальный, любой язык. Возвращает {root,direction,edges:[{caller,callee,line,depth}],tree:{name,children}}."
+    )]
+    async fn get_call_tree(&self, Parameters(mut p): Parameters<CallTreeParams>) -> String {
+        let entry = match self.resolve_repo(&p.repo) {
+            Ok(e) => e,
+            Err(j) => return j,
+        };
+        // `depth` — алиас `max_depth` (см. CallTreeParams). Сводим ДО пересылки:
+        // узел на прежней сборке алиаса не знает и обошёл бы дерево на дефолте.
+        let max_depth = p.max_depth.or(p.depth);
+        p.max_depth = max_depth;
+        p.depth = None;
         if !entry.is_local {
             return crate::federation::dispatcher::dispatch_remote(
-                &self.clients, &entry.ip, entry.port, "get_call_tree", &p,
-            ).await;
+                &self.clients,
+                &entry.ip,
+                entry.port,
+                "get_call_tree",
+                &p,
+            )
+            .await;
         }
-        tools::get_call_tree(entry, p.root, p.direction, p.max_depth, p.max_nodes, p.language).await
+        let repo = p.repo;
+        let options = tools::CallTreeOptions {
+            root: p.root,
+            direction: p.direction,
+            max_depth,
+            max_nodes: p.max_nodes,
+            language: p.language,
+            max_response_bytes: p.max_response_bytes,
+        };
+        tools::get_call_tree(&entry, options, &repo).await
     }
 
-    #[tool(description = "Навигация: ГДЕ определён символ по ТОЧНОМУ имени — локации функций/классов/переменных/импортов БЕЗ тел (как search_*). Тело конкретного — get_function/get_class. Возвращает {functions, classes, variables, imports} (облегчённые: имя/путь/строки/сигнатура). Голым именем зови ТОЛЬКО для уникального имени: если имя — стандартный обработчик объекта/набора записей или просто распространённое, вернутся сотни локаций (truncated) — для таких сразу задавай path_glob (фильтр по пути).")]
+    #[tool(
+        description = "Навигация: ГДЕ определён символ по ТОЧНОМУ имени — локации функций/классов/переменных/импортов БЕЗ тел (как search_*). Тело конкретного — get_function/get_class. Возвращает {functions, classes, variables, imports} (облегчённые: имя/путь/строки/сигнатура). Голым именем зови ТОЛЬКО для уникального имени: если имя — стандартный обработчик объекта/набора записей или просто распространённое, вернутся сотни локаций (truncated) — для таких сразу задавай path_glob (фильтр по пути)."
+    )]
     async fn find_symbol(&self, Parameters(p): Parameters<NameParams>) -> String {
-        let entry = match self.resolve_repo(&p.repo) { Ok(e) => e, Err(j) => return j };
+        let p = p.normalize_path_alias();
+        let entry = match self.resolve_repo(&p.repo) {
+            Ok(e) => e,
+            Err(j) => return j,
+        };
         if !entry.is_local {
             return crate::federation::dispatcher::dispatch_remote(
-                &self.clients, &entry.ip, entry.port, "find_symbol", &p,
-            ).await;
+                &self.clients,
+                &entry.ip,
+                entry.port,
+                "find_symbol",
+                &p,
+            )
+            .await;
         }
-        tools::find_symbol(entry, p.name, p.language, p.path_glob).await
+        tools::find_symbol(&entry, p.name, p.language, p.path_glob).await
     }
 
-    #[tool(description = "Импорты файла (file_id) или модуля (module) в указанном репо. limit — cap (default 200); при обрезке {truncated,total,limit}. Возвращает JSON-массив ImportRecord.")]
+    #[tool(
+        description = "Импорты файла (file_id) или модуля (module) в указанном репо. limit — cap (default 200); при обрезке {truncated,total,limit}. Возвращает JSON-массив ImportRecord."
+    )]
     async fn get_imports(&self, Parameters(p): Parameters<ImportParams>) -> String {
-        let entry = match self.resolve_repo(&p.repo) { Ok(e) => e, Err(j) => return j };
+        let entry = match self.resolve_repo(&p.repo) {
+            Ok(e) => e,
+            Err(j) => return j,
+        };
         if !entry.is_local {
             return crate::federation::dispatcher::dispatch_remote(
-                &self.clients, &entry.ip, entry.port, "get_imports", &p,
-            ).await;
+                &self.clients,
+                &entry.ip,
+                entry.port,
+                "get_imports",
+                &p,
+            )
+            .await;
         }
-        tools::get_imports(entry, p.file_id, p.module, p.language, p.limit).await
+        tools::get_imports(&entry, p.file_id, p.module, p.language, p.limit).await
     }
 
-    #[tool(description = "Карта/оглавление файла БЕЗ тел функций/классов (безопасно на больших модулях): имена, сигнатуры (args/return_type), диапазоны строк, обрезанные docstring, импорты, переменные + functions_total/classes_total. Тело конкретной функции — get_function(name) или read_file(line_start,line_end). Возвращает JSON-объект.")]
+    #[tool(
+        description = "Карта/оглавление файла БЕЗ тел функций/классов (безопасно на больших модулях): имена, сигнатуры (args/return_type), диапазоны строк, обрезанные docstring, импорты, переменные + functions_total/classes_total. Тело конкретной функции — get_function(name) или read_file(line_start,line_end). Возвращает JSON-объект."
+    )]
     async fn get_file_summary(&self, Parameters(p): Parameters<FilePathParams>) -> String {
-        let entry = match self.resolve_repo(&p.repo) { Ok(e) => e, Err(j) => return j };
+        let entry = match self.resolve_repo(&p.repo) {
+            Ok(e) => e,
+            Err(j) => return j,
+        };
         if !entry.is_local {
             return crate::federation::dispatcher::dispatch_remote(
-                &self.clients, &entry.ip, entry.port, "get_file_summary", &p,
-            ).await;
+                &self.clients,
+                &entry.ip,
+                entry.port,
+                "get_file_summary",
+                &p,
+            )
+            .await;
         }
-        tools::get_file_summary(entry, p.path).await
+        tools::get_file_summary(&entry, p.path).await
     }
 
-    #[tool(description = "Статистика индекса. Если repo указан — для одного репо, иначе — массив по всем подключённым репо.")]
+    #[tool(
+        description = "Статистика индекса. Если repo указан — для одного репо, иначе — массив по всем подключённым репо."
+    )]
     async fn get_stats(&self, Parameters(p): Parameters<StatsParams>) -> String {
         // Если запрос адресован конкретному remote-репо — форвардим как обычно.
         if let Some(ref alias) = p.repo {
-            if let Some(entry) = self.repos.get(alias) {
-                if !entry.is_local {
-                    return crate::federation::dispatcher::dispatch_remote(
-                        &self.clients, &entry.ip, entry.port, "get_stats", &p,
-                    ).await;
-                }
+            let entry = self.repos.load().get(alias).cloned();
+            let Some(entry) = entry else {
+                return tools::format_unavailable(
+                    crate::daemon_core::ipc::ToolUnavailable::UnknownRepo {
+                        message: unknown_repo_message(alias, &self.repo_aliases()),
+                    },
+                );
+            };
+            if !entry.is_local {
+                return crate::federation::dispatcher::dispatch_remote(
+                    &self.clients,
+                    &entry.ip,
+                    entry.port,
+                    "get_stats",
+                    &p,
+                )
+                .await;
             }
+            return tools::stats_for_entry(self, alias, &entry).await;
         }
         // Без repo — fan-out по всем (включая удалённые) реализуется в этапе 5.
         tools::get_stats(self, p.repo).await
     }
 
-    #[tool(description = "FTS поиск по текстовым файлам (md, txt, yaml, toml) в указанном репо. path_glob — опциональный фильтр по пути. Возвращает JSON-массив [{path, snippet}].")]
+    #[tool(
+        description = "FTS поиск по текстовым файлам (md, txt, yaml, toml) в указанном репо. path_glob — опциональный фильтр по пути. Возвращает JSON-массив [{path, snippet}]."
+    )]
     async fn search_text(&self, Parameters(p): Parameters<SearchParams>) -> String {
-        let entry = match self.resolve_repo(&p.repo) { Ok(e) => e, Err(j) => return j };
+        let entry = match self.resolve_repo(&p.repo) {
+            Ok(e) => e,
+            Err(j) => return j,
+        };
         if !entry.is_local {
             return crate::federation::dispatcher::dispatch_remote(
-                &self.clients, &entry.ip, entry.port, "search_text", &p,
-            ).await;
+                &self.clients,
+                &entry.ip,
+                entry.port,
+                "search_text",
+                &p,
+            )
+            .await;
         }
-        tools::search_text(entry, p.query, p.limit, p.language, p.path_glob).await
+        tools::search_text(&entry, p.query, p.limit, p.language, p.path_glob).await
     }
 
-    #[tool(description = "Поиск ТОЛЬКО в телах функций и классов (module-level код — объявления Перем, таблицы инициализации/маршрутизации, константы и строковые литералы ВНЕ процедур — НЕ виден; для поиска по всему файлу бери grep_code). Плюс grep_body в том, что показывает, в какой ИМЕННО функции/классе найден паттерн. pattern — буквальная подстрока без учёта регистра (кириллица тоже; `%` и `_` — обычные символы), regex — регулярное выражение; query — алиас regex. path_glob — фильтр по пути (SQL pushdown; альтернативы `{a,b}` поддерживаются). context_lines — N строк до/после совпадения. limit — число находок (default 30); при обрезке truncated=true. Возвращает {files: {\"<path>\": [\"<name> (<kind>) L<start>-<end>: <строки>(+N)\", …]}, shown, limit, truncated} — по одной строке-локатору на функцию/класс; контекст (context_lines>0) дописан строками \"N: текст\".")]
-    async fn grep_body(&self, Parameters(p): Parameters<GrepBodyParams>) -> String {
-        let entry = match self.resolve_repo(&p.repo) { Ok(e) => e, Err(j) => return j };
+    #[tool(
+        description = "Поиск ТОЛЬКО в телах функций и классов (module-level код — объявления Перем, таблицы инициализации/маршрутизации, константы и строковые литералы ВНЕ процедур — НЕ виден; для поиска по всему файлу бери grep_code). Плюс grep_body в том, что показывает, в какой ИМЕННО функции/классе найден паттерн. pattern — буквальная подстрока без учёта регистра (кириллица тоже; `%` и `_` — обычные символы), regex — регулярное выражение; query — алиас regex. path_glob (синоним glob=) — фильтр по пути (SQL pushdown; альтернативы `{a,b}` поддерживаются). context_lines — N строк до/после совпадения. limit — число находок (default 30); при обрезке truncated=true. Возвращает {files: {\"<path>\": [\"<name> (<kind>) L<start>-<end>: <строки>(+N)\", …]}, shown, limit, truncated} — по одной строке-локатору на функцию/класс; контекст (context_lines>0) дописан строками \"N: текст\"."
+    )]
+    async fn grep_body(&self, Parameters(mut p): Parameters<GrepBodyParams>) -> String {
+        let entry = match self.resolve_repo(&p.repo) {
+            Ok(e) => e,
+            Err(j) => return j,
+        };
+        // `glob` — алиас `path_glob` (issue #22): сводим ДО пересылки, узел на
+        // прежней сборке алиаса не знает и вернул бы выдачу без отбора.
+        let path_glob = path_glob_from_params(p.path_glob.clone(), p.glob.clone());
+        p.path_glob = path_glob.clone();
+        p.glob = None;
         if !entry.is_local {
             return crate::federation::dispatcher::dispatch_remote(
-                &self.clients, &entry.ip, entry.port, "grep_body", &p,
-            ).await;
+                &self.clients,
+                &entry.ip,
+                entry.port,
+                "grep_body",
+                &p,
+            )
+            .await;
         }
         // `query` — алиас для `regex` (частая путаница моделей).
         let regex = p.regex.clone().or_else(|| p.query.clone());
@@ -1254,47 +1979,98 @@ impl CodeIndexServer {
             return "{\"error\": \"grep_body: укажите pattern= (подстрока) или regex= (regexp). Для кода вне тел функций — grep_code(regex=…); по xml/md/yaml — grep_text(regex=…).\"}".to_string();
         }
         tools::grep_body(
-            entry, p.pattern, regex, p.language, p.limit, p.path_glob, p.context_lines,
+            &entry,
+            p.pattern,
+            regex,
+            p.language,
+            p.limit,
+            path_glob,
+            p.context_lines,
         )
         .await
     }
 
-    #[tool(description = "Метаданные файла из индекса: existence, размер, mtime, lines_total, language, category. Чистая выборка из таблицы files (быстро). ОБЯЗАТЕЛЬНЫ оба параметра: repo (алиас репозитория, список — get_stats) и path.")]
+    #[tool(
+        description = "Метаданные файла из индекса: existence, размер, mtime, lines_total, language, category. Чистая выборка из таблицы files (быстро). ОБЯЗАТЕЛЬНЫ оба параметра: repo (алиас репозитория, список — get_stats) и path."
+    )]
     async fn stat_file(&self, Parameters(p): Parameters<StatFileParams>) -> String {
-        let entry = match self.resolve_repo(&p.repo) { Ok(e) => e, Err(j) => return j };
+        let entry = match self.resolve_repo(&p.repo) {
+            Ok(e) => e,
+            Err(j) => return j,
+        };
         if !entry.is_local {
             return crate::federation::dispatcher::dispatch_remote(
-                &self.clients, &entry.ip, entry.port, "stat_file", &p,
-            ).await;
+                &self.clients,
+                &entry.ip,
+                entry.port,
+                "stat_file",
+                &p,
+            )
+            .await;
         }
-        tools::stat_file(entry, p.path).await
+        tools::stat_file(&entry, p.path).await
     }
 
-    #[tool(description = "Список файлов в индексе с фильтрами. pattern — glob по пути (`**/*.py`; альтернативы `{a,b}`: `**/*.{rs,toml}`), path_prefix — префикс (`src/auth/`), language — язык. Возвращает JSON-массив строк \"<path> | <lang> | <N> lines | <size>\" (mtime — в _meta.file_mtimes). limit — максимум файлов в ответе (default 500); если подходящих файлов больше, ответ несёт {truncated, total, shown, limit}, где total — сколько их всего.")]
+    #[tool(
+        description = "Список файлов в индексе с фильтрами. pattern — glob по пути (`**/*.py`; альтернативы `{a,b}`: `**/*.{rs,toml}`), path_prefix — префикс (`src/auth/`), language — язык. Возвращает JSON-массив строк \"<path> | <lang> | <N> lines | <size>\" (mtime — в _meta.file_mtimes). limit — максимум файлов в ответе (default 500); если подходящих файлов больше, ответ несёт {truncated, total, shown, limit}, где total — сколько их всего."
+    )]
     async fn list_files(&self, Parameters(p): Parameters<ListFilesParams>) -> String {
-        let entry = match self.resolve_repo(&p.repo) { Ok(e) => e, Err(j) => return j };
+        let p = p.normalize_pattern_alias();
+        let entry = match self.resolve_repo(&p.repo) {
+            Ok(e) => e,
+            Err(j) => return j,
+        };
         if !entry.is_local {
             return crate::federation::dispatcher::dispatch_remote(
-                &self.clients, &entry.ip, entry.port, "list_files", &p,
-            ).await;
+                &self.clients,
+                &entry.ip,
+                entry.port,
+                "list_files",
+                &p,
+            )
+            .await;
         }
-        tools::list_files(entry, p.pattern, p.path_prefix, p.language, p.limit).await
+        tools::list_files(&entry, p.pattern, p.path_prefix, p.language, p.limit).await
     }
 
-    #[tool(description = "Прочитать содержимое файла из индекса. ОБЯЗАТЕЛЬНЫ оба параметра: repo (алиас репозитория, список — get_stats) и path. Отдаёт реальный content и для text-файлов (yaml/md/json/toml/xml/sh и др.), и для code-файлов (zstd-decode из file_contents, Phase 2 v0.8.0+); поле category в ответе — \"text\" или \"code\". Oversize code-файлы (> max_code_file_size_bytes) возвращают oversize=true и пустой content (их читать через get_function/grep_body/grep_code). line_start/line_end — 1-based, inclusive. Soft-cap 5000 строк / 500 КБ (truncated=true при обрезке), hard-cap 2 МБ.")]
-    async fn read_file(&self, Parameters(p): Parameters<ReadFileParams>) -> String {
-        let entry = match self.resolve_repo(&p.repo) { Ok(e) => e, Err(j) => return j };
+    #[tool(
+        description = "Прочитать содержимое файла из индекса. ОБЯЗАТЕЛЬНЫ оба параметра: repo (алиас репозитория, список — get_stats) и path. Отдаёт реальный content и для text-файлов (yaml/md/json/toml/xml/sh и др.), и для code-файлов (zstd-decode из file_contents, Phase 2 v0.8.0+); поле category в ответе — \"text\" или \"code\". Oversize code-файлы (> max_code_file_size_bytes) возвращают oversize=true и пустой content (их читать через get_function/grep_body/grep_code). line_start/line_end (синонимы start_line/end_line) — 1-based, inclusive. Soft-cap 5000 строк / 500 КБ (truncated=true при обрезке), hard-cap 2 МБ."
+    )]
+    async fn read_file(&self, Parameters(mut p): Parameters<ReadFileParams>) -> String {
+        let entry = match self.resolve_repo(&p.repo) {
+            Ok(e) => e,
+            Err(j) => return j,
+        };
+        // Ключи диапазона сводим ДО пересылки: узел может быть на сборке, где
+        // алиасов `start_line`/`end_line` ещё нет, и при разборе они бы
+        // потерялись — вместо строк 1-5 пришёл бы файл целиком (issue #22).
+        let (line_start, line_end) =
+            read_range_from_params(p.line_start, p.line_end, p.start_line, p.end_line);
+        p.line_start = line_start;
+        p.line_end = line_end;
+        p.start_line = None;
+        p.end_line = None;
         if !entry.is_local {
             return crate::federation::dispatcher::dispatch_remote(
-                &self.clients, &entry.ip, entry.port, "read_file", &p,
-            ).await;
+                &self.clients,
+                &entry.ip,
+                entry.port,
+                "read_file",
+                &p,
+            )
+            .await;
         }
-        tools::read_file(entry, p.path, p.line_start, p.line_end).await
+        tools::read_file(&entry, p.path, line_start, line_end).await
     }
 
-    #[tool(description = "Regex-поиск по содержимому text-файлов (параметр regex=, синоним query=; pattern= — буквальная подстрока без учёта регистра, как в grep_body). path_glob ИЛИ language обязательно желателен (full-scan по всем text-файлам — дорого); альтернативы `{a,b}` в path_glob поддерживаются. Объектные XML 1С (Catalogs/X.xml, документы, регистры, подсистемы) здесь НЕ лежат — они разобраны как код с language=xml_1c (grep_code); здесь Configuration.xml, Form.xml, Rights.xml, md, json, yaml. scope=\"all\" — обе категории одним вызовом, в ответе by_category и truncated_by_category. context_lines — N строк до/после. limit — число находок (default 30 при full-scan); при обрезке truncated=true. Возвращает {files: {\"<path>\": [\"N: content\", …]}, shown, limit, truncated} — строки \"номер: содержимое\"; контекст (context_lines>0) влит в тот же массив, отсортирован по номеру строки.")]
+    #[tool(
+        description = "Regex-поиск по содержимому text-файлов (параметр regex=, синоним query=; pattern= — буквальная подстрока без учёта регистра, как в grep_body); приоритет непустых критериев regex → query → pattern, конфликт виден в search_param_conflict. path_glob (синоним glob=) ИЛИ language обязательно желателен (full-scan по всем text-файлам — дорого); альтернативы `{a,b}` в path_glob поддерживаются. Объектные XML 1С (Catalogs/X.xml, документы, регистры, подсистемы) здесь НЕ лежат — они разобраны как код с language=xml_1c (grep_code); здесь Configuration.xml, Form.xml, Rights.xml, md, json, yaml. scope=\"all\" — обе категории одним вызовом, в ответе by_category и truncated_by_category. context_lines — N строк до/после. limit — число находок (default 30 при full-scan); при обрезке truncated=true. Возвращает {files: {\"<path>\": [\"N: content\", …]}, shown, limit, truncated} — строки \"номер: содержимое\"; контекст (context_lines>0) влит в тот же массив, отсортирован по номеру строки."
+    )]
     async fn grep_text(&self, Parameters(p): Parameters<GrepTextParams>) -> String {
-        let entry = match self.resolve_repo(&p.repo) { Ok(e) => e, Err(j) => return j };
+        let entry = match self.resolve_repo(&p.repo) {
+            Ok(e) => e,
+            Err(j) => return j,
+        };
         // `query` — алиас для `regex`, `pattern` — буквальная подстрока
         // (частая путаница моделей: имя переносится от grep_body/list_files).
         let regex = match grep_regex_from_params(p.regex.clone(), p.query.clone(), p.pattern.clone()) {
@@ -1305,32 +2081,78 @@ impl CodeIndexServer {
             Ok(s) => s,
             Err(j) => return j,
         };
+        // `glob` — алиас `path_glob` (issue #22): ключ отбрасывался молча, и
+        // выдача без отбора выглядела исправной.
+        let path_glob = path_glob_from_params(p.path_glob.clone(), p.glob.clone());
         if !entry.is_local {
             // Ключи сводим ДО пересылки: узел может быть на прежней сборке, где
             // полей `pattern` и `scope` ещё нет, и при разборе они бы потерялись.
             // scope=all для удалённого репо — два обычных вызова и слияние здесь.
-            return self.dispatch_grep_remote(entry, scope, GrepCodeParams {
-                repo: p.repo.clone(),
-                regex: Some(regex),
-                query: None,
-                pattern: None,
-                path_glob: p.path_glob.clone(),
-                language: p.language.clone(),
-                limit: p.limit,
-                context_lines: p.context_lines,
-                scope: None,
-            }).await;
+            return self
+                .dispatch_grep_remote(
+                    &entry,
+                    scope,
+                    GrepCodeParams {
+                        repo: p.repo.clone(),
+                        regex: Some(regex),
+                        query: None,
+                        pattern: None,
+                        path_glob,
+                        glob: None,
+                        language: p.language.clone(),
+                        limit: p.limit,
+                        context_lines: p.context_lines,
+                        scope: None,
+                    },
+                )
+                .await;
         }
         match scope {
-            "all" => tools::grep_all(entry, regex, p.path_glob, p.language, p.limit, p.context_lines).await,
-            "code" => tools::grep_code(entry, regex, p.path_glob, p.language, p.limit, p.context_lines).await,
-            _ => tools::grep_text(entry, regex, p.path_glob, p.language, p.limit, p.context_lines).await,
+            "all" => {
+                tools::grep_all(
+                    &entry,
+                    regex,
+                    path_glob,
+                    p.language,
+                    p.limit,
+                    p.context_lines,
+                )
+                .await
+            }
+            "code" => {
+                tools::grep_code(
+                    &entry,
+                    regex,
+                    path_glob,
+                    p.language,
+                    p.limit,
+                    p.context_lines,
+                    None,
+                )
+                .await
+            }
+            _ => {
+                tools::grep_text(
+                    &entry,
+                    regex,
+                    path_glob,
+                    p.language,
+                    p.limit,
+                    p.context_lines,
+                )
+                .await
+            }
         }
     }
 
-    #[tool(description = "Regex-поиск по ПОЛНОМУ тексту code-файлов (Phase 2, v0.8.0; параметр regex=, синоним query=; pattern= — буквальная подстрока без учёта регистра, как в grep_body): ищет по ВСЕМУ файлу — и module-level (объявления Перем, таблицы маршрутизации/инициализации, константы, строковые литералы, комментарии, импорты), И внутри тел функций/классов. Это НАДмножество grep_body по покрытию текста. Для поиска ВСЕХ вхождений имени/строки где угодно в файле (например имя веб-сервиса в таблице маршрутизации + его же использование в теле) — бери grep_code, НЕ grep_body (тот видит только тела и пропустит module-level). grep_body — когда нужно узнать, в какой ИМЕННО функции/процедуре встречается паттерн. Источник — таблица file_contents (zstd). path_glob ИЛИ language обязательно желателен (full-scan дорогой из-за zstd-decode каждого файла); альтернативы `{a,b}` в path_glob поддерживаются. Объектные XML выгрузки 1С (Catalogs/X.xml, документы, регистры, подсистемы) хранятся ЗДЕСЬ как код с language=\"xml_1c\"; Configuration.xml, Form.xml, Rights.xml — категория text (grep_text). Нужно всё сразу («где в выгрузке встречается имя») — scope=\"all\": обе категории одним вызовом, в ответе by_category и truncated_by_category; language при этом сужает только код. Файлы oversize=true пропускаются. limit — число совпадений (default 30); при обрезке truncated=true (дошлите больший limit). Возвращает {files: {\"<path>\": [\"N: content\", …]}, shown, limit, truncated} — строки \"номер: содержимое\"; контекст (context_lines>0) влит в тот же массив, отсортирован по номеру строки.")]
+    #[tool(
+        description = "Regex-поиск по ПОЛНОМУ тексту code-файлов (Phase 2, v0.8.0; параметр regex=, синоним query=; pattern= — буквальная подстрока без учёта регистра, как в grep_body); приоритет непустых критериев regex → query → pattern, конфликт виден в search_param_conflict: ищет по ВСЕМУ файлу — и module-level (объявления Перем, таблицы маршрутизации/инициализации, константы, строковые литералы, комментарии, импорты), И внутри тел функций/классов. Это НАДмножество grep_body по покрытию текста. Для поиска ВСЕХ вхождений имени/строки где угодно в файле (например имя веб-сервиса в таблице маршрутизации + его же использование в теле) — бери grep_code, НЕ grep_body (тот видит только тела и пропустит module-level). grep_body — когда нужно узнать, в какой ИМЕННО функции/процедуре встречается паттерн. Источник — таблица file_contents (zstd). path_glob (синоним glob=) ИЛИ language обязательно желателен (full-scan дорогой из-за zstd-decode каждого файла); альтернативы `{a,b}` в path_glob поддерживаются. Объектные XML выгрузки 1С (Catalogs/X.xml, документы, регистры, подсистемы) хранятся ЗДЕСЬ как код с language=\"xml_1c\"; Configuration.xml, Form.xml, Rights.xml — категория text (grep_text). Нужно всё сразу («где в выгрузке встречается имя») — scope=\"all\": обе категории одним вызовом, в ответе by_category и truncated_by_category; language при этом сужает только код. Файлы oversize=true пропускаются. limit — число совпадений (default 30); при обрезке truncated=true (дошлите больший limit). Возвращает {files: {\"<path>\": [\"N: content\", …]}, shown, limit, truncated} — строки \"номер: содержимое\"; контекст (context_lines>0) влит в тот же массив, отсортирован по номеру строки."
+    )]
     async fn grep_code(&self, Parameters(mut p): Parameters<GrepCodeParams>) -> String {
-        let entry = match self.resolve_repo(&p.repo) { Ok(e) => e, Err(j) => return j };
+        let entry = match self.resolve_repo(&p.repo) {
+            Ok(e) => e,
+            Err(j) => return j,
+        };
         // `query` — алиас для `regex`, `pattern` — буквальная подстрока
         // (частая путаница моделей: имя переносится от grep_body/list_files).
         let regex = match grep_regex_from_params(p.regex.clone(), p.query.clone(), p.pattern.clone()) {
@@ -1341,6 +2163,13 @@ impl CodeIndexServer {
             Ok(s) => s,
             Err(j) => return j,
         };
+        // `glob` — алиас `path_glob` (issue #22): ключ отбрасывался молча, и
+        // выдача без отбора выглядела исправной.
+        let path_glob = path_glob_from_params(p.path_glob.clone(), p.glob.clone());
+        // Подсказку про `pattern=` считаем ДО любых веток: при пересылке на
+        // удалённый узел ключ `pattern` сводится в `regex`, и тамошняя сторона
+        // восстановить причину уже не может (issue #23).
+        let pattern_hint = grep_pattern_meta_hint(&p);
         if !entry.is_local {
             // Ключи сводим ДО пересылки: узел может быть на прежней сборке, где
             // полей `pattern` и `scope` ещё нет, и при разборе они бы потерялись.
@@ -1348,13 +2177,49 @@ impl CodeIndexServer {
             p.regex = Some(regex);
             p.query = None;
             p.pattern = None;
+            p.path_glob = path_glob.clone();
+            p.glob = None;
             p.scope = None;
-            return self.dispatch_grep_remote(entry, scope, p).await;
+            let body = self.dispatch_grep_remote(&entry, scope, p).await;
+            // Пустую выдачу удалённого узла дополняем подсказкой здесь: у него
+            // нет исходного ключа поиска, а значит и причины пустоты.
+            return inject_empty_grep_hint(body, pattern_hint);
         }
         match scope {
-            "all" => tools::grep_all(entry, regex, p.path_glob, p.language, p.limit, p.context_lines).await,
-            "text" => tools::grep_text(entry, regex, p.path_glob, p.language, p.limit, p.context_lines).await,
-            _ => tools::grep_code(entry, regex, p.path_glob, p.language, p.limit, p.context_lines).await,
+            "all" => {
+                tools::grep_all(
+                    &entry,
+                    regex,
+                    path_glob,
+                    p.language,
+                    p.limit,
+                    p.context_lines,
+                )
+                .await
+            }
+            "text" => {
+                tools::grep_text(
+                    &entry,
+                    regex,
+                    path_glob,
+                    p.language,
+                    p.limit,
+                    p.context_lines,
+                )
+                .await
+            }
+            _ => {
+                tools::grep_code(
+                    &entry,
+                    regex,
+                    path_glob,
+                    p.language,
+                    p.limit,
+                    p.context_lines,
+                    pattern_hint,
+                )
+                .await
+            }
         }
     }
 
@@ -1362,12 +2227,22 @@ impl CodeIndexServer {
     /// форвард на одноимённый инструмент; `all` — оба форварда и слияние ответов
     /// локально (`merge_grep_payloads`), чтобы ноды прежних сборок без `scope`
     /// продолжали работать. Параметры уже сведены к `regex` (см. вызывающие).
-    async fn dispatch_grep_remote(&self, entry: &RepoEntry, scope: &str, p: GrepCodeParams) -> String {
+    async fn dispatch_grep_remote(
+        &self,
+        entry: &RepoEntry,
+        scope: &str,
+        p: GrepCodeParams,
+    ) -> String {
         match scope {
             "all" => {
                 let code = crate::federation::dispatcher::dispatch_remote(
-                    &self.clients, &entry.ip, entry.port, "grep_code", &p,
-                ).await;
+                    &self.clients,
+                    &entry.ip,
+                    entry.port,
+                    "grep_code",
+                    &p,
+                )
+                .await;
                 // language сужает только код: у text-файлов языка в смысле парсера нет.
                 let text_params = GrepCodeParams {
                     repo: p.repo.clone(),
@@ -1375,28 +2250,158 @@ impl CodeIndexServer {
                     query: None,
                     pattern: None,
                     path_glob: p.path_glob.clone(),
+                    glob: None,
                     language: None,
                     limit: p.limit,
                     context_lines: p.context_lines,
                     scope: None,
                 };
                 let text = crate::federation::dispatcher::dispatch_remote(
-                    &self.clients, &entry.ip, entry.port, "grep_text", &text_params,
-                ).await;
+                    &self.clients,
+                    &entry.ip,
+                    entry.port,
+                    "grep_text",
+                    &text_params,
+                )
+                .await;
                 tools::merge_grep_payloads(&code, &text)
             }
-            "text" => crate::federation::dispatcher::dispatch_remote(
-                &self.clients, &entry.ip, entry.port, "grep_text", &p,
-            ).await,
-            _ => crate::federation::dispatcher::dispatch_remote(
-                &self.clients, &entry.ip, entry.port, "grep_code", &p,
-            ).await,
+            "text" => {
+                crate::federation::dispatcher::dispatch_remote(
+                    &self.clients,
+                    &entry.ip,
+                    entry.port,
+                    "grep_text",
+                    &p,
+                )
+                .await
+            }
+            _ => {
+                crate::federation::dispatcher::dispatch_remote(
+                    &self.clients,
+                    &entry.ip,
+                    entry.port,
+                    "grep_code",
+                    &p,
+                )
+                .await
+            }
         }
     }
 
-    #[tool(description = "Проверка живости MCP-сервера и демона индексации по всем подключённым репо. Возвращает JSON.")]
-    async fn health(&self) -> String {
-        tools::health(self).await
+    #[tool(
+        description = "История git-коммитов репозитория. ОБЯЗАТЕЛЕН repo (git-слой включается git = true в daemon.toml). rev — хеш/ветка/тег/локальная дата (YYYY-MM-DD, YYYY-MM-DD HH:MM, YYYY-MM-DDTHH:MM), по умолчанию HEAD; tz — смещение для дат (`+03:00` или `UTC`), по умолчанию локальный пояс. path — буквальный путь от корня индекса. limit — максимум коммитов (default 20), total считается по всей подходящей истории. Возвращает {rev: {input,resolved_hash,hash,date,subject,resolved_as,timezone,resolved_at}, commits:[{hash,short,date,author,subject}], shown,total,limit,truncated,hint?}."
+    )]
+    async fn git_log(&self, Parameters(p): Parameters<GitLogParams>) -> String {
+        let entry = match self.resolve_repo(&p.repo) {
+            Ok(e) => e,
+            Err(j) => return j,
+        };
+        if !entry.is_local {
+            return crate::federation::dispatcher::dispatch_remote(
+                &self.clients,
+                &entry.ip,
+                entry.port,
+                "git_log",
+                &p,
+            )
+            .await;
+        }
+        git_tools::git_log(&entry, p).await
+    }
+
+    #[tool(
+        description = "Изменённые git-файлы между двумя снимками (from/to — ревизия или локальная дата; to по умолчанию HEAD, без from диапазон пуст; tz — смещение для дат, по умолчанию локальный пояс). path_glob — glob по индексному пути. limit — максимум файлов (default 200). Возвращает статусы (A/M/D/R/C, T считается M), insertions/deletions (бинарные — 0 и binary=true), old_path для переименований, files_changed и суммы после фильтра до обрезки, empty_range для совпавших хешей, truncated и hint при обрезке."
+    )]
+    async fn git_changed_files(&self, Parameters(p): Parameters<GitChangedFilesParams>) -> String {
+        let entry = match self.resolve_repo(&p.repo) {
+            Ok(e) => e,
+            Err(j) => return j,
+        };
+        if !entry.is_local {
+            return crate::federation::dispatcher::dispatch_remote(
+                &self.clients,
+                &entry.ip,
+                entry.port,
+                "git_changed_files",
+                &p,
+            )
+            .await;
+        }
+        git_tools::git_changed_files(&entry, p).await
+    }
+
+    #[tool(
+        description = "Изменения git, сгруппированные по объектам метаданных 1С. from/to — ревизия или локальная дата (to по умолчанию HEAD), limit — максимум объектов (default 100), include_files — отдавать пути внутри объектов (default false). Объект берётся из metadata_modules (code_path от корня индекса, записи под REPO_DEFAULT), иначе разбирается раскладка base/<Категория>/<Имя>/…, extensions/<Имя>/… и External/<Имя>/…; неизвестные пути — ungrouped. meta_type выводится из известной категории (для metadata_modules — по первой части имени, у модулей форм это тип владельца). tz — смещение для дат, по умолчанию локальный пояс. totals и objects_total всегда полные; paths помечаются paths_truncated."
+    )]
+    async fn git_changes_by_object(
+        &self,
+        Parameters(p): Parameters<GitChangesByObjectParams>,
+    ) -> String {
+        let entry = match self.resolve_repo(&p.repo) {
+            Ok(e) => e,
+            Err(j) => return j,
+        };
+        if !entry.is_local {
+            return crate::federation::dispatcher::dispatch_remote(
+                &self.clients,
+                &entry.ip,
+                entry.port,
+                "git_changes_by_object",
+                &p,
+            )
+            .await;
+        }
+        git_tools::git_changes_by_object(&entry, p).await
+    }
+
+    #[tool(
+        description = "Unified diff одного файла между двумя снимками. ОБЯЗАТЕЛЕН буквальный path от корня индекса (from/to — ревизия или локальная дата, to по умолчанию HEAD; tz — смещение для дат, по умолчанию локальный пояс). context_lines — контекст (default 3), max_chars — предел патча (default 20000). Возвращает status, insertions, deletions, patch; для переименования в патч входят обе стороны, бинарное содержимое не декодируется (binary=true, patch пуст). Отсутствующий в обоих снимках путь — ошибка, неизменённый — пустой patch и status=unchanged."
+    )]
+    async fn git_diff(&self, Parameters(p): Parameters<GitDiffParams>) -> String {
+        let entry = match self.resolve_repo(&p.repo) {
+            Ok(e) => e,
+            Err(j) => return j,
+        };
+        if !entry.is_local {
+            return crate::federation::dispatcher::dispatch_remote(
+                &self.clients,
+                &entry.ip,
+                entry.port,
+                "git_diff",
+                &p,
+            )
+            .await;
+        }
+        git_tools::git_diff(&entry, p).await
+    }
+
+    #[tool(
+        description = "Историческое содержимое файла из git (show <rev>:<path>). ОБЯЗАТЕЛЕН буквальный path от корня индекса; rev — хеш/ветка/тег/локальная дата (по умолчанию HEAD); tz — смещение для дат, по умолчанию локальный пояс. Диапазон строк line_start/line_end — 1-based inclusive; lines_total считается по файлу до диапазона и обрезки. max_chars — предел содержимого (default 20000). Каталог, отсутствующий путь и бинарное/недекодируемое содержимое — структурированная ошибка; при обрезке truncated=true и hint."
+    )]
+    async fn git_show_file(&self, Parameters(p): Parameters<GitShowFileParams>) -> String {
+        let entry = match self.resolve_repo(&p.repo) {
+            Ok(e) => e,
+            Err(j) => return j,
+        };
+        if !entry.is_local {
+            return crate::federation::dispatcher::dispatch_remote(
+                &self.clients,
+                &entry.ip,
+                entry.port,
+                "git_show_file",
+                &p,
+            )
+            .await;
+        }
+        git_tools::git_show_file(&entry, p).await
+    }
+
+    #[tool(
+        description = "Проверка живости MCP-сервера и демона индексации. brief=true возвращает компактную сводку, по умолчанию — подробности по всем репо."
+    )]
+    async fn health(&self, Parameters(p): Parameters<HealthParams>) -> String {
+        tools::health(self, p.brief).await
     }
 }
 
@@ -1417,7 +2422,21 @@ impl CodeIndexServer {
 /// точечная инвалидация до него не достаёт: устаревшие метаданные файла жили
 /// весь срок хранения записи.
 fn is_cacheable_tool(tool: &str) -> bool {
-    !matches!(tool, "health" | "get_stats" | "stat_file")
+    !matches!(
+        tool,
+        "health"
+            | "get_stats"
+            | "stat_file"
+            // Эти инструменты сравнивают mtime индекса с диском на момент вызова.
+            | "get_function"
+            | "get_object_structure"
+            | "get_object_profile"
+            | "git_log"
+            | "git_changed_files"
+            | "git_changes_by_object"
+            | "git_diff"
+            | "git_show_file"
+    )
 }
 
 /// Срок хранения ответа, у которого НЕТ зависимых файлов (M-7).
@@ -1582,6 +2601,207 @@ fn meta_dependent_files(meta: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Диагностика неизвестных и проигнорированных ключей аргументов (#22, #34).
+///
+/// Сервер такие ключи не применяет (serde отбрасывает их молча), но и не
+/// отбивает вызов: ответ получает поля `unknown_params` и
+/// `unknown_params_note`, чтобы «отбор не сработал» было видно из самого
+/// ответа, а не выяснялось чтением схемы инструмента.
+#[derive(Debug, Clone, Default)]
+struct ParamDiagnostics {
+    /// Имена нераспознанных ключей (отсортированы).
+    names: Vec<String>,
+    /// Ключи, которые инструмент принимает (отсортированы): называем их в
+    /// примечании, чтобы вызов можно было исправить, не заглядывая в схему.
+    allowed: Vec<String>,
+    /// Конфликт известных ключей поиска, вычисленный до нормализации (issue #34).
+    search_conflict: Option<serde_json::Value>,
+}
+
+impl ParamDiagnostics {
+    fn allowed_note(&self) -> String {
+        if self.allowed.is_empty() {
+            "Инструмент не принимает параметров.".to_string()
+        } else {
+            format!(
+                "Допустимые ключи этого инструмента: {}.",
+                self.allowed.join(", ")
+            )
+        }
+    }
+
+    fn annotate_argument_error(&self, mut result: CallToolResult) -> CallToolResult {
+        if self.names.is_empty() || result.structured_content.is_some() {
+            return result;
+        }
+        // rmcp преобразует ошибки десериализации в tool result с isError.
+        let [ContentBlock::Text(error)] = result.content.as_mut_slice() else {
+            return result;
+        };
+        let Some(reason) = error
+            .text
+            .strip_prefix("failed to deserialize parameters: ")
+        else {
+            return result;
+        };
+        let missing = reason
+            .strip_prefix("missing field `")
+            .and_then(|field| field.split_once('`'))
+            .map(|(field, _)| field)
+            .filter(|field| self.allowed.iter().any(|key| key == field));
+        let suggestions: BTreeMap<&str, &str> = missing
+            .into_iter()
+            .flat_map(|field| {
+                self.names
+                    .iter()
+                    .filter(move |key| key.split('_').any(|part| part == field))
+                    .map(move |key| (key.as_str(), field))
+            })
+            .collect();
+        let note = format!(
+            "Ключ(и) не распознаны сервером: {}. {}",
+            self.names.join(", "),
+            self.allowed_note(),
+        );
+        let mut message = format!("{}. {}", error.text, note);
+        for (key, field) in &suggestions {
+            message.push_str(&format!(" Используйте `{field}` вместо `{key}`."));
+        }
+        let mut data = serde_json::json!({
+            "error": message,
+            "unknown_params": self.names,
+            "unknown_params_note": note,
+            "allowed_params": self.allowed,
+        });
+        if !suggestions.is_empty() {
+            data["did_you_mean"] = serde_json::json!(suggestions);
+        }
+        error.text = message;
+        result.structured_content = Some(data);
+        result
+    }
+}
+
+/// Показать фактически выбранный ключ полнотекстовых grep до нормализации.
+/// Пустые строки пропускаются; приоритет совпадает с grep_regex_from_params.
+fn grep_search_conflict(
+    tool: &str,
+    arguments: &serde_json::Map<String, serde_json::Value>,
+) -> Option<serde_json::Value> {
+    if !matches!(tool, "grep_code" | "grep_text") {
+        return None;
+    }
+    let keys = ["regex", "query", "pattern"];
+    // Неверные типы отвергает обычный разбор аргументов, а не диагностика.
+    if keys.iter().any(|key| {
+        arguments
+            .get(*key)
+            .is_some_and(|v| !v.is_null() && !v.is_string())
+    }) {
+        return None;
+    }
+    let mut supplied = keys.into_iter().filter_map(|key| {
+        let value = arguments.get(key)?.as_str()?;
+        (!value.trim().is_empty()).then_some((key, value))
+    });
+    let (used_key, used_value) = supplied.next()?;
+    let ignored: Vec<_> = supplied.collect();
+    if ignored.is_empty() {
+        return None;
+    }
+    // Не удваивать произвольно большие входные строки в служебном ответе.
+    let describe = |key: &str, value: &str| {
+        let preview: String = value.chars().take(256).collect();
+        serde_json::json!({
+            "key": key, "value": preview, "value_truncated": preview.len() < value.len(),
+        })
+    };
+    Some(serde_json::json!({
+        "used": describe(used_key, used_value),
+        "ignored": ignored.iter().map(|(key, value)| describe(key, value)).collect::<Vec<_>>(),
+        "note": format!(
+            "Одновременно заданы ключи поиска. Использован {}=; проигнорированы: {}. Передайте один ключ поиска.",
+            used_key, ignored.iter().map(|(key, _)| *key).collect::<Vec<_>>().join(", "),
+        ),
+    }))
+}
+
+/// Дописать в готовый ответ неизвестные ключи и конфликт критериев поиска.
+///
+/// Формы ответа те же, что у `strip_meta`: вложенный JSON в `content[*].text`
+/// (ответы core-tools) и `structuredContent` (structured output). Правка идёт
+/// по сериализованному `CallToolResult`; при любой неожиданности возвращается
+/// исходный результат — предупреждение не должно ломать ответ.
+fn annotate_param_diagnostics(
+    result: CallToolResult,
+    unknown: &ParamDiagnostics,
+) -> CallToolResult {
+    if unknown.names.is_empty() && unknown.search_conflict.is_none() {
+        return result;
+    }
+    let mut value = match serde_json::to_value(&result) {
+        Ok(v) => v,
+        Err(_) => return result,
+    };
+    let allowed_note = unknown.allowed_note();
+    let mut payload = serde_json::json!({
+        "unknown_params": &unknown.names,
+        "unknown_params_note": format!(
+            "Ключ(и) не распознаны сервером и не применены: {}. Ответ мог быть построен без \
+             запрошенного отбора. {}",
+            unknown.names.join(", "),
+            allowed_note
+        ),
+    });
+    if unknown.names.is_empty() {
+        payload = serde_json::json!({});
+    }
+    if let Some(conflict) = &unknown.search_conflict {
+        payload["search_param_conflict"] = conflict.clone();
+    }
+    let mut patched = false;
+    if let Some(content) = value.get_mut("content").and_then(|c| c.as_array_mut()) {
+        for item in content.iter_mut() {
+            let text = match item.get("text").and_then(|t| t.as_str()) {
+                Some(t) => t.to_string(),
+                None => continue,
+            };
+            let Ok(mut inner) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            let Some(obj) = inner.as_object_mut() else {
+                continue;
+            };
+            if let Some(extra) = payload.as_object() {
+                for (k, v) in extra {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+            if let Ok(s) = serde_json::to_string(&inner) {
+                if let Some(slot) = item.get_mut("text") {
+                    *slot = serde_json::Value::String(s);
+                    patched = true;
+                }
+            }
+        }
+    }
+    if let Some(sc) = value
+        .get_mut("structuredContent")
+        .and_then(|s| s.as_object_mut())
+    {
+        if let Some(extra) = payload.as_object() {
+            for (k, v) in extra {
+                sc.insert(k.clone(), v.clone());
+            }
+            patched = true;
+        }
+    }
+    if !patched {
+        return result;
+    }
+    serde_json::from_value(value).unwrap_or(result)
+}
+
 impl CodeIndexServer {
     /// Ключ кэша для (tool, args), если репо локальный и инструмент кэшируем.
     /// `None` → не кэшировать: remote-репо (federation инвалидируется на
@@ -1592,7 +2812,8 @@ impl CodeIndexServer {
             return None;
         }
         let repo = args.get("repo").and_then(|v| v.as_str())?;
-        let entry = self.repos.get(repo)?;
+        let repos = self.repos.load();
+        let entry = repos.get(repo)?;
         if !entry.is_local {
             return None;
         }
@@ -1606,6 +2827,32 @@ impl CodeIndexServer {
     /// Per-file свежесть: НЕ кэшируем ответ, построенный на не догнавшем индексе
     /// (хоть один файл-источник «грязный»). Зависимые файлы регистрируются в
     /// обратном индексе для точечной инвалидации.
+    /// Перепроверить расхождение версий данных на готовом ответе core-tool (#33).
+    ///
+    /// Кэшированный ответ мог быть построен на устаревшей базе: после пересбора
+    /// предупреждение обязано исчезнуть, поэтому прежние поля снимаются и
+    /// ставятся заново по ТЕКУЩЕМУ состоянию базы этого repo. На свежем индексе
+    /// полей в ответе нет.
+    ///
+    /// Remote-репо не трогаем: версию ставит исполняющая нода, иначе на origin
+    /// появились бы данные чужого repo.
+    async fn annotate_repo_response(
+        &self,
+        repo: &str,
+        value: serde_json::Value,
+    ) -> serde_json::Value {
+        let Some(entry) = self.repos.load().get(repo).cloned() else {
+            return value;
+        };
+        if !entry.is_local {
+            return value;
+        }
+        let storage = entry.storage_pool();
+        let root = entry.root_path.as_deref();
+        let value = crate::mcp::tools::clear_data_version_annotation(value);
+        crate::mcp::tools::annotate_stale_index(value, storage, root).await
+    }
+
     fn maybe_cache(
         &self,
         key: &Option<String>,
@@ -1682,6 +2929,98 @@ impl CodeIndexServer {
         false
     }
 
+    /// Единая схема пяти поисков для list/get и проверки неизвестных параметров.
+    fn effective_search_schema(&self, mut tool: Tool) -> Tool {
+        if !multi_repo::supports_multi_repo(tool.name.as_ref()) {
+            return tool;
+        }
+        let is_object = tool.name.as_ref() == "get_object_structure";
+        let schema = Arc::make_mut(&mut tool.input_schema);
+        if let Some(properties) = schema.get_mut("properties").and_then(|v| v.as_object_mut()) {
+            properties.insert("repo".into(), serde_json::json!({
+                "type": "string",
+                "description": format!("Зарегистрированный алиас либо маска алиасов (*, ?). Точный алиас имеет приоритет; максимум восемь repo. Несовместим с repos. Доступные: {}. Умолчание: {}.",
+                    format_repo_list(&self.repo_aliases()), self.effective_default_repo().as_deref().unwrap_or("нет"))
+            }));
+            properties.insert("repos".into(), serde_json::json!({
+                "type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 8,
+                "description": "Непустой список зарегистрированных алиасов; повторы удаляются с сохранением порядка. Несовместим с repo. Ответ набора: result.repos с repo/status/payload."
+            }));
+            properties
+                .entry("limit")
+                .or_insert_with(|| serde_json::json!({"type": "integer"}));
+            properties.insert("max_response_bytes".into(), serde_json::json!({
+                "type": "integer", "minimum": 1,
+                "description": if is_object { "Бюджет одиночного ответа либо всего набора repo в байтах; зажимается серверным потолком." }
+                    else { "Только multi-repo: общий бюджет всего ответа в байтах, зажимается серверным потолком." }
+            }));
+            if let Some(limit) = properties.get_mut("limit").and_then(|v| v.as_object_mut()) {
+                limit.insert("description".into(), serde_json::json!(if is_object {
+                    "Multi-repo: общий лимит объектов 1–50, default 50."
+                } else {
+                    "Multi-repo: общий лимит находок 1–500, default 100. В одиночном repo действуют прежние пределы инструмента."
+                }));
+            }
+        }
+        if let Some(required) = schema.get_mut("required").and_then(|v| v.as_array_mut()) {
+            required.retain(|v| v.as_str() != Some("repo"));
+        }
+        // Селектор проверяется при вызове. Логические ограничения в схеме
+        // мешают некоторым клиентам скомпилировать весь список инструментов.
+        schema.insert("description".into(), serde_json::json!(
+            "Multi-repo: укажите либо repo, либо repos. Оба поля можно опустить при наличии репозитория по умолчанию. Последовательное выполнение с общим бюджетом 4096 файлов, 64 MiB сжатых и 64 MiB распакованных данных, до 30 секунд и tool_timeout. Дополнительный grep расходует тот же бюджет."
+        ));
+        tool
+    }
+
+    /// Остальные extension-tools сохраняют свободные объектные ключи.
+    fn param_diagnostics(
+        &self,
+        name: &str,
+        arguments: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> ParamDiagnostics {
+        let Some(arguments) = arguments else {
+            return ParamDiagnostics::default();
+        };
+        if !self.tool_router.has_route(name)
+            && !multi_repo::supports_multi_repo(name)
+            && !self
+                .extension_tools
+                .load()
+                .iter()
+                .any(|tool| tool.name() == name && tool.has_complete_input_schema())
+        {
+            return ParamDiagnostics::default();
+        }
+        let Some(tool) = self.get_tool(name) else {
+            return ParamDiagnostics::default();
+        };
+        let Some(props) = tool
+            .input_schema
+            .get("properties")
+            .and_then(|p| p.as_object())
+        else {
+            return ParamDiagnostics::default();
+        };
+        let mut names: Vec<String> = arguments
+            .keys()
+            .filter(|k| !props.contains_key(*k))
+            .cloned()
+            .collect();
+        let search_conflict = grep_search_conflict(name, arguments);
+        if names.is_empty() && search_conflict.is_none() {
+            return ParamDiagnostics::default();
+        }
+        names.sort();
+        let mut allowed: Vec<String> = props.keys().cloned().collect();
+        allowed.sort();
+        ParamDiagnostics {
+            names,
+            allowed,
+            search_conflict,
+        }
+    }
+
     /// Финальная обработка результата перед отдачей клиенту: сессионный дедуп
     /// ре-доставки (опустить строки табличного результата, уже отданные в ЭТОЙ
     /// сессии). Применяется ПОСЛЕ кэша — кэш хранит ПОЛНЫЙ результат
@@ -1692,15 +3031,97 @@ impl CodeIndexServer {
         session_id: &Option<String>,
         dedup_scope: &str,
         result: Result<CallToolResult, ErrorData>,
+        unknown: &ParamDiagnostics,
     ) -> Result<CallToolResult, ErrorData> {
-        let Ok(res) = &result else {
-            return result;
+        self.finish_with_budget(session_id, dedup_scope, result, unknown, None)
+    }
+
+    fn finish_with_budget(
+        &self,
+        session_id: &Option<String>,
+        dedup_scope: &str,
+        result: Result<CallToolResult, ErrorData>,
+        unknown: &ParamDiagnostics,
+        multi_budget: Option<usize>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let res = match result {
+            Ok(res) if res.is_error.unwrap_or(false) => {
+                return Ok(unknown.annotate_argument_error(res));
+            }
+            Ok(res) => res,
+            Err(error) => return Err(error),
         };
-        if res.is_error.unwrap_or(false) {
-            return result;
+        // Нераспознанные ключи дописываем ДО дедупа и среза `_meta`: ответ на
+        // повторный вызов тоже должен их нести.
+        let annotated = annotate_param_diagnostics(res, unknown);
+        let mut delivery = None;
+        let mut preparation_error = None;
+        if let Ok(value) = serde_json::to_value(&annotated) {
+            let value = tools::map_response_payload(value, |mut payload| {
+                if let Some(groups) = payload
+                    .get_mut("result")
+                    .and_then(|r| r.get_mut("repos"))
+                    .and_then(|v| v.as_array_mut())
+                {
+                    let delivery =
+                        delivery.insert(self.dedup.begin_delivery(session_id.as_deref()));
+                    let prepared = (|| -> Result<(), serde_json::Error> {
+                        for group in groups {
+                            let repo = group
+                                .get("repo")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if let Some(single) = group.get_mut("payload") {
+                                let response = CallToolResult::structured(single.take());
+                                let serialized = serde_json::to_string(&response)?;
+                                let scope = format!("{}|{}", dedup_scope, repo);
+                                let (serialized, _) = delivery.process(&scope, &serialized);
+                                let response: serde_json::Value =
+                                    serde_json::from_str(&serialized)?;
+                                *single = response
+                                    .get("structuredContent")
+                                    .cloned()
+                                    .unwrap_or(serde_json::Value::Null);
+                            }
+                        }
+                        Ok(())
+                    })();
+                    preparation_error = prepared.err();
+                    multi_repo::strip_internal(&mut payload);
+                }
+                payload
+            });
+            if let Some(delivery) = delivery {
+                if let Some(error) = preparation_error {
+                    return Err(ErrorData::internal_error(error.to_string(), None));
+                }
+                let mut value = value;
+                if let Some(bytes) = multi_budget {
+                    multi_repo::fit_multi_response(&mut value, dedup_scope, bytes)
+                        .map_err(|e| ErrorData::invalid_params(e, None))?;
+                }
+                let scopes: Vec<String> = value["structuredContent"]["result"]["repos"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|group| group.get("payload").is_some())
+                    .map(|group| {
+                        format!(
+                            "{}|{}",
+                            dedup_scope,
+                            group.get("repo").and_then(|v| v.as_str()).unwrap_or("")
+                        )
+                    })
+                    .collect();
+                let response: CallToolResult = serde_json::from_value(value)
+                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                delivery.commit(scopes.iter().map(String::as_str));
+                return Ok(response);
+            }
         }
-        let Ok(s) = serde_json::to_string(res) else {
-            return result;
+        let Ok(s) = serde_json::to_string(&annotated) else {
+            return Ok(annotated);
         };
         // 1. Сессионный дедуп ре-доставки (опустить уже отданные в этой сессии
         //    строки табличного результата). Выключен → проходим без изменений.
@@ -1712,19 +3133,48 @@ impl CodeIndexServer {
         // 2. Срез служебного `_meta` перед отдачей клиенту (раньше это делал
         //    прокси mcp-cache-ci; теперь serve самодостаточен в ci-цепочке).
         let (s, meta_stripped) = strip_meta(&s);
-        // Ничего не изменилось → отдаём исходный результат без лишней пересборки.
+        // Ничего не изменилось → отдаём уже дополненный результат без пересборки.
         if elided == 0 && !meta_stripped {
-            return result;
+            return Ok(annotated);
         }
         match serde_json::from_str::<CallToolResult>(&s) {
             Ok(new_res) => Ok(new_res),
-            Err(_) => result,
+            Err(_) => Ok(annotated),
         }
+    }
+
+    /// Ответ клиенту, когда вызов инструмента не уложился в предел времени
+    /// (`[mcp].tool_timeout_sec`). В кэш такой ответ не кладём («maybe_cache» не
+    /// вызывается): ошибка не должна переиспользоваться между вызовами.
+    fn tool_timeout_result(
+        &self,
+        session_id: &Option<String>,
+        dedup_scope: &str,
+        limit: Duration,
+    ) -> Result<CallToolResult, ErrorData> {
+        let secs = limit.as_secs();
+        tracing::warn!(
+            scope = %dedup_scope,
+            secs,
+            "вызов инструмента прерван по пределу времени {} — соединение возвращено в пул",
+            secs
+        );
+        let text = format!(
+            "вызов не уложился в {} с и прерван; предел — `[mcp].tool_timeout_sec` в daemon.toml; \
+             повторите запрос уже, например с `path_glob`",
+            secs
+        );
+        self.finish(
+            session_id,
+            dedup_scope,
+            Ok(CallToolResult::error(vec![ContentBlock::text(text)])),
+            &ParamDiagnostics::default(),
+        )
     }
 }
 
 impl ServerHandler for CodeIndexServer {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         // enable_tool_list_changed: даём клиенту знать, что мы способны
         // отправлять `notifications/tools/list_changed`. Сама отправка
         // подключится на этапе 1.7 (file-watch на daemon.toml вызовет
@@ -1733,7 +3183,7 @@ impl ServerHandler for CodeIndexServer {
             .enable_tools()
             .enable_tool_list_changed()
             .build();
-        ServerInfo::new(caps).with_server_info(Implementation::new(
+        ServerConfig::new(caps).with_server_info(Implementation::new(
             "code-index-mcp",
             env!("CARGO_PKG_VERSION"),
         ))
@@ -1766,20 +3216,35 @@ impl ServerHandler for CodeIndexServer {
                 }
             }
         }
+        // Параметр `repo`: в описании — перечень доступных алиасов; если
+        // умолчание задано (или репозиторий единственный) — `repo` убирается
+        // из `required`, потому что сервер подставляет его сам (шаг «0c»).
+        let repo_aliases = self.repo_aliases();
+        let default_repo = self.effective_default_repo();
+        for tool in tools.iter_mut() {
+            if schema_declares_repo(&tool.input_schema) {
+                annotate_repo_param(tool, &repo_aliases, default_repo.as_deref());
+            }
+        }
+        tools = tools
+            .into_iter()
+            .map(|tool| self.effective_search_schema(tool))
+            .collect();
         // Стабильный порядок (как у tool_router::list_all): по имени.
         tools.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(ListToolsResult {
             tools,
             meta: None,
             next_cursor: None,
+            ..Default::default()
         })
     }
 
     async fn call_tool(
         &self,
-        request: CallToolRequestParams,
+        mut request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResponse, ErrorData> {
         // Session id из HTTP-заголовка `mcp-session-id`: rmcp вкладывает
         // `http::request::Parts` в `context.extensions` (tower.rs), а оттуда оно
         // попадает в `RequestContext.extensions`. Нужен для сессионного дедупа
@@ -1791,6 +3256,12 @@ impl ServerHandler for CodeIndexServer {
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
         tracing::debug!(session = ?session_id, tool = %request.name.as_ref(), "call_tool");
+
+        // Ключи, которых нет в схеме инструмента, serde отбрасывает молча:
+        // ответ выглядит исправным, а отбор не сработал (issue #22). Считаем их
+        // до разбора аргументов — и дописываем в каждый ответ этого вызова
+        // (включая ответ из кэша и ответ extension-tool).
+        let unknown = self.param_diagnostics(request.name.as_ref(), request.arguments.as_ref());
 
         // 0. Whitelist-проверка ДО router-диспетча. Модель может вызвать
         // tool, отсутствующий в `tools/list` (из системного промпта, из
@@ -1836,6 +3307,77 @@ impl ServerHandler for CodeIndexServer {
                 }
             }
         }
+        // Набор распознаётся после whitelist/mass-mode, до подстановки repo и кэша.
+        let search_snapshot = self.repos.load_full();
+        let selector_args = request.arguments.clone().unwrap_or_default();
+        if !multi_repo::supports_multi_repo(request.name.as_ref())
+            && selector_args.contains_key("repos")
+        {
+            return Err(ErrorData::invalid_params(
+                "repos не поддерживается этим инструментом",
+                None,
+            ));
+        }
+        if multi_repo::supports_multi_repo(request.name.as_ref()) {
+            let aliases: Vec<String> = search_snapshot.keys().cloned().collect();
+            let selected = multi_repo::resolve_repo_selector(&selector_args, &aliases)
+                .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
+            if let Some(selected) = selected {
+                if selected.is_single() {
+                    request
+                        .arguments
+                        .get_or_insert_with(Default::default)
+                        .insert("repo".to_string(), serde_json::json!(selected.repos[0]));
+                } else {
+                    let bytes = multi_repo::resolve_response_bytes(&selector_args)
+                        .map_err(|e| ErrorData::invalid_params(e, None))?;
+                    let value = self
+                        .execute_multi_repo(
+                            request.name.as_ref(),
+                            serde_json::Value::Object(selector_args),
+                            selected.repos,
+                            search_snapshot.clone(),
+                            bytes,
+                        )
+                        .await
+                        .map_err(|e| ErrorData::invalid_params(e, None))?;
+                    return self
+                        .finish_with_budget(
+                            &session_id,
+                            request.name.as_ref(),
+                            Ok(CallToolResult::structured(value)),
+                            &unknown,
+                            Some(bytes),
+                        )
+                        .map(Into::into);
+                }
+            }
+        }
+
+        // 0c. Параметр `repo` не передан? Подставляем алиас по умолчанию
+        // (`[mcp].default_repo`, иначе единственный репозиторий) — до разбора
+        // аргументов и расчёта ключа кэша, чтобы кэш и сессионный отсев
+        // считались уже с подставленным repo. Умолчания нет — единый отказ с
+        // перечнем доступных алиасов (тот же текст, что в ветке extension).
+        // Инструменты без обязательного `repo` (get_stats, health) не трогаем.
+        let accepts_repo = self.tool_accepts_repo(request.name.as_ref());
+        if accepts_repo && !repo_param_present(&request.arguments) {
+            let aliases = self.repo_aliases();
+            match self.effective_default_repo() {
+                Some(alias) => {
+                    request
+                        .arguments
+                        .get_or_insert_with(Default::default)
+                        .insert("repo".to_string(), serde_json::Value::String(alias));
+                }
+                None => {
+                    return Err(ErrorData::invalid_params(
+                        missing_repo_message(&aliases),
+                        None,
+                    ))
+                }
+            }
+        }
         // Кэш результатов (встроенная форма прокси): ключ {repo}|{tool}|{hash}.
         // Кэшируем только LOCAL-репо и кэшируемые инструменты (federation,
         // health, get_stats минуют кэш — `cache_key_if_local` вернёт None).
@@ -1869,28 +3411,115 @@ impl ServerHandler for CodeIndexServer {
                 // индексе (файл-источник «грязный»); иначе — отдать из кэша.
                 let repo = repo_opt.as_deref().unwrap_or("");
                 if !self.response_is_stale(repo, &payload) {
-                    if let Ok(res) = serde_json::from_str::<CallToolResult>(&payload) {
-                        return self.finish(&session_id, &dedup_scope, Ok(res));
+                    if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&payload) {
+                        // #33: версия перепроверяется и на кэшированной выдаче —
+                        // предупреждение не должно переживать устранение
+                        // устаревания базы.
+                        value = if request.name.as_ref() == "list_files" {
+                            tools::clear_data_version_annotation(value)
+                        } else {
+                            self.annotate_repo_response(repo, value).await
+                        };
+                        if let Ok(res) = serde_json::from_value::<CallToolResult>(value) {
+                            return self
+                                .finish(&session_id, &dedup_scope, Ok(res), &unknown)
+                                .map(Into::into);
+                        }
                     }
                 }
             }
         }
 
+        if multi_repo::supports_multi_repo(request.name.as_ref()) {
+            let repo = repo_opt.as_deref().unwrap_or("");
+            let entry = search_snapshot.get(repo).cloned().ok_or_else(|| {
+                ErrorData::invalid_params(unknown_repo_message(repo, &self.repo_aliases()), None)
+            })?;
+            let call = crate::storage::pool::CHECKOUT_LABEL.scope(
+                dedup_scope.clone(),
+                crate::storage::search_support::single_search_scope(self.tool_timeout, async {
+                    let value = self
+                        .execute_single_search(request.name.as_ref(), args_val, &entry, false)
+                        .await;
+                    if entry.is_local && request.name.as_ref() != "list_files" {
+                        tools::annotate_stale_index(
+                            value,
+                            entry.storage_pool(),
+                            entry.root_path.as_deref(),
+                        )
+                        .await
+                    } else {
+                        value
+                    }
+                }),
+            );
+            let value = match with_tool_timeout(self.tool_timeout, call).await {
+                Ok(value) => value,
+                Err(limit) => {
+                    return self
+                        .tool_timeout_result(&session_id, &dedup_scope, limit)
+                        .map(Into::into)
+                }
+            };
+            let result = Ok(CallToolResult::structured(value));
+            self.maybe_cache(&cache_key, repo, &result, epoch_before);
+            return self
+                .finish(&session_id, &dedup_scope, result, &unknown)
+                .map(Into::into);
+        }
+
         // 1. Сначала core-tools — они есть всегда.
         if self.tool_router.has_route(request.name.as_ref()) {
-            let tcc = rmcp::handler::server::tool::ToolCallContext::new(
-                self,
-                request,
-                context,
-            );
-            let r = self.tool_router.call(tcc).await;
+            // Диагностические health/get_stats несут собственный блок версии
+            // данных — общую пометку к ним не добавляем.
+            let skip_data_version =
+                matches!(request.name.as_ref(), "health" | "get_stats" | "list_files");
+            let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+            // Метка выдачи — «инструмент|репо»: пул ведёт по ней учёт и называет
+            // виновника затянувшегося соединения в журнале.
+            let call = crate::storage::pool::CHECKOUT_LABEL.scope(dedup_scope.clone(), async {
+                self.tool_router.call(tcc).await
+            });
+            // Вызов под общим пределом времени: не уложился — прерываем и
+            // отвечаем ошибкой, соединение возвращается в пул.
+            let r = match with_tool_timeout(self.tool_timeout, call).await {
+                Ok(Ok(CallToolResponse::Complete(result))) => Ok(result),
+                Ok(Ok(intermediate)) => return Ok(intermediate),
+                Ok(Err(error)) => Err(error),
+                Err(limit) => {
+                    return self
+                        .tool_timeout_result(&session_id, &dedup_scope, limit)
+                        .map(Into::into)
+                }
+            };
+            // #33: пометка расхождения версий ставится на КАЖДЫЙ core-ответ,
+            // читающий извлечённые факты, — до выдачи и до кэширования.
+            let r = if skip_data_version {
+                r
+            } else {
+                match (r, repo_opt.as_deref()) {
+                    (Ok(res), Some(repo)) => match serde_json::to_value(&res) {
+                        Ok(v) => {
+                            let v = self.annotate_repo_response(repo, v).await;
+                            match serde_json::from_value::<CallToolResult>(v) {
+                                Ok(annotated) => Ok(annotated),
+                                Err(_) => Ok(res),
+                            }
+                        }
+                        Err(_) => Ok(res),
+                    },
+                    (other, _) => other,
+                }
+            };
             self.maybe_cache(
                 &cache_key,
                 repo_opt.as_deref().unwrap_or(""),
                 &r,
                 epoch_before,
             );
-            return self.finish(&session_id, &dedup_scope, r);
+            return self
+                .finish(&session_id, &dedup_scope, r, &unknown)
+                .map(Into::into);
         }
         // 2. Иначе — extension-tools. Ищем по имени.
         let tool_name = request.name.as_ref();
@@ -1900,6 +3529,7 @@ impl ServerHandler for CodeIndexServer {
             .find(|t| t.name() == tool_name)
             .ok_or_else(|| ErrorData::invalid_params("tool not found", None))?
             .clone();
+        drop(extension_snapshot);
 
         // Извлечь параметры. У extension-tool `args` — это `serde_json::Value`,
         // который мы передаём в `IndexTool::execute` как есть. Если клиент
@@ -1909,22 +3539,25 @@ impl ServerHandler for CodeIndexServer {
             .map(serde_json::Value::Object)
             .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
 
-        // Параметр `repo` обязателен у всех tools (см. ТЗ). Извлекаем его
-        // из аргументов, чтобы построить ToolContext с правильным RepoEntry.
+        // Параметр `repo` обязателен у всех tools, принимающих его. Сюда
+        // попадаем уже после шага «0c» call_tool: умолчание подставлено, и
+        // ошибка ниже достижима только когда `repo` не передан вовсе —
+        // текст отказа общий (`missing_repo_message`), как у основных tools.
         let repo = args
             .get("repo")
             .and_then(|v| v.as_str())
             .ok_or_else(|| {
-                ErrorData::invalid_params(
-                    "tool requires 'repo' parameter (string)",
-                    None,
-                )
+                ErrorData::invalid_params(missing_repo_message(&self.repo_aliases()), None)
             })?
             .to_string();
 
-        let entry = self.repos.get(&repo).ok_or_else(|| {
+        let entry = self.repos.load().get(&repo).cloned().ok_or_else(|| {
             ErrorData::invalid_params(
-                format!("unknown repo '{}'. Available: {:?}", repo, self.repo_aliases()),
+                format!(
+                    "unknown repo '{}'. Available: {:?}",
+                    repo,
+                    self.repo_aliases()
+                ),
                 None,
             )
         })?;
@@ -1938,7 +3571,7 @@ impl ServerHandler for CodeIndexServer {
         //
         // Раньше (до 0.8.1) здесь стоял жёсткий Err «supports only local
         // repos» — это делало BSL-tools (`get_object_structure` и т.д.)
-        // нерабочими для federation-репо (UT/BP_SS/BP_TDK/ZUP на VM rag).
+        // нерабочими для federation-репо (боевые базы на удалённой ноде).
         if !entry.is_local {
             let payload = serde_json::json!({
                 "tool_name": tool_name,
@@ -1954,7 +3587,40 @@ impl ServerHandler for CodeIndexServer {
             .await;
             let value: serde_json::Value =
                 serde_json::from_str(&body).unwrap_or_else(|_| serde_json::json!({"raw": body}));
-            return self.finish(&session_id, &dedup_scope, Ok(CallToolResult::structured(value)));
+            return self
+                .finish(
+                    &session_id,
+                    &dedup_scope,
+                    Ok(CallToolResult::structured(value)),
+                    &unknown,
+                )
+                .map(Into::into);
+        }
+        // Раньше локальные extension-tools не проверяли готовность; удалённую ветку проверяет нода.
+        // Демон помечает файлы грязными до пачки; после COMMIT идёт надстройка, затем
+        // finish_batch синхронно делает invalidate и только потом выставляет Ready.
+        // Поэтому полный ответ видит сброс кэша, а epoch_before, снятый до ожидания,
+        // не даст maybe_cache записать ответ при смене поколения. Отказ indexing
+        // в кэш не входит.
+        // Текстовый ответ из свежего ядра при досчёте надстройки можно кэшировать:
+        // invalidate затем вытеснит его, а старый ответ отсечёт response_is_stale.
+        if let Some(json) = tools::check_path_status(&entry).await {
+            let value: serde_json::Value =
+                serde_json::from_str(&json).unwrap_or_else(|_| serde_json::json!({"raw": json}));
+            let value = tools::annotate_stale_index(
+                value,
+                entry.storage_pool(),
+                entry.root_path.as_deref(),
+            )
+            .await;
+            return self
+                .finish(
+                    &session_id,
+                    &dedup_scope,
+                    Ok(CallToolResult::structured(value)),
+                    &unknown,
+                )
+                .map(Into::into);
         }
         // Расширенные инструменты читают базу напрямую — недоступный репо
         // отвечает причиной, как и обычные (см. `resolve_repo`).
@@ -1962,15 +3628,36 @@ impl ServerHandler for CodeIndexServer {
             let json = tools::format_unavailable(crate::daemon_core::ipc::ToolUnavailable::Error {
                 message: format!("Репо '{}' сейчас не обслуживается: {}", repo, причина),
             });
-            return self.finish(
-                &session_id,
-                &dedup_scope,
-                Ok(CallToolResult::structured(
-                    serde_json::from_str(&json).unwrap_or_else(|_| serde_json::json!({"raw": json})),
-                )),
-            );
+            return self
+                .finish(
+                    &session_id,
+                    &dedup_scope,
+                    Ok(CallToolResult::structured(
+                        serde_json::from_str(&json)
+                            .unwrap_or_else(|_| serde_json::json!({"raw": json})),
+                    )),
+                    &unknown,
+                )
+                .map(Into::into);
         }
         let storage = entry.storage_pool();
+        // Тяжёлый слой надстройки ещё строится: extension-tools не должны
+        // отдавать неполные данные. При прогрессивной готовности папка уже
+        // Ready, поэтому одной проверки статуса демона мало — спрашиваем флаг
+        // в самой базе репо. Отсутствие флага = слой завершён: база прежней
+        // версии или репозиторий без надстройки.
+        if let Some(value) = crate::mcp::tools::extras_building_response(storage).await {
+            let value =
+                tools::annotate_stale_index(value, storage, entry.root_path.as_deref()).await;
+            return self
+                .finish(
+                    &session_id,
+                    &dedup_scope,
+                    Ok(CallToolResult::structured(value)),
+                    &unknown,
+                )
+                .map(Into::into);
+        }
         let root_path: Option<&Path> = entry.root_path.as_deref();
         let language: Option<&str> = entry.language.as_deref();
 
@@ -1982,7 +3669,30 @@ impl ServerHandler for CodeIndexServer {
         };
 
         // Прогон через `IndexTool::execute` и обёртка результата.
-        let value = ext.execute(args, ctx).await;
+        // Единственная общая точка всех extension-tools: ответ помечается
+        // расхождением версии данных (ни один инструмент по отдельности не
+        // правится). Пометка ставится и на успешный, и на ошибочный ответ:
+        // «ничего не найдено» на устаревшей базе неотличимо от честного нуля.
+        // На свежем индексе полей нет.
+        // Один scope на оба обращения к пулу: и `execute`, и `annotate_stale_index`
+        // ходят в хранилище, поэтому метка выдачи должна охватывать их оба.
+        let value = match with_tool_timeout(
+            self.tool_timeout,
+            crate::storage::pool::CHECKOUT_LABEL.scope(dedup_scope.clone(), async {
+                let value = ext.execute(args, ctx).await;
+                crate::mcp::tools::annotate_stale_index(value, storage, root_path).await
+            }),
+        )
+        .await
+        {
+            Ok(value) => value,
+            // Не уложился в предел — отвечаем ошибкой, соединение возвращается в пул.
+            Err(limit) => {
+                return self
+                    .tool_timeout_result(&session_id, &dedup_scope, limit)
+                    .map(Into::into)
+            }
+        };
         let r = Ok(CallToolResult::structured(value));
         self.maybe_cache(
             &cache_key,
@@ -1990,18 +3700,48 @@ impl ServerHandler for CodeIndexServer {
             &r,
             epoch_before,
         );
-        self.finish(&session_id, &dedup_scope, r)
+        self.finish(&session_id, &dedup_scope, r, &unknown)
+            .map(Into::into)
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        if let Some(t) = self.tool_router.get(name) {
-            return Some(t.clone());
+        if !multi_repo::supports_multi_repo(name) {
+            return self.tool_router.get(name).cloned().or_else(|| {
+                self.extension_tools
+                    .load()
+                    .iter()
+                    .find(|t| t.name() == name)
+                    .map(|t| extension_tool_to_rmcp(t.as_ref()))
+            });
         }
-        self.extension_tools
-            .load()
-            .iter()
-            .find(|t| t.name() == name)
-            .map(|t| extension_tool_to_rmcp(t.as_ref()))
+        if self
+            .allowed_tools
+            .as_ref()
+            .as_ref()
+            .is_some_and(|allowed| !allowed.contains(name))
+        {
+            return None;
+        }
+        let mut tool = self.tool_router.get(name).cloned().or_else(|| {
+            self.extension_tools
+                .load()
+                .iter()
+                .find(|t| t.name() == name)
+                .map(|t| extension_tool_to_rmcp(t.as_ref()))
+        })?;
+        for (tool_name, plural) in MASS_MODE_PARAMS {
+            if name == *tool_name && !self.mass_mode_tools.contains(name) {
+                strip_mass_mode_param(&mut tool, plural);
+            }
+        }
+        if schema_declares_repo(&tool.input_schema) {
+            annotate_repo_param(
+                &mut tool,
+                &self.repo_aliases(),
+                self.effective_default_repo().as_deref(),
+            );
+        }
+        Some(self.effective_search_schema(tool))
     }
 
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
@@ -2015,6 +3755,37 @@ impl ServerHandler for CodeIndexServer {
             *guard = Some(context.peer.clone());
         }
         tracing::info!("client initialized");
+    }
+
+    /// Нестандартный метод, которого у сервера нет. rmcp по умолчанию отвечает
+    /// `-32601`, где текстом служит само имя метода: клиент видит «method not
+    /// found» и не понимает, жив ли сервер и что делать дальше. Отвечаем тем же
+    /// кодом, но с объяснением и перечнем поддерживаемых методов. Соединение
+    /// при этом остаётся живым — клиенты со своими запросами (например
+    /// `server/discover` у Antigravity) доходят до `tools/list`.
+    async fn on_custom_request(
+        &self,
+        request: CustomRequest,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CustomResult, ErrorData> {
+        tracing::warn!(method = %request.method, "unsupported method");
+        Err(ErrorData::new(
+            ErrorCode::METHOD_NOT_FOUND,
+            format!(
+                "Method '{}' is not supported. code-index serves the standard MCP methods: \
+                 initialize, notifications/initialized, tools/list, tools/call. \
+                 The connection stays open — send notifications/initialized, then tools/list.",
+                request.method
+            ),
+            Some(serde_json::json!({
+                "supported": [
+                    "initialize",
+                    "notifications/initialized",
+                    "tools/list",
+                    "tools/call",
+                ],
+            })),
+        ))
     }
 }
 
@@ -2049,6 +3820,98 @@ fn strip_mass_mode_param(tool: &mut Tool, plural: &str) {
     }
 }
 
+/// Единый текст отказа «параметр `repo` не передан». Используется обеими
+/// ветками `call_tool` (основные инструменты и extension-tools) — модель
+/// должна видеть один и тот же отказ с перечнем доступных алиасов.
+fn missing_repo_message(aliases: &[String]) -> String {
+    format!(
+        "не передан параметр 'repo'. Доступные: {}. Укажите один из них либо задайте \
+         [mcp].default_repo в daemon.toml",
+        format_repo_list(aliases)
+    )
+}
+
+/// Перечень алиасов через запятую. Слишком длинный список не раздувает ни
+/// отказ, ни описания схем: после первых 20 идёт хвост с числом остальных.
+fn format_repo_list(aliases: &[String]) -> String {
+    const MAX_LISTED: usize = 20;
+    if aliases.len() > MAX_LISTED {
+        format!(
+            "{} … и ещё {} (полный список — get_stats)",
+            aliases[..MAX_LISTED].join(", "),
+            aliases.len() - MAX_LISTED
+        )
+    } else {
+        aliases.join(", ")
+    }
+}
+
+/// Объявляет ли схема инструмента ОБЯЗАТЕЛЬНЫЙ параметр `repo`: ключ есть в
+/// `properties` и он же перечислен в `required`. Инструменты с опциональным
+/// `repo` (`get_stats`) и без параметров (`health`) под правило не попадают —
+/// и подстановка умолчания, и переписывание описания им не нужны.
+fn schema_declares_repo(schema: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let has_prop = schema
+        .get("properties")
+        .and_then(|p| p.as_object())
+        .map(|props| props.contains_key("repo"))
+        .unwrap_or(false);
+    let is_required = schema
+        .get("required")
+        .and_then(|r| r.as_array())
+        .map(|req| req.iter().any(|v| v.as_str() == Some("repo")))
+        .unwrap_or(false);
+    has_prop && is_required
+}
+
+/// Передан ли в аргументах пригодный `repo`. Отсутствие ключа, значение
+/// `null` и пустая строка равнозначны «не передан».
+fn repo_param_present(args: &Option<serde_json::Map<String, serde_json::Value>>) -> bool {
+    args.as_ref()
+        .and_then(|m| m.get("repo"))
+        .map(|v| !(v.is_null() || v.as_str().map(|s| s.is_empty()).unwrap_or(false)))
+        .unwrap_or(false)
+}
+
+/// Переписать в схеме инструмента описание параметра `repo`: перечень
+/// доступных алиасов, а при заданном умолчании — ещё и снятие `repo` из
+/// `required` (сервер подставляет значение сам). По образцу
+/// [`strip_mass_mode_param`]: клон схемы, правка, `Arc::new`.
+fn annotate_repo_param(tool: &mut Tool, aliases: &[String], default: Option<&str>) {
+    let mut schema = tool.input_schema.as_ref().clone();
+    let Some(serde_json::Value::Object(props)) = schema.get_mut("properties") else {
+        return;
+    };
+    let Some(repo) = props.get_mut("repo") else {
+        return;
+    };
+    let desc = match default {
+        Some(alias) => format!(
+            "Алиас репозитория. Не передан — берётся '{}'. Доступные: {}.",
+            alias,
+            format_repo_list(aliases)
+        ),
+        None => format!(
+            "ОБЯЗАТЕЛЕН. Алиас репозитория. Доступные: {}.",
+            format_repo_list(aliases)
+        ),
+    };
+    match repo {
+        serde_json::Value::Object(obj) => {
+            obj.insert("description".to_string(), serde_json::Value::String(desc));
+        }
+        other => {
+            *other = serde_json::json!({ "type": "string", "description": desc });
+        }
+    }
+    if default.is_some() {
+        if let Some(serde_json::Value::Array(req)) = schema.get_mut("required") {
+            req.retain(|v| v.as_str() != Some("repo"));
+        }
+    }
+    tool.input_schema = Arc::new(schema);
+}
+
 /// Конвертация `IndexTool` (наш trait) в `rmcp::model::Tool` (формат для
 /// `tools/list`). `input_schema` ожидаем как JSON-объект; если пришло не
 /// объект — оборачиваем в пустой объект, чтобы не сломать клиент.
@@ -2066,7 +3929,98 @@ fn extension_tool_to_rmcp(t: &dyn IndexTool) -> Tool {
     tool.name = Cow::Owned(t.name().to_string());
     tool.description = Some(Cow::Owned(t.description().to_string()));
     tool.input_schema = Arc::new(schema_obj);
+    mark_read_only(&mut tool);
     tool
+}
+
+/// Пометить инструмент `readOnlyHint`. `serve` открывает индекс только на
+/// чтение, и ни один инструмент окружение не меняет. Без подсказки клиент
+/// вправе выполнять вызовы одного ответа модели по очереди (Claude Code так и
+/// делает), с ней — параллельно. Явно заданную подсказку не трогаем.
+fn mark_read_only(tool: &mut Tool) {
+    let annotations = tool
+        .annotations
+        .get_or_insert_with(ToolAnnotations::default);
+    if annotations.read_only_hint.is_none() {
+        annotations.read_only_hint = Some(true);
+    }
+}
+
+/// Обернуть будущее вызова инструмента общим пределом времени. `None` — ждём
+/// без ограничения (предел выключен конфигом), `Some(limit)` — по истечении
+/// предела возвращаем `Err(limit)`, не дожидаясь обработчика: клиент получает
+/// ошибку, а соединение из пула возвращается и очищается в `Drop for
+/// PooledStorage`.
+pub(crate) async fn with_tool_timeout<F: std::future::Future>(
+    limit: Option<Duration>,
+    fut: F,
+) -> Result<F::Output, Duration> {
+    match limit {
+        None => Ok(fut.await),
+        Some(limit) => tokio::time::timeout(limit, fut).await.map_err(|_| limit),
+    }
+}
+
+// ── Тесты заменяемой таблицы репозиториев ──────────────────────────────────
+
+#[cfg(test)]
+mod repo_snapshot_tests {
+    use super::*;
+
+    fn remote_entry(ip: &str) -> RepoEntry {
+        RepoEntry {
+            root_path: None,
+            storage: None,
+            ip: ip.to_string(),
+            port: crate::federation::client::DEFAULT_REMOTE_PORT,
+            is_local: false,
+            language: None,
+            processor: None,
+            unavailable: None,
+            git_config: RepoGitConfig::default(),
+        }
+    }
+
+    #[test]
+    fn replacement_is_visible_to_existing_server_clone() {
+        let server = CodeIndexServer::with_repos(BTreeMap::from([(
+            "old".to_string(),
+            remote_entry("192.0.2.10"),
+        )]));
+        let existing_session = server.clone();
+
+        server.repos.store(Arc::new(BTreeMap::from([(
+            "new".to_string(),
+            remote_entry("192.0.2.20"),
+        )])));
+
+        assert_eq!(existing_session.repo_aliases(), vec!["new".to_string()]);
+        let entry = existing_session
+            .resolve_repo("new")
+            .expect("новый alias должен быть виден существующему клону");
+        assert_eq!(entry.ip, "192.0.2.20");
+        assert!(existing_session.resolve_repo("old").is_err());
+    }
+
+    #[tokio::test]
+    async fn resolved_entry_survives_removal_from_table() {
+        let root = PathBuf::from("C:/repo-before-swap");
+        let storage = Storage::open_in_memory().expect("тестовая БД");
+        let server = CodeIndexServer::with_storage("kept", root.clone(), storage);
+        let entry = server
+            .resolve_repo("kept")
+            .expect("запись должна разрешиться до подмены");
+
+        server.repos.store(Arc::new(BTreeMap::new()));
+
+        assert_eq!(entry.local_root(), root.as_path());
+        assert!(entry.storage.is_some());
+        entry
+            .storage_pool()
+            .get()
+            .await
+            .expect("пул из принадлежащей копии должен оставаться жив");
+    }
 }
 
 // ── Тесты массового режима ([mcp].mass_mode_tools, v0.28.0) ────────────────
@@ -2114,7 +4068,10 @@ mod mass_mode_tests {
         assert!(props.contains_key("name"), "одиночный параметр цел");
         let desc = t.description.as_ref().unwrap();
         assert!(!desc.contains("МАССОВ"), "фраза обрезана: {desc}");
-        assert!(desc.contains("Тело функции"), "полезная часть описания цела");
+        assert!(
+            desc.contains("Тело функции"),
+            "полезная часть описания цела"
+        );
     }
 
     #[test]
@@ -2175,7 +4132,9 @@ mod mass_mode_tests {
         let router = CodeIndexServer::tool_router();
         for (name, _) in MASS_MODE_PARAMS {
             // BSL-инструменты приходят из расширения — в core-роутере их нет.
-            let Some(tool) = router.get(name) else { continue };
+            let Some(tool) = router.get(name) else {
+                continue;
+            };
             let desc = tool.description.as_deref().unwrap_or_default();
             assert!(
                 desc.contains(MASS_MODE_MARKER),
@@ -2217,16 +4176,28 @@ mod mass_mode_tests {
         // Порядок и состав элементов не изменились, ошибка осталась на своём месте.
         let results = out["results"].as_array().expect("массив результатов");
         assert_eq!(results.len(), 3);
-        assert!(results[0].get("_meta").is_none(), "у элемента служебного поля нет");
-        assert_eq!(results[2]["error"], serde_json::json!("storage pool: закрыт"));
+        assert!(
+            results[0].get("_meta").is_none(),
+            "у элемента служебного поля нет"
+        );
+        assert_eq!(
+            results[2]["error"],
+            serde_json::json!("storage pool: закрыт")
+        );
 
         // Зависимости слиты и дедуплицированы.
         assert_eq!(
             out["_meta"]["dependent_files"],
             serde_json::json!(["src/one.rs", "src/two.rs"])
         );
-        assert_eq!(out["_meta"]["file_mtimes"]["src/one.rs"], serde_json::json!(111));
-        assert_eq!(out["_meta"]["file_mtimes"]["src/two.rs"], serde_json::json!(222));
+        assert_eq!(
+            out["_meta"]["file_mtimes"]["src/one.rs"],
+            serde_json::json!(111)
+        );
+        assert_eq!(
+            out["_meta"]["file_mtimes"]["src/two.rs"],
+            serde_json::json!(222)
+        );
     }
 }
 
@@ -2253,10 +4224,9 @@ mod param_alias_tests {
         assert_eq!(by_symbol.function_name, "ПолучитьОписаниеWS");
 
         // Канонический ключ по-прежнему работает.
-        let canon: FunctionNameParams = serde_json::from_value(
-            serde_json::json!({"repo": "ut", "function_name": "X"}),
-        )
-        .expect("канонический ключ function_name");
+        let canon: FunctionNameParams =
+            serde_json::from_value(serde_json::json!({"repo": "ut", "function_name": "X"}))
+                .expect("канонический ключ function_name");
         assert_eq!(canon.function_name, "X");
     }
 
@@ -2312,6 +4282,898 @@ mod param_alias_tests {
             serde_json::from_value(serde_json::json!({"repo": "ut", "pattern": "ИмяФункции"}))
                 .expect("grep_text должен принимать pattern");
         assert_eq!(text.pattern.as_deref(), Some("ИмяФункции"));
+    }
+
+    // ── Синонимы ключей, которые раньше отбрасывались молча (issue #22) ─────
+
+    // `glob` — то же, что `path_glob`: так называется фильтр у встроенного
+    // поиска в ряде клиентов. Отброшенный ключ давал ответ без отбора, внешне
+    // неотличимый от правильного.
+    #[test]
+    fn glob_принимается_как_синоним_path_glob() {
+        let code: GrepCodeParams = serde_json::from_value(
+            serde_json::json!({"repo": "cs", "regex": "Bootstrap", "glob": "**/Core/**"}),
+        )
+        .expect("grep_code должен принимать glob");
+        assert_eq!(code.glob.as_deref(), Some("**/Core/**"));
+        assert_eq!(
+            path_glob_from_params(code.path_glob, code.glob).as_deref(),
+            Some("**/Core/**")
+        );
+
+        // Заданы оба — главнее канонический ключ.
+        let both: GrepCodeParams = serde_json::from_value(
+            serde_json::json!({"repo": "cs", "regex": "x", "glob": "*.md", "path_glob": "src/**"}),
+        )
+        .expect("оба ключа принимаются");
+        assert_eq!(
+            path_glob_from_params(both.path_glob, both.glob).as_deref(),
+            Some("src/**")
+        );
+
+        // Пустой алиас не должен маскировать канонический ключ.
+        assert_eq!(
+            path_glob_from_params(Some("src/**".into()), Some("  ".into())).as_deref(),
+            Some("src/**")
+        );
+
+        // У grep_text тот же ключ.
+        let text: GrepTextParams =
+            serde_json::from_value(serde_json::json!({"repo": "cs", "glob": "**/*.md"}))
+                .expect("grep_text должен принимать glob");
+        assert_eq!(text.glob.as_deref(), Some("**/*.md"));
+    }
+
+    // `start_line`/`end_line` — имена встроенных инструментов чтения: без них
+    // вместо строк 1-5 приходил файл целиком.
+    #[test]
+    fn start_line_и_end_line_сводятся_к_диапазону() {
+        let p: ReadFileParams = serde_json::from_value(serde_json::json!({
+            "repo": "cs", "path": "App/Program.cs", "start_line": 1, "end_line": 5
+        }))
+        .expect("read_file должен принимать start_line/end_line");
+        assert_eq!(
+            read_range_from_params(p.line_start, p.line_end, p.start_line, p.end_line),
+            (Some(1), Some(5))
+        );
+
+        // Канонические ключи главнее.
+        assert_eq!(
+            read_range_from_params(Some(10), Some(20), Some(1), Some(5)),
+            (Some(10), Some(20))
+        );
+    }
+
+    // `depth` — короткое имя `max_depth` у get_call_tree: ключ принимался
+    // молча, а обход шёл на дефолтной глубине.
+    #[test]
+    fn depth_принимается_как_синоним_max_depth() {
+        let p: CallTreeParams = serde_json::from_value(
+            serde_json::json!({"repo": "ut", "root": "ОбработкаПроведения", "depth": 5}),
+        )
+        .expect("get_call_tree должен принимать depth");
+        assert_eq!(p.depth, Some(5));
+        assert!(p.max_depth.is_none());
+    }
+
+    // get_callers/get_callees принимают сужение по файлу вызова.
+    #[test]
+    fn callers_params_принимают_path_glob() {
+        let p: FunctionNameParams = serde_json::from_value(serde_json::json!({
+            "repo": "cs", "function_name": "Dispose", "path_glob": "**/Api/**"
+        }))
+        .expect("path_glob должен приниматься");
+        assert_eq!(p.path_glob.as_deref(), Some("**/Api/**"));
+    }
+}
+
+// ── Нераспознанные ключи аргументов (issue #22) ───────────────────────────
+
+#[cfg(test)]
+mod unknown_params_tests {
+    use super::*;
+
+    fn server() -> CodeIndexServer {
+        CodeIndexServer::with_repos(std::collections::BTreeMap::new())
+    }
+
+    fn args(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        value.as_object().cloned().expect("объект аргументов")
+    }
+
+    #[test]
+    fn invalid_read_file_arguments_keep_unknown_parameter_diagnostics() {
+        let server = server();
+        let input = serde_json::json!({"repo": "cs", "file_path": "README.md"});
+        let diagnostics = server.param_diagnostics("read_file", Some(&args(input.clone())));
+        let cause = serde_json::from_value::<ReadFileParams>(input).unwrap_err();
+        let message = format!("failed to deserialize parameters: {cause}");
+        let error = CallToolResult::error(vec![ContentBlock::text(&message)]);
+        let result = server
+            .finish(&None, "read_file", Ok(error.clone()), &diagnostics)
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        let text = &result.content[0].as_text().unwrap().text;
+        assert!(text.starts_with(&message));
+        assert!(text.contains("Используйте `path` вместо `file_path`"));
+        let data = result.structured_content.unwrap();
+        assert_eq!(data["unknown_params"], serde_json::json!(["file_path"]));
+        assert_eq!(data["did_you_mean"]["file_path"], "path");
+        assert!(data["allowed_params"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key == "path"));
+        let control = server
+            .finish(
+                &None,
+                "read_file",
+                Ok(error.clone()),
+                &ParamDiagnostics::default(),
+            )
+            .unwrap();
+        assert_eq!(control, error);
+    }
+
+    #[test]
+    fn search_conflict_reports_actual_precedence_and_values() {
+        for tool in ["grep_code", "grep_text"] {
+            for (input, key, ignored_count) in [
+                (
+                    serde_json::json!({"pattern": "needle", "regex": "true"}),
+                    "regex",
+                    1,
+                ),
+                (
+                    serde_json::json!({"pattern": "needle", "query": "true"}),
+                    "query",
+                    1,
+                ),
+                (
+                    serde_json::json!({"regex": "true", "query": "false"}),
+                    "regex",
+                    1,
+                ),
+                (
+                    serde_json::json!({"pattern": "needle", "regex": "true", "query": "false"}),
+                    "regex",
+                    2,
+                ),
+                (
+                    serde_json::json!({"pattern": "needle", "regex": "needle"}),
+                    "regex",
+                    1,
+                ),
+            ] {
+                let diagnostics = server().param_diagnostics(tool, Some(&args(input.clone())));
+                assert!(diagnostics.names.is_empty());
+                let conflict = diagnostics.search_conflict.unwrap();
+                assert_eq!(conflict["used"]["key"], key, "{tool}: {input}");
+                assert_eq!(conflict["used"]["value"], input[key]);
+                assert_eq!(conflict["used"]["value_truncated"], false);
+                let ignored = conflict["ignored"].as_array().unwrap();
+                assert_eq!(ignored.len(), ignored_count);
+                for entry in ignored {
+                    assert_ne!(entry["key"], key);
+                    assert_eq!(entry["value"], input[entry["key"].as_str().unwrap()]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn search_conflict_respects_empty_null_and_invalid_arguments() {
+        for tool in ["grep_code", "grep_text"] {
+            for input in [
+                serde_json::json!({"pattern": "needle"}),
+                serde_json::json!({"query": "true", "regex": null}),
+                serde_json::json!({}),
+                serde_json::json!({"pattern": "needle", "regex": true}),
+            ] {
+                assert!(grep_search_conflict(tool, &args(input)).is_none());
+            }
+            let input = args(serde_json::json!({"pattern": "needle", "regex": " \t", "query": ""}));
+            assert!(grep_search_conflict(tool, &input).is_none());
+        }
+        for tool in ["list_files", "grep_body"] {
+            assert!(grep_search_conflict(
+                tool,
+                &args(serde_json::json!({"pattern": "needle", "regex": "true"}))
+            )
+            .is_none());
+        }
+    }
+
+    #[test]
+    fn search_conflict_bounds_unicode_previews() {
+        let conflict = grep_search_conflict(
+            "grep_code",
+            &args(serde_json::json!({
+                "pattern": "Ж".repeat(100000), "regex": "🦀".repeat(257)
+            })),
+        )
+        .unwrap();
+        assert_eq!(
+            conflict["used"]["value"].as_str().unwrap().chars().count(),
+            256
+        );
+        assert_eq!(conflict["used"]["value_truncated"], true);
+        assert_eq!(conflict["ignored"][0]["value"], "Ж".repeat(256));
+        assert_eq!(conflict["ignored"][0]["value_truncated"], true);
+        assert!(serde_json::to_vec(&conflict).unwrap().len() < 3000);
+    }
+
+    #[test]
+    fn search_conflict_survives_repeated_delivery_and_multi_cap() {
+        let server = server();
+        let diagnostics = server.param_diagnostics(
+            "grep_code",
+            Some(&args(serde_json::json!({
+                "pattern": "needle", "regex": "true", "unrecognized": true
+            }))),
+        );
+        let source = serde_json::json!({"result": {
+            "repos": [{"repo": "alpha", "status": "ok", "payload": {"result": {
+                "files": {"sample.rs": [format!("1: {}", "x".repeat(10000))]}, "shown": 1
+            }}}], "shown": 1, "complete": true, "truncated": false
+        }});
+        for _ in 0..2 {
+            let result = server
+                .finish_with_budget(
+                    &Some("conflict".into()),
+                    "grep_code",
+                    Ok(CallToolResult::structured(source.clone())),
+                    &diagnostics,
+                    Some(5000),
+                )
+                .unwrap();
+            assert!(serde_json::to_vec(&result).unwrap().len() <= 5000);
+            let payload = synchronized_payload(&result);
+            assert_eq!(
+                payload["search_param_conflict"],
+                *diagnostics.search_conflict.as_ref().unwrap()
+            );
+            assert_eq!(
+                payload["unknown_params"],
+                serde_json::json!(["unrecognized"])
+            );
+            assert_eq!(payload["result"]["truncated"], true);
+        }
+        // Core/router text-only ответы несут ту же диагностику, включая пустую выдачу.
+        let text = CallToolResult::success(vec![ContentBlock::text("{\"result\":{\"shown\":0}}")]);
+        let result = annotate_param_diagnostics(text, &diagnostics);
+        let value = serde_json::to_value(result).unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(value["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["search_param_conflict"]["used"]["value"], "true");
+        assert_eq!(payload["result"]["shown"], 0);
+    }
+
+    fn finalization_payload() -> serde_json::Value {
+        serde_json::json!({
+            "result": {
+                "repos": [
+                    {"repo": "alpha", "status": "ok", "payload": {
+                        "result": ["/α/\"quoted\"\\full.rs | rust | 1 lines | 1B"],
+                        "_meta": {"dependent_files": ["/α/\"quoted\"\\full.rs"]}
+                    }},
+                    {"repo": "beta", "status": "ok", "payload": {
+                        "result": [format!("/{}.rs | rust | 1 lines | 1B", "Ж\"\\".repeat(10000))],
+                        "hint": "Сохранить это предупреждение полностью"
+                    }}
+                ],
+                "shown": 2, "complete": true, "truncated": false
+            },
+            "_meta": {}
+        })
+    }
+
+    fn synchronized_payload(result: &CallToolResult) -> serde_json::Value {
+        let value = serde_json::to_value(result).unwrap();
+        let text: serde_json::Value =
+            serde_json::from_str(value["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text, value["structuredContent"]);
+        assert!(text.get("_meta").is_none());
+        text
+    }
+
+    #[tokio::test]
+    async fn multi_finalization_rejects_huge_unknown_key_after_execution() {
+        let server = server();
+        let mut arguments = args(serde_json::json!({
+            "repos": ["alpha", "beta"], "max_response_bytes": 48000, "limit": 1
+        }));
+        let huge = "x".repeat(100000);
+        arguments.insert(huge.clone(), serde_json::json!(true));
+        let unknown = server.param_diagnostics("list_files", Some(&arguments));
+        assert!(unknown.names.contains(&huge));
+        let bytes = multi_repo::resolve_response_bytes(&arguments).unwrap();
+        let value = server
+            .execute_multi_repo(
+                "list_files",
+                serde_json::Value::Object(arguments),
+                vec!["alpha".into(), "beta".into()],
+                server.repos.load_full(),
+                bytes,
+            )
+            .await
+            .unwrap();
+        let error = server
+            .finish_with_budget(
+                &None,
+                "list_files",
+                Ok(CallToolResult::structured(value)),
+                &unknown,
+                Some(bytes),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+        assert!(error.message.contains("диагностики неизвестных параметров"));
+        assert!(!error.message.contains(&huge));
+        assert!(serde_json::to_vec(&error).unwrap().len() < 1000);
+    }
+
+    #[test]
+    fn multi_finalization_caps_after_unknown_warning_dedup_and_internal_cleanup() {
+        let server = server();
+        let unknown = server.param_diagnostics(
+            "list_files",
+            Some(&args(serde_json::json!({"ordinary_unknown": true}))),
+        );
+        let result = server
+            .finish_with_budget(
+                &Some("cap-session".into()),
+                "list_files",
+                Ok(CallToolResult::structured(finalization_payload())),
+                &unknown,
+                Some(5000),
+            )
+            .unwrap();
+        assert!(serde_json::to_vec(&result).unwrap().len() <= 5000);
+        let payload = synchronized_payload(&result);
+        assert_eq!(
+            payload["unknown_params"],
+            serde_json::json!(["ordinary_unknown"])
+        );
+        assert!(payload["unknown_params_note"]
+            .as_str()
+            .unwrap()
+            .contains("ordinary_unknown"));
+        let groups = &payload["result"]["repos"];
+        assert_eq!(groups[0]["repo"], "alpha");
+        assert_eq!(groups[1]["repo"], "beta");
+        assert_eq!(
+            groups[0]["payload"]["result"][0],
+            "/α/\"quoted\"\\full.rs | rust | 1 lines | 1B",
+        );
+        assert!(groups[0]["payload"].get("_meta").is_none());
+        assert_eq!(
+            groups[1]["warnings"]["hint"],
+            "Сохранить это предупреждение полностью",
+        );
+        assert_eq!(payload["result"]["shown"], 1);
+        assert_eq!(payload["result"]["complete"], false);
+        assert_eq!(payload["result"]["truncated"], true);
+
+        assert!(groups[1].get("payload").is_none());
+        let wide_budget = serde_json::to_vec(&CallToolResult::structured(finalization_payload()))
+            .unwrap()
+            .len()
+            + 5000;
+        let repeated = server
+            .finish_with_budget(
+                &Some("cap-session".into()),
+                "list_files",
+                Ok(CallToolResult::structured(finalization_payload())),
+                &unknown,
+                Some(wide_budget),
+            )
+            .unwrap();
+        assert!(serde_json::to_vec(&repeated).unwrap().len() <= wide_budget);
+        let payload = synchronized_payload(&repeated);
+        assert_eq!(payload["result"]["shown"], 1);
+        assert_eq!(
+            payload["unknown_params"],
+            serde_json::json!(["ordinary_unknown"])
+        );
+        assert_eq!(payload["result"]["repos"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            payload["result"]["repos"][0]["payload"]["rows_elided_already_delivered"],
+            1
+        );
+        assert_eq!(
+            payload["result"]["repos"][1]["payload"]["result"],
+            finalization_payload()["result"]["repos"][1]["payload"]["result"]
+        );
+
+        let third = server
+            .finish_with_budget(
+                &Some("cap-session".into()),
+                "list_files",
+                Ok(CallToolResult::structured(finalization_payload())),
+                &unknown,
+                Some(wide_budget),
+            )
+            .unwrap();
+        assert!(serde_json::to_vec(&third).unwrap().len() <= wide_budget);
+        let payload = synchronized_payload(&third);
+        assert_eq!(payload["result"]["shown"], 0);
+        for group in payload["result"]["repos"].as_array().unwrap() {
+            assert_eq!(group["payload"]["result"], serde_json::json!([]));
+            assert_eq!(group["payload"]["rows_elided_already_delivered"], 1);
+        }
+    }
+
+    #[test]
+    fn multi_finalization_cap_error_preserves_delivery_state() {
+        let server = server();
+        let session = Some("failed-cap".to_string());
+        let mut payload = finalization_payload();
+        let old_alpha = payload["result"]["repos"][0]["payload"].clone();
+        server
+            .finish(
+                &session,
+                "list_files|alpha",
+                Ok(CallToolResult::structured(old_alpha)),
+                &ParamDiagnostics::default(),
+            )
+            .unwrap();
+        payload["result"]["repos"][0]["payload"]["result"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!("new-alpha.rs"));
+        let error = server
+            .finish_with_budget(
+                &session,
+                "list_files",
+                Ok(CallToolResult::structured(payload.clone())),
+                &ParamDiagnostics::default(),
+                Some(1),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+        assert_eq!(server.dedup.stats(), (1, 0));
+
+        let budget = serde_json::to_vec(&CallToolResult::structured(payload.clone()))
+            .unwrap()
+            .len()
+            + 5000;
+        let delivered = server
+            .finish_with_budget(
+                &session,
+                "list_files",
+                Ok(CallToolResult::structured(payload.clone())),
+                &ParamDiagnostics::default(),
+                Some(budget),
+            )
+            .unwrap();
+        assert!(serde_json::to_vec(&delivered).unwrap().len() <= budget);
+        let delivered = synchronized_payload(&delivered);
+        assert_eq!(delivered["result"]["shown"], 2);
+        let groups = &delivered["result"]["repos"];
+        assert_eq!(
+            groups[0]["payload"]["result"],
+            serde_json::json!(["new-alpha.rs"])
+        );
+        assert_eq!(groups[0]["payload"]["rows_elided_already_delivered"], 1);
+        assert_eq!(
+            groups[1]["payload"]["result"],
+            payload["result"]["repos"][1]["payload"]["result"]
+        );
+        assert_eq!(server.dedup.stats(), (1, 1));
+
+        let repeated = server
+            .finish_with_budget(
+                &session,
+                "list_files",
+                Ok(CallToolResult::structured(payload)),
+                &ParamDiagnostics::default(),
+                Some(budget),
+            )
+            .unwrap();
+        let repeated = synchronized_payload(&repeated);
+        assert_eq!(repeated["result"]["shown"], 0);
+        assert_eq!(
+            repeated["result"]["repos"][0]["payload"]["rows_elided_already_delivered"],
+            2
+        );
+        assert_eq!(
+            repeated["result"]["repos"][1]["payload"]["rows_elided_already_delivered"],
+            1
+        );
+    }
+
+    #[test]
+    fn multi_finalization_preserves_mixed_groups_and_warnings() {
+        let server = server();
+        let session = Some("mixed-groups".to_string());
+        let mut payload = finalization_payload();
+        let annotations = serde_json::json!({
+            "stale_index": {"stale": true},
+            "file_annotations": {"generated.rs": {"derived": true}},
+            "file_annotations_hint": "Не редактировать производный файл",
+            "file_annotations_incomplete": {"complete": false}
+        });
+        for group in payload["result"]["repos"].as_array_mut().unwrap() {
+            for (key, value) in annotations.as_object().unwrap() {
+                group["payload"][key] = value.clone();
+            }
+        }
+        let non_tabular = serde_json::json!({
+            "repo": "summary", "status": "ok", "payload": {"result": {"summary": "ready"}}
+        });
+        let skipped =
+            serde_json::json!({"repo": "skipped", "status": "skipped", "reason": "limit"});
+        let error = serde_json::json!({
+            "repo": "failed", "status": "error", "payload": {"result": {"error": "unavailable"}}
+        });
+        let groups = payload["result"]["repos"].as_array_mut().unwrap();
+        groups.insert(1, non_tabular.clone());
+        groups.insert(2, error.clone());
+        groups.push(skipped.clone());
+        payload["result"]["complete"] = serde_json::json!(false);
+        payload["result"]["truncated"] = serde_json::json!(true);
+        let capped = server
+            .finish_with_budget(
+                &session,
+                "list_files",
+                Ok(CallToolResult::structured(payload.clone())),
+                &ParamDiagnostics::default(),
+                Some(10000),
+            )
+            .unwrap();
+        assert!(serde_json::to_vec(&capped).unwrap().len() <= 10000);
+        let capped = synchronized_payload(&capped);
+        let groups = &capped["result"]["repos"];
+        assert_eq!(groups[1], non_tabular);
+        assert_eq!(groups[2], error);
+        assert_eq!(groups[4], skipped);
+        assert_eq!(groups[0]["repo"], "alpha");
+        assert_eq!(groups[3]["repo"], "beta");
+        assert!(groups[0].get("payload").is_some());
+        assert!(groups[3].get("payload").is_none());
+        for (key, value) in annotations.as_object().unwrap() {
+            assert_eq!(&groups[0]["payload"][key], value);
+            assert_eq!(&groups[3]["warnings"][key], value);
+        }
+        assert_eq!(capped["result"]["shown"], 1);
+        assert_eq!(capped["result"]["complete"], false);
+        assert_eq!(capped["result"]["truncated"], true);
+
+        let budget = serde_json::to_vec(&CallToolResult::structured(payload.clone()))
+            .unwrap()
+            .len()
+            + 5000;
+        let repeated = server
+            .finish_with_budget(
+                &session,
+                "list_files",
+                Ok(CallToolResult::structured(payload)),
+                &ParamDiagnostics::default(),
+                Some(budget),
+            )
+            .unwrap();
+        let repeated = synchronized_payload(&repeated);
+        let groups = &repeated["result"]["repos"];
+        assert_eq!(groups[0]["payload"]["rows_elided_already_delivered"], 1);
+        assert_eq!(groups[3]["payload"]["result"].as_array().unwrap().len(), 1);
+        assert_eq!(groups[1], non_tabular);
+        assert_eq!(groups[2], error);
+        assert_eq!(groups[4], skipped);
+    }
+
+    #[test]
+    fn multi_finalization_without_session_or_dedup_keeps_rows() {
+        for (enabled, session) in [(true, None), (false, Some("disabled".to_string()))] {
+            let mut server = server();
+            server.dedup = Arc::new(SessionDedup::new(enabled));
+            let payload = serde_json::json!({"result": {
+                "repos": [{"repo": "alpha", "status": "ok", "payload": {"result": ["A"]}}],
+                "shown": 1, "complete": true, "truncated": false
+            }});
+            for _ in 0..2 {
+                let result = server
+                    .finish_with_budget(
+                        &session,
+                        "list_files",
+                        Ok(CallToolResult::structured(payload.clone())),
+                        &ParamDiagnostics::default(),
+                        Some(5000),
+                    )
+                    .unwrap();
+                assert_eq!(synchronized_payload(&result), payload);
+            }
+            assert_eq!(server.dedup.stats(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn multi_finalization_waits_for_delivery_commit_or_abort() {
+        use std::sync::mpsc;
+
+        for commit in [false, true] {
+            let server = Arc::new(server());
+            let session = Some("concurrent-finalization".to_string());
+            let mut delivery = server.dedup.begin_delivery(session.as_deref());
+            for (repo, row) in [("alpha", "A"), ("beta", "B")] {
+                let response = CallToolResult::structured(serde_json::json!({"result": [row]}));
+                delivery.process(
+                    &format!("list_files|{repo}"),
+                    &serde_json::to_string(&response).unwrap(),
+                );
+            }
+            let payload = serde_json::json!({"result": {
+                "repos": [
+                    {"repo": "alpha", "status": "ok", "payload": {"result": ["A", "C"]}},
+                    {"repo": "beta", "status": "ok", "payload": {"result": ["B"]}}
+                ],
+                "shown": 3, "complete": true, "truncated": false
+            }});
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let other = Arc::clone(&server);
+            let other_session = session.clone();
+            let other_payload = payload.clone();
+            let worker = std::thread::spawn(move || {
+                ready_tx.send(()).unwrap();
+                let result = other.finish_with_budget(
+                    &other_session,
+                    "list_files",
+                    Ok(CallToolResult::structured(other_payload)),
+                    &ParamDiagnostics::default(),
+                    Some(5000),
+                );
+                done_tx.send(result).unwrap();
+            });
+            ready_rx.recv().unwrap();
+            assert!(matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            if commit {
+                delivery.commit(["list_files|alpha"]);
+            } else {
+                drop(delivery);
+            }
+            let delivered = done_rx.recv().unwrap().unwrap();
+            worker.join().unwrap();
+            let delivered = synchronized_payload(&delivered);
+            let groups = &delivered["result"]["repos"];
+            assert_eq!(
+                groups[0]["payload"]["result"],
+                if commit {
+                    serde_json::json!(["C"])
+                } else {
+                    serde_json::json!(["A", "C"])
+                }
+            );
+            assert_eq!(groups[1]["payload"]["result"], serde_json::json!(["B"]));
+            if commit {
+                assert_eq!(groups[0]["payload"]["rows_elided_already_delivered"], 1);
+            }
+            let repeated = server
+                .finish_with_budget(
+                    &session,
+                    "list_files",
+                    Ok(CallToolResult::structured(payload)),
+                    &ParamDiagnostics::default(),
+                    Some(5000),
+                )
+                .unwrap();
+            let repeated = synchronized_payload(&repeated);
+            assert_eq!(repeated["result"]["shown"], 0);
+            assert_eq!(
+                repeated["result"]["repos"][0]["payload"]["rows_elided_already_delivered"],
+                2
+            );
+            assert_eq!(
+                repeated["result"]["repos"][1]["payload"]["rows_elided_already_delivered"],
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn multi_and_single_share_dedup_with_original_cached_response() {
+        for single_first in [false, true] {
+            let server = server();
+            let session = Some("shared-cache".to_string());
+            let unknown = ParamDiagnostics::default();
+            let original = CallToolResult::structured(serde_json::json!({
+                "result": ["cached.rs"], "_meta": {}
+            }));
+            let key = Some("alpha|list_files|delivery-regression".to_string());
+            server.maybe_cache(
+                &key,
+                "alpha",
+                &Ok(original.clone()),
+                server.cache.epoch("alpha"),
+            );
+            let cache_key = key.as_deref().unwrap();
+            let cached = server.cache.get(cache_key).unwrap();
+            let from_cache: CallToolResult = serde_json::from_str(&cached).unwrap();
+            assert_eq!(
+                serde_json::to_value(&from_cache).unwrap(),
+                serde_json::to_value(&original).unwrap()
+            );
+            let multi_payload = serde_json::json!({"result": {
+                "repos": [{
+                    "repo": "alpha", "status": "ok",
+                    "payload": {"result": ["cached.rs"], "_meta": {}}
+                }],
+                "shown": 1, "complete": true, "truncated": false
+            }});
+            if single_first {
+                let single = server
+                    .finish(
+                        &session,
+                        "list_files|alpha",
+                        Ok(from_cache.clone()),
+                        &unknown,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    synchronized_payload(&single)["result"],
+                    serde_json::json!(["cached.rs"])
+                );
+            }
+            let multi = server
+                .finish_with_budget(
+                    &session,
+                    "list_files",
+                    Ok(CallToolResult::structured(multi_payload)),
+                    &unknown,
+                    Some(5000),
+                )
+                .unwrap();
+            let multi = synchronized_payload(&multi);
+            assert_eq!(multi["result"]["shown"], usize::from(!single_first));
+            if single_first {
+                assert_eq!(
+                    multi["result"]["repos"][0]["payload"]["rows_elided_already_delivered"],
+                    1
+                );
+            } else {
+                assert_eq!(
+                    multi["result"]["repos"][0]["payload"]["result"],
+                    serde_json::json!(["cached.rs"])
+                );
+            }
+            let single = server
+                .finish(&session, "list_files|alpha", Ok(from_cache), &unknown)
+                .unwrap();
+            let single = synchronized_payload(&single);
+            assert_eq!(single["result"], serde_json::json!([]));
+            assert_eq!(single["rows_elided_already_delivered"], 1);
+            assert_eq!(server.cache.get(cache_key).unwrap(), cached);
+        }
+    }
+
+    #[test]
+    fn multi_finalization_preserves_normal_response_and_rejects_tiny_budget() {
+        let server = server();
+        let payload = serde_json::json!({"result": {
+            "repos": [{"repo": "alpha", "status": "ok", "payload": {"result": ["complete.rs"]}}],
+            "shown": 1, "complete": true, "truncated": false
+        }});
+        let normal = server
+            .finish_with_budget(
+                &None,
+                "list_files",
+                Ok(CallToolResult::structured(payload.clone())),
+                &ParamDiagnostics::default(),
+                Some(48000),
+            )
+            .unwrap();
+        assert_eq!(synchronized_payload(&normal), payload);
+        let error = server
+            .finish_with_budget(
+                &None,
+                "list_files",
+                Ok(CallToolResult::structured(payload)),
+                &ParamDiagnostics::default(),
+                Some(1),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+    }
+
+    // Ключ вне схемы инструмента попадает в список нераспознанных, ключи схемы
+    // — нет: схема ядра порождается из params-структуры и потому полна.
+    #[test]
+    fn неизвестный_ключ_отличается_от_известного() {
+        let unknown = server().param_diagnostics(
+            "grep_code",
+            Some(&args(serde_json::json!({
+                "repo": "cs", "regex": "Bootstrap", "file_pattern": "**/Core/**"
+            }))),
+        );
+        assert_eq!(unknown.names, vec!["file_pattern".to_string()]);
+        assert!(
+            unknown.allowed.iter().any(|k| k == "path_glob"),
+            "допустимые ключи перечислены: {:?}",
+            unknown.allowed
+        );
+
+        // Синоним, объявленный полем структуры, — уже «известный» ключ.
+        let known = server().param_diagnostics(
+            "grep_code",
+            Some(&args(
+                serde_json::json!({"repo": "cs", "regex": "x", "glob": "**/Core/**"}),
+            )),
+        );
+        assert!(known.names.is_empty());
+    }
+
+    // Ответ получает и список ключей, и примечание с допустимыми — в форме
+    // core-tool (вложенный JSON в content[*].text).
+    #[test]
+    fn ответ_несёт_неизвестные_ключи_и_допустимые() {
+        let unknown = server().param_diagnostics(
+            "read_file",
+            Some(&args(
+                serde_json::json!({"repo": "cs", "path": "a.cs", "line_from": 1}),
+            )),
+        );
+        assert_eq!(unknown.names, vec!["line_from".to_string()]);
+
+        let inner = serde_json::json!({"result": {"content": "…"}, "_meta": {}});
+        let res: CallToolResult = serde_json::from_value(serde_json::json!({
+            "content": [{"type": "text", "text": inner.to_string()}],
+        }))
+        .expect("CallToolResult из JSON");
+
+        let patched = annotate_param_diagnostics(res, &unknown);
+        let value = serde_json::to_value(&patched).expect("сериализация ответа");
+        let text = value["content"][0]["text"]
+            .as_str()
+            .expect("текстовый ответ");
+        let parsed: serde_json::Value = serde_json::from_str(text).expect("валидный JSON");
+        assert_eq!(
+            parsed["unknown_params"],
+            serde_json::json!(["line_from"]),
+            "ключ назван в ответе"
+        );
+        let note = parsed["unknown_params_note"].as_str().expect("примечание");
+        assert!(note.contains("line_from"), "примечание: {note}");
+        assert!(note.contains("line_start"), "допустимые ключи: {note}");
+        assert!(note.contains("start_line"), "синоним тоже допустим: {note}");
+        // Данные ответа не потеряны.
+        assert_eq!(parsed["result"]["content"], serde_json::json!("…"));
+    }
+
+    // Корректный вызов предупреждения не получает: поле не должно появляться
+    // на каждом ответе.
+    #[test]
+    fn корректный_вызов_предупреждения_не_получает() {
+        let unknown = server().param_diagnostics(
+            "read_file",
+            Some(&args(serde_json::json!({
+                "repo": "cs", "path": "a.cs", "line_start": 1, "line_end": 5
+            }))),
+        );
+        assert!(unknown.names.is_empty());
+
+        let res: CallToolResult = serde_json::from_value(serde_json::json!({
+            "content": [{"type": "text", "text": "{\"result\": []}"}],
+        }))
+        .expect("CallToolResult из JSON");
+        let before = serde_json::to_value(&res).unwrap();
+        let after = serde_json::to_value(annotate_param_diagnostics(res, &unknown)).unwrap();
+        assert_eq!(before, after);
+    }
+
+    // Ответ не в форме JSON (или вообще текст) правкой не ломается.
+    #[test]
+    fn не_json_ответ_проходит_без_изменений() {
+        let unknown = ParamDiagnostics {
+            names: vec!["junk".to_string()],
+            allowed: vec!["repo".to_string()],
+            ..Default::default()
+        };
+        let res: CallToolResult = serde_json::from_value(serde_json::json!({
+            "content": [{"type": "text", "text": "не json"}],
+        }))
+        .expect("CallToolResult из JSON");
+        let value = serde_json::to_value(annotate_param_diagnostics(res, &unknown)).unwrap();
+        assert_eq!(value["content"][0]["text"], serde_json::json!("не json"));
     }
 }
 
@@ -2371,6 +5233,7 @@ mod conditional_registration_tests {
             language: language.map(String::from),
             processor: None,
             unavailable: None,
+            git_config: RepoGitConfig::default(),
         }
     }
 
@@ -2384,7 +5247,9 @@ mod conditional_registration_tests {
 
         let server = CodeIndexServer::with_repos_and_registry(repos, reg);
         // bsl не активен (есть только python-репо), tools нет.
-        assert!(server.active_language_names().contains(&"python".to_string()));
+        assert!(server
+            .active_language_names()
+            .contains(&"python".to_string()));
         assert_eq!(server.extension_tools_count(), 0);
     }
 
@@ -2431,6 +5296,24 @@ mod conditional_registration_tests {
     }
 
     #[test]
+    fn extension_tool_to_rmcp_marks_read_only() {
+        let rmcp_tool = extension_tool_to_rmcp(&FakeBslTool);
+        let hint = rmcp_tool.annotations.and_then(|a| a.read_only_hint);
+        assert_eq!(hint, Some(true), "extension-tool должен нести readOnlyHint");
+    }
+
+    #[test]
+    fn core_tools_are_marked_read_only() {
+        let server = CodeIndexServer::with_repos(BTreeMap::new());
+        let tools = server.tool_router.list_all();
+        assert!(!tools.is_empty());
+        for tool in tools {
+            let hint = tool.annotations.as_ref().and_then(|a| a.read_only_hint);
+            assert_eq!(hint, Some(true), "'{}' без readOnlyHint", tool.name);
+        }
+    }
+
+    #[test]
     fn get_tool_finds_extension_by_name() {
         // Серверу даётся фейковый bsl-процессор; его tool должен быть
         // доступен через `get_tool` наравне с core-tools.
@@ -2474,9 +5357,7 @@ mod conditional_registration_tests {
         new_set.insert("bsl".to_string());
         server.reload_extensions(new_set).await;
 
-        assert!(server
-            .active_language_names()
-            .contains(&"bsl".to_string()));
+        assert!(server.active_language_names().contains(&"bsl".to_string()));
         assert_eq!(
             server.extension_tools_count(),
             1,
@@ -2513,7 +5394,9 @@ mod cache_policy_tests {
             assert!(is_transient_failure(&v), "статус {status} — отказ");
         }
         // Ответ инструмента об ошибке.
-        assert!(is_transient_failure(&json!({ "error": "Файл 'x' не найден" })));
+        assert!(is_transient_failure(
+            &json!({ "error": "Файл 'x' не найден" })
+        ));
     }
 
     /// Нормальные ответы под правило не подпадают — иначе кэш перестанет работать.
@@ -2523,11 +5406,17 @@ mod cache_policy_tests {
         assert!(!is_transient_failure(&json!({ "result": [1, 2, 3] })));
         // Пустой результат — это данные, а не отказ (для него отдельное правило —
         // короткий срок хранения, а не отказ от кэширования).
-        assert!(!is_transient_failure(&json!({ "result": [], "hint": "0 совпадений" })));
+        assert!(!is_transient_failure(
+            &json!({ "result": [], "hint": "0 совпадений" })
+        ));
         // Поле status со значением вне списка отказов.
-        assert!(!is_transient_failure(&json!({ "result": {}, "status": "ok" })));
+        assert!(!is_transient_failure(
+            &json!({ "result": {}, "status": "ok" })
+        ));
         // Плоский ответ stat_file.
-        assert!(!is_transient_failure(&json!({ "path": "a.rs", "exists": true })));
+        assert!(!is_transient_failure(
+            &json!({ "path": "a.rs", "exists": true })
+        ));
     }
 
     /// Содержательная часть достаётся из всех трёх форм ответа.
@@ -2561,8 +5450,16 @@ mod cache_policy_tests {
         assert!(!is_cacheable_tool("stat_file"));
         assert!(!is_cacheable_tool("health"));
         assert!(!is_cacheable_tool("get_stats"));
+        // Git-слой меняется вместе с репозиторием, а не с файлами индекса.
+        assert!(!is_cacheable_tool("git_log"));
+        assert!(!is_cacheable_tool("git_changed_files"));
+        assert!(!is_cacheable_tool("git_changes_by_object"));
+        assert!(!is_cacheable_tool("git_diff"));
+        assert!(!is_cacheable_tool("git_show_file"));
         // Инструменты данных кэшируются как прежде.
-        assert!(is_cacheable_tool("get_function"));
+        assert!(!is_cacheable_tool("get_function"));
+        assert!(!is_cacheable_tool("get_object_structure"));
+        assert!(!is_cacheable_tool("get_object_profile"));
         assert!(is_cacheable_tool("grep_code"));
     }
 }
@@ -2586,8 +5483,15 @@ mod strip_meta_tests {
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         let text = v["content"][0]["text"].as_str().unwrap();
         let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
-        assert!(parsed.get("_meta").is_none(), "_meta остался во вложенном JSON");
-        assert_eq!(parsed["result"], json!([1, 2, 3]), "result должен сохраниться");
+        assert!(
+            parsed.get("_meta").is_none(),
+            "_meta остался во вложенном JSON"
+        );
+        assert_eq!(
+            parsed["result"],
+            json!([1, 2, 3]),
+            "result должен сохраниться"
+        );
     }
 
     // structuredContent-форма (rmcp structured output, extension-tools): `_meta`
@@ -2619,7 +5523,8 @@ mod strip_meta_tests {
     // Нет `_meta` → payload не меняется (changed=false), без лишней пересборки.
     #[test]
     fn no_meta_is_unchanged() {
-        let payload = json!({"content": [{"type": "text", "text": "{\"result\":[1]}"}]}).to_string();
+        let payload =
+            json!({"content": [{"type": "text", "text": "{\"result\":[1]}"}]}).to_string();
         let (out, changed) = strip_meta(&payload);
         assert!(!changed, "без _meta changed должен быть false");
         assert_eq!(out, payload);
@@ -2669,5 +5574,420 @@ mod strip_meta_tests {
         assert_eq!(deps, vec!["src/X.bsl".to_string(), "src/Y.bsl".to_string()]);
         // нет поля → пусто
         assert!(meta_dependent_files(&json!({})).is_empty());
+    }
+}
+
+// ── Тесты параметра `repo` по умолчанию ([mcp].default_repo, задача №10) ─────
+
+#[cfg(test)]
+mod default_repo_tests {
+    use super::*;
+    use std::borrow::Cow;
+
+    fn remote_entry(ip: &str) -> RepoEntry {
+        RepoEntry {
+            root_path: None,
+            storage: None,
+            ip: ip.to_string(),
+            port: crate::federation::client::DEFAULT_REMOTE_PORT,
+            is_local: false,
+            language: None,
+            processor: None,
+            unavailable: None,
+            git_config: RepoGitConfig::default(),
+        }
+    }
+
+    fn server_with_aliases(names: &[&str]) -> CodeIndexServer {
+        let map: BTreeMap<String, RepoEntry> = names
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.to_string(), remote_entry(&format!("192.0.2.{}", i + 1))))
+            .collect();
+        CodeIndexServer::with_repos(map)
+    }
+
+    fn aliases(n: usize) -> Vec<String> {
+        (1..=n).map(|i| format!("repo{}", i)).collect()
+    }
+
+    /// Инструмент с обязательным `repo` (как у core-tools: `repo: String`).
+    fn tool_with_repo(required: bool) -> Tool {
+        let required_list = if required {
+            serde_json::json!(["repo", "query"])
+        } else {
+            serde_json::json!(["query"])
+        };
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "repo": {"type": "string", "description": "старое описание"},
+                "query": {"type": "string"}
+            },
+            "required": required_list
+        });
+        let map = match schema {
+            serde_json::Value::Object(m) => m,
+            _ => unreachable!(),
+        };
+        let mut tool = Tool::default();
+        tool.name = Cow::Owned("grep_code".to_string());
+        tool.description = Some(Cow::Owned("описание".to_string()));
+        tool.input_schema = Arc::new(map);
+        tool
+    }
+
+    fn required_of(tool: &Tool) -> Vec<String> {
+        let schema: &serde_json::Map<String, serde_json::Value> = &tool.input_schema;
+        schema["required"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn description_of_repo(tool: &Tool) -> String {
+        let schema: &serde_json::Map<String, serde_json::Value> = &tool.input_schema;
+        schema["properties"]["repo"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[test]
+    fn single_repo_is_used_as_default() {
+        let server = server_with_aliases(&["only"]);
+        assert_eq!(server.effective_default_repo().as_deref(), Some("only"));
+    }
+
+    #[test]
+    fn two_repos_without_setting_yield_none() {
+        let server = server_with_aliases(&["a", "b"]);
+        assert!(
+            server.effective_default_repo().is_none(),
+            "при нескольких репо без настройки угадывать нельзя"
+        );
+    }
+
+    #[test]
+    fn configured_alias_wins() {
+        let server = server_with_aliases(&["a", "b"]).apply_default_repo(Some("b"));
+        assert_eq!(server.effective_default_repo().as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn unknown_alias_with_two_repos_yields_none() {
+        let server = server_with_aliases(&["a", "b"]).apply_default_repo(Some("zzz"));
+        assert!(server.effective_default_repo().is_none());
+    }
+
+    #[test]
+    fn unknown_alias_with_single_repo_falls_back_to_it() {
+        let server = server_with_aliases(&["only"]).apply_default_repo(Some("zzz"));
+        assert_eq!(server.effective_default_repo().as_deref(), Some("only"));
+    }
+
+    #[test]
+    fn empty_alias_is_treated_as_absent() {
+        let server = server_with_aliases(&["a", "b"]).apply_default_repo(Some("   "));
+        assert!(server.default_repo.is_none());
+        assert!(server.effective_default_repo().is_none());
+    }
+
+    #[test]
+    fn format_repo_list_joins_short_lists() {
+        let list = aliases(20);
+        let text = format_repo_list(&list);
+        assert_eq!(text, list.join(", "));
+        assert!(!text.contains("и ещё"));
+    }
+
+    #[test]
+    fn format_repo_list_shortens_long_lists() {
+        let list = aliases(25);
+        let text = format_repo_list(&list);
+        assert!(text.contains(&list[19]), "20-й алиас ещё виден: {}", text);
+        assert!(!text.contains(&list[20]), "21-й уже скрыт: {}", text);
+        assert!(text.contains("и ещё 5"), "хвост: {}", text);
+        assert!(text.contains("get_stats"), "подсказка: {}", text);
+    }
+
+    #[test]
+    fn missing_repo_message_lists_aliases() {
+        let msg = missing_repo_message(&["ut".to_string(), "bp".to_string()]);
+        assert!(msg.contains("ut"), "текст: {}", msg);
+        assert!(msg.contains("bp"), "текст: {}", msg);
+        assert!(msg.contains("default_repo"), "текст: {}", msg);
+    }
+
+    #[test]
+    fn annotate_with_default_drops_repo_from_required() {
+        let mut tool = tool_with_repo(true);
+        annotate_repo_param(&mut tool, &["ut".to_string(), "bp".to_string()], Some("ut"));
+        let required = required_of(&tool);
+        assert!(!required.contains(&"repo".to_string()), "{:?}", required);
+        assert!(required.contains(&"query".to_string()), "{:?}", required);
+        let desc = description_of_repo(&tool);
+        assert!(desc.contains("'ut'"), "описание: {}", desc);
+        assert!(desc.contains("ut, bp"), "описание: {}", desc);
+    }
+
+    #[test]
+    fn annotate_without_default_keeps_repo_required() {
+        let mut tool = tool_with_repo(true);
+        annotate_repo_param(&mut tool, &["ut".to_string()], None);
+        let required = required_of(&tool);
+        assert!(required.contains(&"repo".to_string()), "{:?}", required);
+        let desc = description_of_repo(&tool);
+        assert!(desc.starts_with("ОБЯЗАТЕЛЕН"), "описание: {}", desc);
+        assert!(desc.contains("ut"), "описание: {}", desc);
+    }
+
+    #[test]
+    fn multi_repo_search_schemas_use_plain_selectors() {
+        for server in [
+            server_with_aliases(&["a", "b"]),
+            server_with_aliases(&["a"]),
+        ] {
+            for name in multi_repo::MULTI_REPO_TOOLS {
+                let tool = if name == "get_object_structure" {
+                    let mut extension = tool_with_repo(true);
+                    extension.name = name.into();
+                    server.effective_search_schema(extension)
+                } else {
+                    server.get_tool(name).unwrap()
+                };
+                let schema = tool.input_schema.as_ref();
+                for keyword in ["not", "anyOf", "oneOf"] {
+                    assert!(!schema.contains_key(keyword), "{name}: {keyword}");
+                }
+                assert_eq!(schema["properties"]["repo"]["type"], "string");
+                assert_eq!(schema["properties"]["repos"]["type"], "array");
+                assert!(!required_of(&tool)
+                    .iter()
+                    .any(|key| key == "repo" || key == "repos"));
+                assert!(schema["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("либо repo, либо repos"));
+            }
+        }
+    }
+
+    #[test]
+    fn tool_accepts_repo_only_for_required_repo() {
+        let server = server_with_aliases(&["only"]);
+        assert!(server.tool_accepts_repo("grep_code"));
+        assert!(
+            !server.tool_accepts_repo("get_stats"),
+            "у get_stats `repo` опционален — подстановка ему не нужна"
+        );
+        assert!(!server.tool_accepts_repo("health"));
+        assert!(!server.tool_accepts_repo("no_such_tool"));
+    }
+
+    #[test]
+    fn repo_param_present_rejects_null_and_empty() {
+        assert!(!repo_param_present(&None));
+        let mut args = serde_json::Map::new();
+        args.insert("repo".to_string(), serde_json::Value::Null);
+        assert!(!repo_param_present(&Some(args.clone())));
+        args.insert("repo".to_string(), serde_json::Value::String(String::new()));
+        assert!(!repo_param_present(&Some(args.clone())));
+        args.insert(
+            "repo".to_string(),
+            serde_json::Value::String("ut".to_string()),
+        );
+        assert!(repo_param_present(&Some(args)));
+    }
+}
+
+// ── Тесты предела времени на вызов инструмента ([mcp].tool_timeout_sec) ────
+
+#[cfg(test)]
+mod tool_timeout_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[tokio::test]
+    async fn expires_on_slow_future() {
+        let start = Instant::now();
+        let r = with_tool_timeout(Some(Duration::from_millis(50)), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            7
+        })
+        .await;
+        assert_eq!(r, Err(Duration::from_millis(50)));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "предел сработал раньше, чем завершилось будущее"
+        );
+    }
+
+    #[tokio::test]
+    async fn instant_future_yields_value() {
+        let r = with_tool_timeout(Some(Duration::from_millis(50)), async { 42 }).await;
+        assert_eq!(r, Ok(42));
+    }
+
+    #[tokio::test]
+    async fn no_limit_waits_to_completion() {
+        // None — предел выключен: даже длинное будущее дожидается до конца.
+        let r = with_tool_timeout(None, async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            "готово"
+        })
+        .await;
+        assert_eq!(r, Ok("готово"));
+    }
+}
+
+// ── Тесты приёмки issue #23 ────────────────────────────────────────────────
+
+#[cfg(test)]
+mod issue23_tests {
+    use super::*;
+
+    fn grep_params(pattern: Option<&str>, regex: Option<&str>) -> GrepCodeParams {
+        GrepCodeParams {
+            repo: "r".into(),
+            regex: regex.map(str::to_string),
+            query: None,
+            pattern: pattern.map(str::to_string),
+            path_glob: None,
+            glob: None,
+            language: None,
+            limit: None,
+            context_lines: None,
+            scope: None,
+        }
+    }
+
+    /// Пустая выдача по `pattern=` с метасимволами regex обязана называть
+    /// настоящую причину: `pattern` — буквальная подстрока.
+    #[test]
+    fn pattern_with_regex_meta_gets_explicit_hint() {
+        let hint = grep_pattern_meta_hint(&grep_params(Some("СтрНайти|Найти"), None))
+            .expect("подсказка обязана быть");
+        assert!(hint.contains("БУКВАЛЬНАЯ"), "{hint}");
+        assert!(hint.contains("regex="), "{hint}");
+    }
+
+    #[test]
+    fn plain_pattern_gets_no_meta_hint() {
+        assert!(
+            grep_pattern_meta_hint(&grep_params(Some("ПрофильПоНаименованию"), None)).is_none()
+        );
+    }
+
+    /// Явный `regex=` — метасимволы законны, подсказки нет.
+    #[test]
+    fn regex_key_suppresses_meta_hint() {
+        assert!(grep_pattern_meta_hint(&grep_params(Some("a|b"), Some("a|b"))).is_none());
+    }
+
+    /// `regex=""` равносилен незаданному ключу: поиск шёл по `pattern=`, и
+    /// подсказка положена так же, как вызову без regex вовсе.
+    #[test]
+    fn empty_regex_does_not_suppress_meta_hint() {
+        assert!(grep_pattern_meta_hint(&grep_params(Some("a|b"), Some(""))).is_some());
+    }
+
+    /// Удалённый узел: его пустую выдачу дополняем подсказкой (ключ `pattern`
+    /// до него не доехал), а непустую — не трогаем.
+    #[test]
+    fn remote_empty_result_gets_hint() {
+        let body = "{\"result\":{\"files\":{},\"shown\":0},\"_meta\":{}}".to_string();
+        let out = inject_empty_grep_hint(body, Some("причина".into()));
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["hint"], "причина");
+        assert_eq!(value["result"]["shown"], 0);
+    }
+
+    /// Подсказка удалённого узла (число oversize-файлов) не должна теряться:
+    /// своя причина дописывается к ней, а не затирает её.
+    #[test]
+    fn remote_hint_is_extended_not_replaced() {
+        let body = "{\"result\":{\"files\":{},\"shown\":0},\
+                    \"hint\":\"Пропущено по размеру: 2.\"}"
+            .to_string();
+        let out = inject_empty_grep_hint(body, Some("поиск шёл по pattern=".into()));
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let hint = value["hint"].as_str().unwrap();
+        assert!(hint.contains("pattern="), "{hint}");
+        assert!(hint.contains("Пропущено по размеру"), "{hint}");
+    }
+
+    #[test]
+    fn remote_nonempty_result_keeps_body() {
+        let body = "{\"result\":{\"files\":{\"a.rs\":[\"1: x\"]},\"shown\":1}}".to_string();
+        let out = inject_empty_grep_hint(body.clone(), Some("причина".into()));
+        assert_eq!(out, body);
+    }
+
+    /// `path` — синоним `path_glob`: ключ из встроенных инструментов чтения
+    /// не должен молча терять отбор по файлу.
+    #[test]
+    fn name_params_treat_path_as_path_glob() {
+        let p = NameParams {
+            repo: "r".into(),
+            name: "F".into(),
+            language: None,
+            path_glob: None,
+            path: Some("Forms/Module.bsl".into()),
+        }
+        .normalize_path_alias();
+        assert_eq!(p.path_glob.as_deref(), Some("Forms/Module.bsl"));
+        assert!(
+            p.path.is_none(),
+            "синоним не должен уезжать на удалённый узел"
+        );
+    }
+
+    /// После сведения `path` → `path_glob` ключ `path` не должен уезжать на
+    /// удалённый узел даже как `null`: там он разбирается в «задан пустой путь».
+    #[test]
+    fn normalized_path_is_not_serialized() {
+        let p = MultiNameParams {
+            repo: "r".into(),
+            name: Some("F".into()),
+            names: None,
+            language: None,
+            path_glob: None,
+            path: Some("Forms/Module.bsl".into()),
+        }
+        .normalize_path_alias();
+        let v = serde_json::to_value(&p).unwrap();
+        assert!(v.get("path").is_none(), "path уехал на узел: {v}");
+        assert_eq!(v["path_glob"], "Forms/Module.bsl");
+    }
+
+    /// Точка и фигурные скобки — метасимволы regex: значение `Module.bsl` или
+    /// `a{2}` через `pattern=` ищется буквально, и при пустой выдаче об этом
+    /// надо сказать (замечание приёмки к первой редакции подсказки).
+    #[test]
+    fn dot_and_braces_count_as_regex_metacharacters() {
+        for value in ["Module.bsl", "a{2}", "ab+c"] {
+            let hint = grep_pattern_meta_hint(&grep_params(Some(value), None))
+                .unwrap_or_else(|| panic!("подсказка обязана быть для {value}"));
+            assert!(hint.contains("БУКВАЛЬНАЯ"), "{value}: {hint}");
+        }
+    }
+
+    #[test]
+    fn path_glob_wins_over_path_alias() {
+        let p = MultiNameParams {
+            repo: "r".into(),
+            name: Some("F".into()),
+            names: None,
+            language: None,
+            path_glob: Some("a/**".into()),
+            path: Some("b/**".into()),
+        }
+        .normalize_path_alias();
+        assert_eq!(p.path_glob.as_deref(), Some("a/**"));
     }
 }

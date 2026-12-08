@@ -70,6 +70,12 @@ pub struct AstFacts {
 ///    Минус в заголовке меняем на пробел (1 байт → 1 байт). Значения по умолчанию
 ///    в фактах не используются, поэтому смысл разбора не страдает.
 ///
+/// 7. **Соседние строковые литералы** — `Формат(Ч, "" "ЧГ=")`. 1С склеивает литералы,
+///    стоящие подряд через пробел, а в грамматике такого правила нет. Внутри
+///    аргументов вызова ошибка разрастается: процедура «проглатывает» следующие
+///    за ней объявления до конца модуля. Пробел между литералами меняем на `+`
+///    (1 байт → 1 байт) — та же склейка, но понятная грамматике.
+///
 /// Остаётся один дефект, который так обойти НЕЛЬЗЯ (длина изменится): обращение
 /// к результату тернарного оператора — `?(У, А, Б).Метод()`. Он даёт локальный
 /// `ERROR`, объявления и вызовы вокруг не теряются, а сам метод обезвреживается
@@ -91,12 +97,14 @@ pub fn normalize_for_parser(source: &str) -> std::borrow::Cow<'_, str> {
     let has_bare_raise = find_bare_raise(bytes, 0).is_some();
     let has_preproc_gap = find_preproc_gap(bytes, 0).is_some();
     let has_neg_default = !negative_defaults(bytes).is_empty();
+    let adjacent = adjacent_literal_gaps(bytes);
     if !has_yo
         && !has_nbsp
         && !has_ternary_gap
         && !has_bare_raise
         && !has_preproc_gap
         && !has_neg_default
+        && adjacent.is_empty()
     {
         return std::borrow::Cow::Borrowed(source);
     }
@@ -161,7 +169,113 @@ pub fn normalize_for_parser(source: &str) -> std::borrow::Cow<'_, str> {
         out[pos] = b' ';
     }
 
+    // ── 7. `"а" "б"` → `"а"+"б"`: позиции посчитаны по исходному тексту, а замены
+    // выше сохраняют длину и не трогают кавычки, переводы строк и `//`.
+    for pos in adjacent {
+        out[pos] = b'+';
+    }
+
     std::borrow::Cow::Owned(String::from_utf8(out).expect("побайтные замены сохраняют UTF-8"))
+}
+
+/// Пробелы перед строковым литералом, который стоит вплотную за другим литералом
+/// (`"а" "б"`, через пробелы или табуляцию в той же строке). Возвращает позицию
+/// первого такого пробела у каждой пары.
+///
+/// Сканер помнит, внутри ли он строки: `""` внутри литерала — экранированная
+/// кавычка, `//` вне литерала — комментарий до конца строки, `'…'` — дата. Многострочный
+/// литерал продолжается строкой, начатой с `|`; пустая строка и строка-комментарий
+/// между продолжениями его не прерывают (1С это допускает). Любая другая строка
+/// значит, что литерал оборван, — сканер выходит из него, чтобы не потерять разметку
+/// остального модуля.
+fn adjacent_literal_gaps(bytes: &[u8]) -> Vec<usize> {
+    let is_blank = |b: u8| b == b' ' || b == b'\t';
+    let mut out = Vec::new();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut line_start = true;
+    while i < n {
+        if in_string && line_start {
+            // Начало строки внутри многострочного литерала.
+            let mut j = i;
+            while j < n && is_blank(bytes[j]) {
+                j += 1;
+            }
+            if j >= n {
+                break;
+            }
+            match bytes[j] {
+                b'|' => {
+                    i = j + 1;
+                    line_start = false;
+                }
+                b'\r' => i = j + 1,
+                b'\n' => i = j + 1,
+                b'/' if bytes.get(j + 1) == Some(&b'/') => {
+                    while j < n && bytes[j] != b'\n' {
+                        j += 1;
+                    }
+                    i = j + 1;
+                }
+                _ => {
+                    in_string = false;
+                    i = j;
+                    line_start = false;
+                }
+            }
+            continue;
+        }
+        let b = bytes[i];
+        if b == b'\n' {
+            line_start = true;
+            i += 1;
+            continue;
+        }
+        line_start = false;
+        if in_string {
+            if b == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                    continue;
+                }
+                in_string = false;
+                let mut j = i + 1;
+                while j < n && is_blank(bytes[j]) {
+                    j += 1;
+                }
+                if j > i + 1 && j < n && bytes[j] == b'"' {
+                    out.push(i + 1);
+                }
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < n && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'\'' => {
+                let mut j = i + 1;
+                while j < n && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                i = if j < n && bytes[j] == b'\'' {
+                    j + 1
+                } else {
+                    i + 1
+                };
+            }
+            b'"' => {
+                in_string = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    out
 }
 
 /// Позиции минусов в отрицательных значениях параметров по умолчанию.
@@ -307,7 +421,9 @@ fn find_bare_raise(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
         let maybe_en = b == b'R' || b == b'r';
         if maybe_ru || maybe_en {
             for kw in ["вызватьисключение", "raise"] {
-                let Some(end) = kw_ends_at(bytes, i, kw) else { continue };
+                let Some(end) = kw_ends_at(bytes, i, kw) else {
+                    continue;
+                };
                 if !on_word_boundary(bytes, i, end) {
                     continue;
                 }
@@ -489,7 +605,13 @@ pub fn collect_facts(source: &str) -> AstFacts {
                     .named_children(&mut cursor)
                     .find(|c| matches!(c.kind(), "property" | "method_call"))
                     // У `method_call` именем является его первый ребёнок-identifier.
-                    .and_then(|c| if c.kind() == "method_call" { c.child(0) } else { Some(c) });
+                    .and_then(|c| {
+                        if c.kind() == "method_call" {
+                            c.child(0)
+                        } else {
+                            Some(c)
+                        }
+                    });
                 if let Some(member_node) = member_node {
                     if let Some((head, head_byte)) = simple_head(node.child(0), src) {
                         if let Ok(member) = member_node.utf8_text(src) {
@@ -836,7 +958,10 @@ pub struct MethodScan {
 impl MethodScan {
     /// Разбор не состоялся: методов нет и знать о модуле нечего.
     fn not_parsed() -> Self {
-        Self { methods: Vec::new(), parsed: false }
+        Self {
+            methods: Vec::new(),
+            parsed: false,
+        }
     }
 }
 
@@ -919,7 +1044,10 @@ pub fn collect_methods(source: &str) -> MethodScan {
         }
     }
 
-    MethodScan { methods, parsed: true }
+    MethodScan {
+        methods,
+        parsed: true,
+    }
 }
 
 #[cfg(test)]
@@ -954,9 +1082,12 @@ mod tests {
 
     #[test]
     fn query_text_cast_is_not_a_call() {
-        let facts =
-            collect_facts("З = Новый Запрос(\"ВЫБРАТЬ ВЫРАЗИТЬ(Т.С КАК ЧИСЛО(15,2))\");");
-        assert!(facts.calls.is_empty(), "ЧИСЛО из текста запроса: {:?}", facts.calls.iter().map(|c| &c.name).collect::<Vec<_>>());
+        let facts = collect_facts("З = Новый Запрос(\"ВЫБРАТЬ ВЫРАЗИТЬ(Т.С КАК ЧИСЛО(15,2))\");");
+        assert!(
+            facts.calls.is_empty(),
+            "ЧИСЛО из текста запроса: {:?}",
+            facts.calls.iter().map(|c| &c.name).collect::<Vec<_>>()
+        );
         assert_eq!(facts.news.len(), 1);
         assert_eq!(facts.news[0].type_name, "Запрос");
     }
@@ -1005,7 +1136,11 @@ mod tests {
                 .iter()
                 .any(|d| d.head == "ТЗ" && d.member == "Колонкы"),
             "нет ТЗ.Колонкы: {:?}",
-            facts.dots.iter().map(|d| (&d.head, &d.member)).collect::<Vec<_>>()
+            facts
+                .dots
+                .iter()
+                .map(|d| (&d.head, &d.member))
+                .collect::<Vec<_>>()
         );
     }
 
@@ -1021,11 +1156,18 @@ mod tests {
                 .iter()
                 .any(|d| d.head == "Запрос" && d.member == "Выполнть"),
             "нет звена Запрос.Выполнть: {:?}",
-            facts.dots.iter().map(|d| (&d.head, &d.member)).collect::<Vec<_>>()
+            facts
+                .dots
+                .iter()
+                .map(|d| (&d.head, &d.member))
+                .collect::<Vec<_>>()
         );
         // Голова цепочки не должна попасть в голые вызовы.
-        assert!(facts.calls.is_empty(), "цепочка дала голый вызов: {:?}",
-            facts.calls.iter().map(|c| &c.name).collect::<Vec<_>>());
+        assert!(
+            facts.calls.is_empty(),
+            "цепочка дала голый вызов: {:?}",
+            facts.calls.iter().map(|c| &c.name).collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -1061,8 +1203,14 @@ mod tests {
         // и вложенный вызов внутри тернарного оператора становится виден.
         let facts = collect_facts("Кол = ? (Стр.Свойство(\"К\"), СтрокаЧисло(Стр.К), 0);");
         let names: Vec<&str> = facts.calls.iter().map(|c| c.name.as_str()).collect();
-        assert!(names.contains(&"СтрокаЧисло"), "вызов внутри тернарного не найден: {names:?}");
-        assert!(facts.dots.iter().any(|d| d.head == "Стр" && d.member == "Свойство"));
+        assert!(
+            names.contains(&"СтрокаЧисло"),
+            "вызов внутри тернарного не найден: {names:?}"
+        );
+        assert!(facts
+            .dots
+            .iter()
+            .any(|d| d.head == "Стр" && d.member == "Свойство"));
     }
 
     #[test]
@@ -1073,14 +1221,20 @@ mod tests {
         );
         assert!(facts.declarations.contains("п"));
         let names: Vec<&str> = facts.calls.iter().map(|c| c.name.as_str()).collect();
-        assert!(names.contains(&"Лог"), "вызов после ВызватьИсключение потерян: {names:?}");
+        assert!(
+            names.contains(&"Лог"),
+            "вызов после ВызватьИсключение потерян: {names:?}"
+        );
     }
 
     #[test]
     fn raise_with_argument_is_untouched() {
         // Форму с аргументом грамматика понимает — нормализация её не трогает.
         let src = "Попытка\n А();\nИсключение\n ВызватьИсключение \"текст\";\nКонецПопытки;";
-        assert!(matches!(normalize_for_parser(src), std::borrow::Cow::Borrowed(_)));
+        assert!(matches!(
+            normalize_for_parser(src),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 
     #[test]
@@ -1092,6 +1246,38 @@ mod tests {
         let names: Vec<&str> = facts.calls.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["Сообщить", "Лог"]);
         assert!(facts.declarations.contains("п"));
+    }
+
+    #[test]
+    fn adjacent_string_literals_do_not_swallow_next_methods() {
+        // `Формат(Ч, "" "ЧГ=")` — соседние литералы внутри аргументов: без обхода
+        // процедура «проглатывает» следующую. Взято из ERP УХ 3.3.4.7 (потеряно 9 процедур).
+        let src = "Процедура А()\n  Т = Формат(1, \"\" \"ЧГ=\");\nКонецПроцедуры\n\nПроцедура Б()\n  Лог(1);\nКонецПроцедуры";
+        let norm = normalize_for_parser(src);
+        assert_eq!(norm.len(), src.len());
+        assert!(norm.contains("\"\"+\"ЧГ=\""), "{norm}");
+        let facts = collect_facts(src);
+        assert!(facts.declarations.contains("а") && facts.declarations.contains("б"));
+        let names: Vec<&str> = facts.calls.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["Формат", "Лог"]);
+    }
+
+    #[test]
+    fn adjacent_literal_scan_keeps_strings_comments_and_dates() {
+        // Склеиваются только литералы в коде. Экранированная кавычка, комментарий,
+        // дата, пустая строка и комментарий внутри многострочного запроса — не повод.
+        let src = "А = \"а \"\" б\";\n\
+                   // \"а\" \"б\"\n\
+                   Д = '20260101' ;\n\
+                   Т = \"ВЫБРАТЬ\n\
+                   \t|  1\n\
+                   \n\
+                   \t// \"к\" \"м\"\n\
+                   \t|\";\n\
+                   С = \"x\" \"y\";";
+        let gaps = adjacent_literal_gaps(src.as_bytes());
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert_eq!(&src[gaps[0] - 3..gaps[0] + 4], "\"x\" \"y\"");
     }
 
     #[test]
@@ -1108,9 +1294,15 @@ mod tests {
     fn method_of_ternary_result_is_not_a_bare_call() {
         // `?(У, А, Б).ПолучитьИмена()` грамматика рвёт так, что вызов метода
         // становится отдельным оператором. Точка слева спасает от ложной находки.
-        let facts = collect_facts("Процедура П()\n  А = ?(У, Б, В).ПолучитьИмена();\n  Лог(3);\nКонецПроцедуры");
+        let facts = collect_facts(
+            "Процедура П()\n  А = ?(У, Б, В).ПолучитьИмена();\n  Лог(3);\nКонецПроцедуры",
+        );
         let names: Vec<&str> = facts.calls.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, vec!["Лог"], "метод результата тернарного принят за голый вызов: {names:?}");
+        assert_eq!(
+            names,
+            vec!["Лог"],
+            "метод результата тернарного принят за голый вызов: {names:?}"
+        );
     }
 
     #[test]
@@ -1129,22 +1321,32 @@ mod tests {
                    КонецПроцедуры";
         let facts = collect_facts(src);
         let calls: Vec<&str> = facts.calls.iter().map(|c| c.name.as_str()).collect();
-        assert!(calls.is_empty(), "конструктор принят за голый вызов: {calls:?}");
+        assert!(
+            calls.is_empty(),
+            "конструктор принят за голый вызов: {calls:?}"
+        );
         assert!(facts.news.iter().any(|n| n.type_name == "ОписаниеТипов"));
     }
 
     #[test]
     fn new_keyword_check_is_case_insensitive_and_word_bounded() {
         // `Обновый` — не `Новый`; регистр значения не имеет.
-        let facts = collect_facts("Процедура П()\n  А = НОВЫЙ Массив();\n  Б = Обновый(1);\nКонецПроцедуры");
+        let facts = collect_facts(
+            "Процедура П()\n  А = НОВЫЙ Массив();\n  Б = Обновый(1);\nКонецПроцедуры",
+        );
         let calls: Vec<&str> = facts.calls.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(calls, vec!["Обновый"], "ожидался только вызов Обновый: {calls:?}");
+        assert_eq!(
+            calls,
+            vec!["Обновый"],
+            "ожидался только вызов Обновый: {calls:?}"
+        );
     }
 
     #[test]
     fn negative_default_keeps_facts() {
         // `Процедура П(А = -1)` — минус в заголовке грамматика не принимает.
-        let src = "Процедура П(Знач А = -1, Б = 2)\n  Сообщить(1);\n  Х = Стр.Поле;\nКонецПроцедуры";
+        let src =
+            "Процедура П(Знач А = -1, Б = 2)\n  Сообщить(1);\n  Х = Стр.Поле;\nКонецПроцедуры";
         assert_eq!(normalize_for_parser(src).len(), src.len());
         let facts = collect_facts(src);
         assert!(facts.declarations.contains("п"));
@@ -1156,7 +1358,10 @@ mod tests {
     fn negative_value_in_body_is_untouched() {
         // Минус в ТЕЛЕ процедуры грамматике понятен — нормализация его не трогает.
         let src = "Процедура П()\n  Х = -1;\n  У = А - Б;\nКонецПроцедуры";
-        assert!(matches!(normalize_for_parser(src), std::borrow::Cow::Borrowed(_)));
+        assert!(matches!(
+            normalize_for_parser(src),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 
     #[test]
@@ -1165,15 +1370,22 @@ mod tests {
         // вызов. В дереве он лежит внутри `access` единственным ребёнком.
         let facts = collect_facts("Х = ПустаяСсылка().Метаданные().ПолноеИмя();");
         let names: Vec<&str> = facts.calls.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, vec!["ПустаяСсылка"], "голова цепочки должна быть голым вызовом");
+        assert_eq!(
+            names,
+            vec!["ПустаяСсылка"],
+            "голова цепочки должна быть голым вызовом"
+        );
     }
 
     #[test]
     fn member_call_in_chain_is_not_bare() {
         // А `Запрос.Выполнить()` — метод объекта, голым вызовом быть не должен.
         let facts = collect_facts("Р = Запрос.Выполнить().Выбрать();");
-        assert!(facts.calls.is_empty(), "лишние голые вызовы: {:?}",
-            facts.calls.iter().map(|c| &c.name).collect::<Vec<_>>());
+        assert!(
+            facts.calls.is_empty(),
+            "лишние голые вызовы: {:?}",
+            facts.calls.iter().map(|c| &c.name).collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -1192,7 +1404,11 @@ mod tests {
             facts.declarations
         );
         let names: Vec<&str> = facts.calls.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, vec!["ЗаполнённыеДанные"], "имя вызова должно сохранить ё");
+        assert_eq!(
+            names,
+            vec!["ЗаполнённыеДанные"],
+            "имя вызова должно сохранить ё"
+        );
     }
 
     #[test]
@@ -1238,7 +1454,8 @@ mod tests {
 
     #[test]
     fn collect_methods_directive_and_export() {
-        let scan = collect_methods("&НаСервере\nПроцедура Тест(А, Знач Б = 1) Экспорт\nКонецПроцедуры");
+        let scan =
+            collect_methods("&НаСервере\nПроцедура Тест(А, Знач Б = 1) Экспорт\nКонецПроцедуры");
         assert!(scan.parsed);
         let methods = scan.methods;
         assert_eq!(methods.len(), 1);
@@ -1304,7 +1521,10 @@ mod tests {
         let src = "# Удаление\nА = \"обрыв;\n# КонецУдаления\nБ = 2;";
         let stripped = strip_extension_directives(src);
         assert_eq!(stripped.len(), src.len(), "длина сохраняется побайтно");
-        assert!(!stripped.contains("обрыв"), "удаляемый блок затёрт: {stripped}");
+        assert!(
+            !stripped.contains("обрыв"),
+            "удаляемый блок затёрт: {stripped}"
+        );
         assert!(stripped.contains("Б = 2;"), "код после блока цел");
     }
 }

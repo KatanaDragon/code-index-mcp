@@ -14,6 +14,7 @@
 use std::path::PathBuf;
 
 use crate::daemon_core::config::DaemonFileConfig;
+use crate::mcp::RepoGitConfig;
 
 use super::config::ServeFileConfig;
 
@@ -37,6 +38,9 @@ pub struct FederatedRepo {
     pub db_path: Option<PathBuf>,
     /// Признак «репо обслуживается этой машиной».
     pub is_local: bool,
+    /// Настройки git-слоя. Заполняются только для локальных записей — у
+    /// удалённых git-конфигурация принадлежит исполняющей ноде.
+    pub git_config: RepoGitConfig,
 }
 
 /// Свести реестры воедино. Ошибки в этой функции — только если входные
@@ -51,8 +55,25 @@ pub fn merge(
     // Карта alias → PathBuf из daemon.toml (используется только для local-репо).
     let mut local_paths: std::collections::HashMap<String, PathBuf> =
         std::collections::HashMap::new();
+    // Настройки git-слоя — тоже только для локальных записей: у удалённого
+    // репо git-конфигурация принадлежит исполняющей ноде.
+    let mut local_git: std::collections::HashMap<String, RepoGitConfig> =
+        std::collections::HashMap::new();
     for entry in &daemon.paths {
-        local_paths.insert(entry.effective_alias(), entry.path.clone());
+        let alias = entry.effective_alias();
+        local_paths.insert(alias.clone(), entry.path.clone());
+        let enabled = entry.git == Some(true);
+        local_git.insert(
+            alias,
+            RepoGitConfig {
+                enabled,
+                git_path: if enabled {
+                    entry.git_path.clone()
+                } else {
+                    None
+                },
+            },
+        );
     }
 
     let mut out = Vec::with_capacity(serve.paths.len());
@@ -68,8 +89,13 @@ pub fn merge(
                     // здесь и утёк бы наружу, и сломал бы открытие базы.
                     let root = crate::paths::canonicalize(raw_path);
                     let db = crate::index_location::directory_for_entry(
-                        daemon.paths.iter().find(|p| p.effective_alias() == entry.alias).unwrap()
-                    )?.join("index.db");
+                        daemon
+                            .paths
+                            .iter()
+                            .find(|p| p.effective_alias() == entry.alias)
+                            .unwrap(),
+                    )?
+                    .join("index.db");
                     out.push(FederatedRepo {
                         alias: entry.alias.clone(),
                         ip: entry.ip.clone(),
@@ -77,6 +103,7 @@ pub fn merge(
                         root_path: Some(root),
                         db_path: Some(db),
                         is_local: true,
+                        git_config: local_git.get(&entry.alias).cloned().unwrap_or_default(),
                     });
                 }
                 None => {
@@ -97,6 +124,7 @@ pub fn merge(
                 root_path: None,
                 db_path: None,
                 is_local: false,
+                git_config: RepoGitConfig::default(),
             });
         }
     }
@@ -112,7 +140,11 @@ mod tests {
 
     fn serve(me_ip: &str, paths: Vec<(&str, &str)>) -> ServeFileConfig {
         ServeFileConfig {
-            me: MeSection { ip: me_ip.to_string(), token: None },
+            me: MeSection {
+                ip: me_ip.to_string(),
+                token: None,
+                allowed_hosts: Vec::new(),
+            },
             paths: paths
                 .into_iter()
                 .map(|(alias, ip)| ServePathEntry {
@@ -126,12 +158,13 @@ mod tests {
     }
 
     /// Расширенный builder с явным портом — для тестов per-host port.
-    fn serve_with_ports(
-        me_ip: &str,
-        paths: Vec<(&str, &str, Option<u16>)>,
-    ) -> ServeFileConfig {
+    fn serve_with_ports(me_ip: &str, paths: Vec<(&str, &str, Option<u16>)>) -> ServeFileConfig {
         ServeFileConfig {
-            me: MeSection { ip: me_ip.to_string(), token: None },
+            me: MeSection {
+                ip: me_ip.to_string(),
+                token: None,
+                allowed_hosts: Vec::new(),
+            },
             paths: paths
                 .into_iter()
                 .map(|(alias, ip, port)| ServePathEntry {
@@ -153,11 +186,18 @@ mod tests {
                     path: PathBuf::from(path),
                     index_dir: None,
                     debounce_ms: None,
+                    quick_window_ms: None,
                     batch_ms: None,
-                    alias: if alias.is_empty() { None } else { Some(alias.to_string()) },
+                    alias: if alias.is_empty() {
+                        None
+                    } else {
+                        Some(alias.to_string())
+                    },
                     language: None,
                     max_code_file_size_bytes: None,
                     bulk_batch_threshold: None,
+                    git: None,
+                    git_path: None,
                 })
                 .collect(),
             enrichment: None,
@@ -244,9 +284,9 @@ mod tests {
         let s = serve(
             "192.0.2.10",
             vec![
-                ("ut", "192.0.2.50"),         // remote
-                ("dev", "192.0.2.10"),       // local (есть в daemon.toml)
-                ("missing", "192.0.2.10"),   // local, но нет в daemon.toml — skip
+                ("ut", "192.0.2.50"),      // remote
+                ("dev", "192.0.2.10"),     // local (есть в daemon.toml)
+                ("missing", "192.0.2.10"), // local, но нет в daemon.toml — skip
             ],
         );
         let d = daemon(vec![("/tmp/dev_repo", "dev")]);

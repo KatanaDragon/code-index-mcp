@@ -9,18 +9,26 @@ use crate::daemon_core::config::{self, PathEntry};
 pub fn validate_entries(entries: &[PathEntry]) -> Result<()> {
     let mut dirs = std::collections::HashSet::new();
     for entry in entries {
-        let Some(dir) = &entry.index_dir else { continue };
+        let Some(dir) = &entry.index_dir else {
+            continue;
+        };
         if !dir.is_absolute() {
             bail!("index_dir должен быть абсолютным: {}", dir.display());
         }
         let key = normalized(dir);
         if !dirs.insert(key.clone()) {
-            bail!("Один index_dir задан для нескольких путей: {}", dir.display());
+            bail!(
+                "Один index_dir задан для нескольких путей: {}",
+                dir.display()
+            );
         }
         for other in entries {
             let root = normalized(&other.path);
             if key == root || key.starts_with(&(root + "/")) {
-                bail!("index_dir должен находиться вне индексируемых каталогов: {}", dir.display());
+                bail!(
+                    "index_dir должен находиться вне индексируемых каталогов: {}",
+                    dir.display()
+                );
             }
         }
     }
@@ -51,11 +59,17 @@ pub fn directory_for_entry(entry: &PathEntry) -> Result<PathBuf> {
             let root_key = normalized(&root);
             let dir_key = normalized(dir);
             if dir_key == root_key || dir_key.starts_with(&(root_key + "/")) {
-                bail!("index_dir должен находиться вне индексируемого каталога: {}", dir.display());
+                bail!(
+                    "index_dir должен находиться вне индексируемого каталога: {}",
+                    dir.display()
+                );
             }
             if root.join(".code-index").exists() {
-                bail!("Есть старый каталог индекса {}: сначала перенесите его в {}",
-                    root.join(".code-index").display(), dir.display());
+                bail!(
+                    "Есть старый каталог индекса {}: сначала перенесите его в {}",
+                    root.join(".code-index").display(),
+                    dir.display()
+                );
             }
             Ok(dir.clone())
         }
@@ -71,7 +85,11 @@ pub fn directory_for_path(root: &Path, config_path: Option<&Path>) -> Result<Pat
                 Ok(home) if !home.is_empty() => PathBuf::from(home).join("daemon.toml"),
                 _ => return Ok(root.join(".code-index")),
             };
-            if path.exists() { Some(config::load_from(&path)?) } else { None }
+            if path.exists() {
+                Some(config::load_from(&path)?)
+            } else {
+                None
+            }
         }
     };
     if let Some(cfg) = cfg {
@@ -98,12 +116,23 @@ mod tests {
         let target = base.join("indexes").join("one");
         std::fs::create_dir_all(&root).unwrap();
         let cfg = base.join("daemon.toml");
-        std::fs::write(&cfg, format!("[[paths]]\npath = '{}'\nindex_dir = '{}'\n",
-            root.display().to_string().replace('\\', "/"),
-            target.display().to_string().replace('\\', "/"))).unwrap();
-        assert_eq!(db_for_path(&root, Some(&cfg)).unwrap(), target.join("index.db"));
-        assert_eq!(db_for_path(&base.join("other"), Some(&cfg)).unwrap(),
-                   base.join("other").join(".code-index").join("index.db"));
+        std::fs::write(
+            &cfg,
+            format!(
+                "[[paths]]\npath = '{}'\nindex_dir = '{}'\n",
+                root.display().to_string().replace('\\', "/"),
+                target.display().to_string().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            db_for_path(&root, Some(&cfg)).unwrap(),
+            target.join("index.db")
+        );
+        assert_eq!(
+            db_for_path(&base.join("other"), Some(&cfg)).unwrap(),
+            base.join("other").join(".code-index").join("index.db")
+        );
         std::fs::remove_dir_all(&base).unwrap();
     }
 
@@ -114,17 +143,21 @@ mod tests {
         let other = base.join("other");
         let outside = base.join("indexes");
         for invalid in [PathBuf::from("relative"), root.join("inside")] {
-            let cfg = format!("[[paths]]\npath = '{}'\nindex_dir = '{}'\n",
+            let cfg = format!(
+                "[[paths]]\npath = '{}'\nindex_dir = '{}'\n",
                 root.display().to_string().replace('\\', "/"),
-                invalid.display().to_string().replace('\\', "/"));
+                invalid.display().to_string().replace('\\', "/")
+            );
             assert!(config::parse_str(&cfg).is_err());
         }
-        let cfg = format!("[[paths]]\npath = '{}'\nindex_dir = '{}'\n\
+        let cfg = format!(
+            "[[paths]]\npath = '{}'\nindex_dir = '{}'\n\
                            [[paths]]\npath = '{}'\nindex_dir = '{}'\n",
             root.display().to_string().replace('\\', "/"),
             outside.display().to_string().replace('\\', "/"),
             other.display().to_string().replace('\\', "/"),
-            outside.display().to_string().replace('\\', "/"));
+            outside.display().to_string().replace('\\', "/")
+        );
         assert!(config::parse_str(&cfg).is_err());
     }
 
@@ -146,6 +179,9 @@ mod tests {
             language: None,
             max_code_file_size_bytes: None,
             bulk_batch_threshold: None,
+            quick_window_ms: None,
+            git: None,
+            git_path: None,
         };
         let internal = directory_for_entry(&entry_no_dir).unwrap();
         assert!(
@@ -178,9 +214,15 @@ mod tests {
         let old = root.join(".code-index");
         std::fs::create_dir_all(&old).unwrap();
         let cfg = base.join("daemon.toml");
-        std::fs::write(&cfg, format!("[[paths]]\npath = '{}'\nindex_dir = '{}'\n",
-            root.display().to_string().replace('\\', "/"),
-            base.join("new").display().to_string().replace('\\', "/"))).unwrap();
+        std::fs::write(
+            &cfg,
+            format!(
+                "[[paths]]\npath = '{}'\nindex_dir = '{}'\n",
+                root.display().to_string().replace('\\', "/"),
+                base.join("new").display().to_string().replace('\\', "/")
+            ),
+        )
+        .unwrap();
         assert!(db_for_path(&root, Some(&cfg)).is_err());
         std::fs::remove_dir_all(&base).unwrap();
     }

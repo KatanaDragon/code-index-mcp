@@ -11,6 +11,7 @@
 // [me]
 // ip = "192.0.2.10"
 // # token = "..."   # опционально, в rc6 не валидируется (заготовка под rc7)
+// # allowed_hosts = ["192.0.2.10", "ci.internal:8011"]  # опционально: какие Host принимает /mcp
 //
 // [[paths]]
 // alias = "ut"
@@ -68,6 +69,9 @@ pub struct PoolSettings {
     /// busy_timeout соединения, мс. Отсутствует → `DEFAULT_BUSY_TIMEOUT_MS` (5000).
     #[serde(default)]
     pub busy_timeout_ms: Option<u32>,
+    /// Оставлять одно соединение для запросов вне лимита широких поисков.
+    #[serde(default)]
+    pub reserve_for_short_requests: bool,
 }
 
 impl PoolSettings {
@@ -76,8 +80,11 @@ impl PoolSettings {
     pub fn resolve(&self) -> PoolConfig {
         PoolConfig {
             max_size: self.pool_size.unwrap_or(DEFAULT_POOL_SIZE),
-            cache_kib: self.per_conn_cache_kib.unwrap_or(DEFAULT_PER_CONN_CACHE_KIB),
+            cache_kib: self
+                .per_conn_cache_kib
+                .unwrap_or(DEFAULT_PER_CONN_CACHE_KIB),
             busy_timeout_ms: self.busy_timeout_ms.unwrap_or(DEFAULT_BUSY_TIMEOUT_MS),
+            reserve_for_short_requests: self.reserve_for_short_requests,
         }
         .sanitized()
     }
@@ -94,6 +101,19 @@ pub struct MeSection {
     /// проверяется ни в одном handler-е — заготовка под rc7.
     #[serde(default)]
     pub token: Option<String>,
+
+    /// Дополнительные значения заголовка `Host`, которые принимает роут
+    /// `/mcp`. Нужны, когда узел слушает LAN-адрес: проверка rmcp по
+    /// умолчанию пропускает только `localhost`, `127.0.0.1` и `::1`
+    /// (защита от DNS-rebinding), поэтому внешний клиент получал
+    /// `403 Forbidden: Host header is not allowed`.
+    ///
+    /// Записи — `host` либо `host:port` (порт сверяется только у второго
+    /// вида). Адрес привязки (`--host` / `[me].ip`) разрешается и без этой
+    /// секции; при `--host 0.0.0.0` адреса перечисляет оператор.
+    /// Изменения подхватываются при перезапуске serve.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
 }
 
 /// Запись `[[paths]]`. Без `path` — путь к корню репозитория хранится только в
@@ -135,8 +155,7 @@ pub fn load_from(path: &Path) -> anyhow::Result<ServeFileConfig> {
 
 /// Разобрать конфиг из строки. Используется в тестах.
 pub fn parse_str(text: &str) -> anyhow::Result<ServeFileConfig> {
-    toml::from_str(text)
-        .map_err(|e| anyhow::anyhow!("Ошибка парсинга serve.toml: {}", e))
+    toml::from_str(text).map_err(|e| anyhow::anyhow!("Ошибка парсинга serve.toml: {}", e))
 }
 
 /// Если в `home/serve.toml` есть файл — загрузить и провалидировать. Иначе
@@ -157,9 +176,10 @@ pub fn validate(cfg: &ServeFileConfig) -> anyhow::Result<()> {
     if cfg.me.ip.trim().is_empty() {
         anyhow::bail!("[me].ip пустой — укажите IP собственной машины.");
     }
-    cfg.me.ip.parse::<IpAddr>().map_err(|e| {
-        anyhow::anyhow!("[me].ip = {:?} не является IP-адресом: {}", cfg.me.ip, e)
-    })?;
+    cfg.me
+        .ip
+        .parse::<IpAddr>()
+        .map_err(|e| anyhow::anyhow!("[me].ip = {:?} не является IP-адресом: {}", cfg.me.ip, e))?;
 
     let mut seen = HashSet::new();
     for (idx, entry) in cfg.paths.iter().enumerate() {
@@ -407,6 +427,33 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let result = load_or_default_from(tmp.path()).unwrap();
         assert!(result.is_none());
+    }
+
+    /// `[me].allowed_hosts` — необязательный ключ: старые serve.toml
+    /// парсятся как раньше (пустой список), новые перечисляют значения
+    /// заголовка Host для роута `/mcp`.
+    #[test]
+    fn allowed_hosts_is_optional_and_parsed() {
+        let without = r#"
+            [me]
+            ip = "192.0.2.10"
+        "#;
+        let cfg = parse_str(without).unwrap();
+        validate(&cfg).unwrap();
+        assert!(cfg.me.allowed_hosts.is_empty());
+
+        let with = r#"
+            [me]
+            ip = "192.0.2.10"
+            allowed_hosts = ["192.0.2.10", "ci.internal:8011"]
+
+            [[paths]]
+            alias = "ut"
+            ip = "192.0.2.50"
+        "#;
+        let cfg = parse_str(with).unwrap();
+        validate(&cfg).unwrap();
+        assert_eq!(cfg.me.allowed_hosts, vec!["192.0.2.10", "ci.internal:8011"]);
     }
 
     #[test]

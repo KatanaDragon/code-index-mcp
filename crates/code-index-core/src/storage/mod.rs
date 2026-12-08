@@ -3,14 +3,105 @@ pub mod memory;
 pub mod models;
 pub mod pool;
 pub mod schema;
+/// Общая инфраструктура ограниченного поиска: бюджет прохода, счётчики и
+/// чтение шапки файла из индекса (#31/#32/#35).
+pub mod search_support;
 
 pub use pool::{PoolConfig, PooledStorage, StoragePool};
 
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::LazyLock;
+use unicode_normalization::UnicodeNormalization;
 
 use models::*;
+
+pub struct BoundedFileList {
+    pub files: Vec<ListedFile>,
+    pub usage: search_support::SearchUsage,
+    pub complete: bool,
+}
+
+type StatFileRow = (
+    String,
+    String,
+    i64,
+    String,
+    Option<i64>,
+    Option<i64>,
+    String,
+);
+
+/// Reverse the first character of Unicode lowercase mappings. The first
+/// character has no preceding cased letter, so contextual final sigma
+/// cannot affect it. This includes expansions such as İ and extra spellings
+/// such as K, which are missed by calling to_uppercase on the search key.
+static CASE_PREFIXES: LazyLock<HashMap<char, Vec<char>>> = LazyLock::new(|| {
+    let mut prefixes: HashMap<char, Vec<char>> = HashMap::new();
+    for ch in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+        let folded = ch
+            .to_lowercase()
+            .next()
+            .expect("nonempty lowercase mapping");
+        if folded != ch {
+            prefixes.entry(folded).or_default().push(ch);
+        }
+    }
+    prefixes
+});
+
+/// Indexed GLOB ranges that can contain a name with this lowercase initial.
+/// The caller still checks the full Unicode-lowercased name.
+pub fn case_insensitive_name_globs(first: char) -> Vec<String> {
+    if matches!(first, '*' | '?' | '[' | '\0') {
+        return vec!["*".to_owned()];
+    }
+    let mut prefixes = CASE_PREFIXES.get(&first).cloned().unwrap_or_default();
+    prefixes.push(first);
+    prefixes.sort_unstable();
+    prefixes.into_iter().map(|ch| format!("{ch}*")).collect()
+}
+
+pub struct ReadFileOptions {
+    pub line_start: Option<usize>,
+    pub line_end: Option<usize>,
+    pub soft_cap_lines: usize,
+    pub soft_cap_bytes: usize,
+    pub hard_cap_bytes: usize,
+    pub size_limit_bytes: Option<i64>,
+}
+
+impl ReadFileOptions {
+    pub fn new(
+        line_start: Option<usize>,
+        line_end: Option<usize>,
+        soft_cap_lines: usize,
+        soft_cap_bytes: usize,
+        hard_cap_bytes: usize,
+        size_limit_bytes: Option<i64>,
+    ) -> Self {
+        Self {
+            line_start,
+            line_end,
+            soft_cap_lines,
+            soft_cap_bytes,
+            hard_cap_bytes,
+            size_limit_bytes,
+        }
+    }
+}
+
+pub struct GrepBodyOptions<'a> {
+    pub pattern: Option<&'a str>,
+    pub regex_pattern: Option<&'a str>,
+    pub language: Option<&'a str>,
+    pub path_glob: Option<&'a str>,
+    pub limit: usize,
+    pub context_lines: usize,
+    pub max_total_bytes: usize,
+}
 
 /// Ёмкость кэша подготовленных запросов соединения. Горячий путь записи —
 /// это ~15 разных INSERT/SELECT, повторяемых на КАЖДЫЙ файл; при дефолтной
@@ -44,7 +135,10 @@ const READONLY_BUSY_TIMEOUT_SEC: u64 = 5;
 pub fn ensure_temp_dir_for_sqlite(fallback_parent: &Path) -> (std::path::PathBuf, String) {
     let текущий = std::env::temp_dir();
     if temp_dir_writable(&текущий) {
-        return (текущий.clone(), format!("временный каталог {} пригоден", текущий.display()));
+        return (
+            текущий.clone(),
+            format!("временный каталог {} пригоден", текущий.display()),
+        );
     }
     let запасной = fallback_parent.join("tmp");
     if std::fs::create_dir_all(&запасной).is_ok() && temp_dir_writable(&запасной) {
@@ -127,7 +221,8 @@ fn copy_disk_to_memory(
                 }
                 if стало < скопировано {
                     перезапусков += 1;
-                    if перезапусков == 1 || перезапусков % 20 == 0 {
+                    if перезапусков == 1 || перезапусков.is_multiple_of(20)
+                    {
                         tracing::warn!(
                             "копирование {} в память начинается заново ({} раз): базу меняет \
                              другой процесс",
@@ -146,7 +241,7 @@ fn copy_disk_to_memory(
             // крутиться на них молча, считаем их незавершённым шагом с паузой.
             Ok(_) => std::thread::sleep(BACKUP_BUSY_PAUSE),
         }
-        if шагов <= 3 || шагов % 10000 == 0 {
+        if шагов <= 3 || шагов.is_multiple_of(10000) {
             tracing::debug!(
                 "шаг копирования {}: шагов {}, скопировано {} страниц из {}",
                 db_path.display(),
@@ -287,11 +382,25 @@ fn register_unicode_case(conn: &Connection) -> Result<()> {
 
 /// Зарегистрировать все кастомные SQL-функции на соединении: оператор REGEXP
 /// + Unicode-aware `lower()`/`upper()`. Вызывается на каждом открытии БД
+///
 /// (file / readonly / in-memory / auto), чтобы и MCP-tools, и `bsl_sql`
 /// видели одинаковую семантику.
 fn register_sql_functions(conn: &Connection) -> Result<()> {
+    // Load the small Unicode table once during connection setup.
+    LazyLock::force(&CASE_PREFIXES);
     register_regexp(conn)?;
     register_unicode_case(conn)?;
+    conn.create_scalar_function(
+        "unicode_nfc",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8
+            | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC
+            | rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS,
+        |ctx| {
+            let value: String = ctx.get(0)?;
+            Ok(value.nfc().collect::<String>())
+        },
+    )?;
     Ok(())
 }
 
@@ -323,17 +432,72 @@ pub struct CallPathOutcome {
     pub depth_exhausted: bool,
 }
 
+/// Расхождение версии данных базы с версией текущего бинарника.
+///
+/// `stale` — строго `built < current`, а не `!=`: база, собранная бинарником
+/// НОВЕЕ (откат версии), предупреждением не помечается — команда `--force` там
+/// ничего не чинит.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct DataVersionStatus {
+    /// Версия данных, которой собрана база. `0` — номер не проставлен.
+    pub built: u32,
+    /// Версия данных текущего бинарника.
+    pub current: u32,
+    /// Часть данных в базе собрана прежней версией.
+    pub stale: bool,
+}
+
 impl Storage {
+    /// Resolve a user-supplied path without changing stored or on-disk names.
+    /// Exact paths take precedence; ambiguous canonical equivalents are rejected.
+    pub fn resolve_user_path(&self, path: &str) -> Result<Option<String>> {
+        let matched = self.resolve_indexed_path(path)?;
+        if matched.is_some() || !path.contains('\\') {
+            return Ok(matched);
+        }
+        self.resolve_indexed_path(&path.replace('\\', "/"))
+    }
+
+    fn resolve_indexed_path(&self, path: &str) -> Result<Option<String>> {
+        let exact: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT path FROM files WHERE path = ?1",
+                params![path],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exact.is_some() {
+            return Ok(exact);
+        }
+        let normalized: String = path.nfc().collect();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path FROM files WHERE unicode_nfc(path) = ?1 LIMIT 2")?;
+        let matches = stmt
+            .query_map(params![normalized], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        match matches.as_slice() {
+            [] => Ok(None),
+            [one] => Ok(Some(one.clone())),
+            _ => anyhow::bail!(
+                "Unicode-эквивалентному пути соответствуют несколько файлов; укажите точное имя"
+            ),
+        }
+    }
     // ── Конструкторы ────────────────────────────────────────────────────────
 
     /// Открыть (или создать) файловую базу данных
     pub fn open_file(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)
             .with_context(|| format!("Не удалось открыть БД: {}", path.display()))?;
-        schema::initialize(&conn).context("Ошибка инициализации схемы БД")?;
         register_sql_functions(&conn)?;
+        schema::initialize(&conn).context("Ошибка инициализации схемы БД")?;
         set_stmt_cache(&conn);
-        Ok(Self { conn, in_memory: false })
+        Ok(Self {
+            conn,
+            in_memory: false,
+        })
     }
 
     /// Собрана ли база в оперативной памяти. `false` — она уже на диске, и
@@ -369,6 +533,34 @@ impl Storage {
         &self.conn
     }
 
+    /// Включить затирание освобождаемых SQLite-ячеек перед очисткой копии.
+    pub fn set_secure_delete(&self, on: bool) -> Result<()> {
+        self.conn.execute_batch(if on {
+            "PRAGMA secure_delete=ON;"
+        } else {
+            "PRAGMA secure_delete=OFF;"
+        })?;
+        Ok(())
+    }
+
+    /// Слить старые сегменты каждой FTS5-таблицы, включая таблицы расширений.
+    pub fn optimize_fts_tables(&self) -> Result<usize> {
+        let mut stmt = self.conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' AND sql LIKE '%USING fts5%' COLLATE NOCASE",
+        )?;
+        let names = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for name in &names {
+            let quoted = name.replace('"', "\"\"");
+            self.conn.execute(
+                &format!("INSERT INTO \"{quoted}\"(\"{quoted}\") VALUES ('optimize')"),
+                [],
+            )?;
+        }
+        Ok(names.len())
+    }
+
     /// Открыть БД только для чтения — не пишет в БД, не блокирует.
     /// Используется CLI-командами для параллельной работы с MCP-демоном,
     /// пробой базы в воркере и сервером выдачи.
@@ -390,16 +582,22 @@ impl Storage {
             .with_context(|| format!("Не удалось задать ожидание занятости: {}", path.display()))?;
         schema::initialize_readonly(&conn).context("Ошибка инициализации readonly-схемы")?;
         register_sql_functions(&conn)?;
-        Ok(Self { conn, in_memory: false })
+        Ok(Self {
+            conn,
+            in_memory: false,
+        })
     }
 
     /// Открыть базу данных в памяти (используется в тестах)
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().context("Не удалось создать in-memory БД")?;
-        schema::initialize(&conn).context("Ошибка инициализации схемы in-memory БД")?;
         register_sql_functions(&conn)?;
+        schema::initialize(&conn).context("Ошибка инициализации схемы in-memory БД")?;
         set_stmt_cache(&conn);
-        Ok(Self { conn, in_memory: true })
+        Ok(Self {
+            conn,
+            in_memory: true,
+        })
     }
 
     /// Открыть хранилище с автоопределением режима (in-memory или disk).
@@ -419,8 +617,9 @@ impl Storage {
 
                 if db_path.exists() {
                     // Загрузить данные с диска в память через backup API
-                    let disk_conn = Connection::open(db_path)
-                        .with_context(|| format!("Не удалось открыть файл БД: {}", db_path.display()))?;
+                    let disk_conn = Connection::open(db_path).with_context(|| {
+                        format!("Не удалось открыть файл БД: {}", db_path.display())
+                    })?;
                     // Привести журнал в согласованное состояние ДО копирования.
                     // За базой мог остаться `-shm`/`-wal` от убитого процесса или
                     // от закрывшегося читателя (readonly-соединение не удаляет их
@@ -446,8 +645,8 @@ impl Storage {
                     disk_conn
                         .busy_timeout(std::time::Duration::from_secs(READONLY_BUSY_TIMEOUT_SEC))
                         .context("Не удалось задать ожидание занятости (backup)")?;
-                    let mut memory_conn = Connection::open_in_memory()
-                        .context("Не удалось создать in-memory БД")?;
+                    let mut memory_conn =
+                        Connection::open_in_memory().context("Не удалось создать in-memory БД")?;
 
                     copy_disk_to_memory(&disk_conn, &mut memory_conn, db_path)?;
 
@@ -466,10 +665,18 @@ impl Storage {
                     // список отставал от `schema::initialize`, и база, поднятая
                     // этим путём, оставалась без таблиц содержимого — первая же
                     // запись падала с «no such table: file_contents».
+                    register_sql_functions(&memory_conn)?;
                     schema::apply_all_migrations(&memory_conn)
                         .context("Ошибка применения миграций (in-memory)")?;
-                    register_sql_functions(&memory_conn)?;
-                    Ok(Self { conn: memory_conn, in_memory: true })
+                    if !schema::bulk_load_in_progress(&memory_conn) {
+                        memory_conn
+                            .execute_batch(schema::INDEXES_SQL)
+                            .context("Ошибка создания индексов (in-memory)")?;
+                    }
+                    Ok(Self {
+                        conn: memory_conn,
+                        in_memory: true,
+                    })
                 } else {
                     // Новая БД — чистая in-memory со схемой
                     Self::open_in_memory()
@@ -493,7 +700,11 @@ impl Storage {
         }
         // Connection::backup() открывает dst сам и не требует &mut dst
         self.conn
-            .backup(rusqlite::MAIN_DB, db_path, None)
+            .backup(
+                rusqlite::MAIN_DB,
+                db_path,
+                None::<fn(rusqlite::backup::Progress)>,
+            )
             .with_context(|| format!("Ошибка flush_to_disk: {}", db_path.display()))?;
         Ok(())
     }
@@ -519,10 +730,47 @@ impl Storage {
             .context("PRAGMA wal_checkpoint(TRUNCATE) failed")
     }
 
+    /// Схлопнуть журнал WAL, не дожидаясь освобождения базы читателями.
+    ///
+    /// Штатный `checkpoint_truncate` ждёт до `busy_timeout` соединения
+    /// (умолчание rusqlite — 5 с), и это ожидание уходит в простой: сервер
+    /// выдачи держит открытое чтение, а на рабочей машине каждая правка файла
+    /// стоила 5,3 с. Данные читателям видны сразу после COMMIT, поэтому
+    /// схлопывание — обслуживание, и ждать в нём нечего: переносим в базу всё,
+    /// что можно прямо сейчас, и сразу возвращаемся.
+    ///
+    /// busy=1 в ответе означает, что перенос не завершён: журнал не схлопнут,
+    /// потому что кто-то держит чтение. Это не ошибка, а признак — страницы
+    /// останутся в WAL и уедут в базу при следующем схлопывании.
+    ///
+    /// Прежнее ожидание занятой базы возвращается на место ВСЕГДА, даже если
+    /// схлопывание не удалось: иначе сбитая настройка осталась бы заниженной
+    /// для всех последующих операций этого соединения.
+    pub fn checkpoint_truncate_nowait(&self) -> Result<(i64, i64, i64)> {
+        let saved: i64 = self
+            .conn
+            .query_row("PRAGMA busy_timeout;", [], |row| row.get(0))
+            .context("PRAGMA busy_timeout failed")?;
+        self.conn
+            .busy_timeout(std::time::Duration::ZERO)
+            .context("не удалось снять ожидание занятой базы")?;
+        let outcome = self.checkpoint_truncate();
+        let restored = self
+            .conn
+            .busy_timeout(std::time::Duration::from_millis(saved.max(0) as u64))
+            .context("не удалось вернуть прежнее ожидание занятой базы");
+        // Причину сбоя схлопывания не подменяем: ошибку возврата настройки
+        // отдаём только тогда, когда само схлопывание прошло.
+        outcome.and_then(|triple| restored.map(|()| triple))
+    }
+
     // ── Files ────────────────────────────────────────────────────────────────
 
     /// Вставить или обновить запись файла; возвращает id строки
     pub fn upsert_file(&self, record: &FileRecord) -> Result<i64> {
+        // `RETURNING id` — и вставка, и обновление, и чтение id одним запросом.
+        // Раньше следом шёл отдельный `SELECT id FROM files WHERE path = ?`:
+        // на 100 тыс. файлов это лишний проход по индексу на каждый.
         let mut stmt = self.conn.prepare_cached(
             "INSERT INTO files (path, content_hash, language, lines_total, indexed_at, mtime, file_size)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -532,24 +780,23 @@ impl Storage {
                  lines_total  = excluded.lines_total,
                  indexed_at   = excluded.indexed_at,
                  mtime        = COALESCE(excluded.mtime, files.mtime),
-                 file_size    = COALESCE(excluded.file_size, files.file_size)",
+                 file_size    = COALESCE(excluded.file_size, files.file_size)
+             RETURNING id",
         )?;
-        stmt.execute(params![
-            record.path,
-            record.content_hash,
-            record.language,
-            record.lines_total as i64,
-            record.indexed_at,
-            record.mtime,
-            record.file_size,
-        ])
-        .context("upsert_file: ошибка выполнения запроса")?;
-
-        // Получаем id — либо только что вставленной, либо существующей строки
-        let mut id_stmt = self
-            .conn
-            .prepare_cached("SELECT id FROM files WHERE path = ?1")?;
-        let id: i64 = id_stmt.query_row(params![record.path], |row| row.get(0))?;
+        let id: i64 = stmt
+            .query_row(
+                params![
+                    record.path,
+                    record.content_hash,
+                    record.language,
+                    record.lines_total as i64,
+                    record.indexed_at,
+                    record.mtime,
+                    record.file_size,
+                ],
+                |row| row.get(0),
+            )
+            .context("upsert_file: ошибка выполнения запроса")?;
         Ok(id)
     }
 
@@ -558,11 +805,9 @@ impl Storage {
     pub fn get_path_by_file_id(&self, id: i64) -> Result<Option<String>> {
         let r: Option<String> = self
             .conn
-            .query_row(
-                "SELECT path FROM files WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
+            .query_row("SELECT path FROM files WHERE id = ?1", params![id], |row| {
+                row.get(0)
+            })
             .optional()
             .context("get_path_by_file_id")?;
         Ok(r)
@@ -836,7 +1081,24 @@ impl Storage {
             .optional()
             .context("fts_text_delete: SELECT text_contents")?;
         if let Some(Some(blob)) = row {
-            let bytes = Self::decode_zstd_safe(&blob).context("fts_text_delete: zstd decode")?;
+            // Сбой разжатия не должен ронять индексацию всей папки. Такое
+            // возможно на записях, сделанных до появления единого правила
+            // приёма: текстовый файл в сотни мегабайт не проходит защиту от
+            // «архивной бомбы», и удаление его записи упиралось в эту ошибку —
+            // папка целиком уходила в статус «ошибка». Цена продолжения —
+            // осиротевшие слова в полнотекстовом указателе (в выдаче их
+            // отсеивает соединение с `files`), и это несравнимо дешевле.
+            let bytes = match Self::decode_zstd_safe(&blob) {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!(
+                        "снятие слов из полнотекстового поиска пропущено для file_id={}: {}",
+                        file_id,
+                        e
+                    );
+                    return Ok(());
+                }
+            };
             if let Ok(content) = String::from_utf8(bytes) {
                 self.conn
                     .prepare_cached(
@@ -855,8 +1117,8 @@ impl Storage {
     /// (rowid = file_id). Идемпотентно: если запись уже была — старый токен
     /// указателя снимается, чтобы не задвоить.
     pub fn insert_text_file(&self, record: &TextFileRecord) -> Result<()> {
-        let blob = Self::compress_content(&record.content)
-            .context("insert_text_file: zstd encode")?;
+        let blob =
+            Self::compress_content(&record.content).context("insert_text_file: zstd encode")?;
         self.insert_text_file_blob(record.file_id, &blob, &record.content)
     }
 
@@ -865,8 +1127,15 @@ impl Storage {
     /// парсинга, писатель только пишет. `fts_text` — сырой текст для FTS5
     /// (contentless-индексу нужен разжатый текст, blob для него не годится).
     pub fn insert_text_file_blob(&self, file_id: i64, blob: &[u8], fts_text: &str) -> Result<()> {
-        // Снять старый FTS-токен, если запись существовала (повтор без delete).
-        self.fts_text_delete(file_id)?;
+        // При отложенной сборке полнотекста (`defer_fts`) старые токены не
+        // снимаем и новые не пишем: весь указатель будет пересобран из
+        // `text_contents` в `build_fts_deferred`. Это убирает токенизацию
+        // 52 тыс. текстовых файлов с критического пути записи.
+        let deferred = self.fts_build_pending();
+        if !deferred {
+            // Снять старый FTS-токен, если запись существовала (повтор без delete).
+            self.fts_text_delete(file_id)?;
+        }
         self.conn
             .prepare_cached(
                 "INSERT OR REPLACE INTO text_contents (file_id, content_blob, oversize) \
@@ -874,19 +1143,26 @@ impl Storage {
             )?
             .execute(params![file_id, blob])
             .context("insert_text_file_blob: INSERT text_contents")?;
-        self.conn
-            .prepare_cached("INSERT INTO fts_text_files(rowid, content) VALUES (?1, ?2)")?
-            .execute(params![file_id, fts_text])
-            .context("insert_text_file_blob: FTS insert")?;
+        if !deferred {
+            self.conn
+                .prepare_cached("INSERT INTO fts_text_files(rowid, content) VALUES (?1, ?2)")?
+                .execute(params![file_id, fts_text])
+                .context("insert_text_file_blob: FTS insert")?;
+        }
         Ok(())
     }
 
     /// Удалить запись текстового файла: снимает токен contentless-указателя
     /// (по разжатому старому тексту) и удаляет строку `text_contents`.
     pub fn delete_text_file_by_file(&self, file_id: i64) -> Result<()> {
-        self.fts_text_delete(file_id)?;
+        if !self.fts_build_pending() {
+            self.fts_text_delete(file_id)?;
+        }
         self.conn
-            .execute("DELETE FROM text_contents WHERE file_id = ?1", params![file_id])
+            .execute(
+                "DELETE FROM text_contents WHERE file_id = ?1",
+                params![file_id],
+            )
             .context("delete_text_file_by_file")?;
         Ok(())
     }
@@ -927,7 +1203,9 @@ impl Storage {
         // take(limit + 1) — читаем на 1 байт больше, чтобы отличить
         // «разжалось ровно в limit» (валидно) от «разжалось больше limit»
         // (zstd-bomb: данные ещё были, но мы остановились).
-        let read = (&mut decoder).take(limit + 1).read_to_end(&mut out)
+        let read = (&mut decoder)
+            .take(limit + 1)
+            .read_to_end(&mut out)
             .context("decode_zstd_safe: чтение разжатого потока")?;
         if read as u64 > limit {
             anyhow::bail!(
@@ -1005,11 +1283,9 @@ impl Storage {
     /// когда нужен только PK (например, в backfill `file_contents`).
     pub fn get_file_id_by_path(&self, path: &str) -> Result<Option<i64>> {
         self.conn
-            .query_row(
-                "SELECT id FROM files WHERE path = ?1",
-                params![path],
-                |r| r.get::<_, i64>(0),
-            )
+            .query_row("SELECT id FROM files WHERE path = ?1", params![path], |r| {
+                r.get::<_, i64>(0)
+            })
             .optional()
             .context("get_file_id_by_path")
     }
@@ -1027,9 +1303,7 @@ impl Storage {
                AND fi.id NOT IN (SELECT file_id FROM text_contents)
              ORDER BY fi.path",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         rows.map(|r| r.map_err(Into::into)).collect()
     }
 
@@ -1052,7 +1326,10 @@ impl Storage {
     /// только для явного контроля.
     pub fn delete_file_content(&self, file_id: i64) -> Result<()> {
         self.conn
-            .execute("DELETE FROM file_contents WHERE file_id = ?1", params![file_id])
+            .execute(
+                "DELETE FROM file_contents WHERE file_id = ?1",
+                params![file_id],
+            )
             .context("delete_file_content")?;
         Ok(())
     }
@@ -1093,17 +1370,17 @@ impl Storage {
         let content_opt = match blob_opt {
             None => None, // oversize-запись или повреждённая (oversize=0, blob=NULL — не должно случаться)
             Some(blob) => {
-                let bytes = Self::decode_zstd_safe(&blob)
-                    .context("read_file_content: zstd decode")?;
-                let text = String::from_utf8(bytes)
-                    .context("read_file_content: UTF-8 из zstd-blob")?;
+                let bytes =
+                    Self::decode_zstd_safe(&blob).context("read_file_content: zstd decode")?;
+                let text =
+                    text_without_bom(bytes).context("read_file_content: UTF-8 из zstd-blob")?;
                 Some(text)
             }
         };
         Ok(Some((content_opt, oversize)))
     }
 
-    /// Прочитать сырой текст text-файла из `text_contents` (разжать zstd).
+    /// Прочитать текст text-файла из `text_contents` (разжать zstd, без BOM).
     /// `None` — записи нет / blob пустой. Зеркало `read_file_content` для
     /// текстовой стороны, но без oversize-семантики (text хранится целиком).
     pub fn read_text_content(&self, file_id: i64) -> Result<Option<String>> {
@@ -1119,9 +1396,8 @@ impl Storage {
         match blob {
             None | Some(None) => Ok(None),
             Some(Some(b)) => {
-                let bytes =
-                    Self::decode_zstd_safe(&b).context("read_text_content: zstd decode")?;
-                let text = String::from_utf8(bytes).context("read_text_content: UTF-8")?;
+                let bytes = Self::decode_zstd_safe(&b).context("read_text_content: zstd decode")?;
+                let text = text_without_bom(bytes).context("read_text_content: UTF-8")?;
                 Ok(Some(text))
             }
         }
@@ -1133,210 +1409,6 @@ impl Storage {
     /// Файлы oversize=1 (без content) пропускаются.
     ///
     /// Параметры идентичны `grep_text_filtered` для совместимости в MCP-слое.
-    /// Общий пост-процессинг для grep_code/grep_text: стримом по строкам
-    /// (path, zstd-blob) разжимает контент, ищет regex построчно, набирает
-    /// context_lines, соблюдает потолки limit и max_total_bytes. Возвращает
-    /// (совпадения, truncated, число непрочитанных файлов). Стриминговый вход —
-    /// без материализации всех blob'ов в память: ранний выход по лимитам не
-    /// читает остаток.
-    ///
-    /// Непрочитанные файлы (битый blob, превышение лимита распаковки, не-UTF-8)
-    /// СЧИТАЮТСЯ: без счётчика неполный результат неотличим от честного «ничего
-    /// не найдено», и слой выдачи не может об этом предупредить.
-    fn grep_zstd_stream(
-        rows: impl Iterator<Item = rusqlite::Result<(String, Vec<u8>)>>,
-        compiled: &regex::Regex,
-        limit: usize,
-        context_lines: usize,
-        max_total_bytes: usize,
-    ) -> Result<(Vec<GrepTextMatch>, bool, usize)> {
-        // Распаковка zstd и разбор содержимого — счётная работа, и на полном
-        // переборе (совпадений мало или нет вовсе) она занимает практически всё
-        // время ответа. Идём порциями: внутри порции файлы разбираются на всех
-        // ядрах, порции — последовательно. Порядок выдачи, потолки limit и
-        // max_total_bytes, ранний выход и счётчик непрочитанных остаются ровно
-        // те же, что при пофайловом обходе; в памяти материализуется одна
-        // порция, а не весь репозиторий.
-        //
-        // Порция растёт от CHUNK_MIN к CHUNK_MAX. Маленькая первая порция
-        // оставляет дешёвым ранний выход на частом образце (совпадения
-        // набираются с первых же файлов). Дальше порция удваивается: на
-        // маленькой порции ядра простаивают на общем барьере, пока самый
-        // крупный файл разбирается, и полный перебор из-за этого теряет
-        // заметную часть выигрыша (замер на 40 тыс. файлов: порция 64 —
-        // 682 мс, порция 4096 — 448 мс при нижней границе 424 мс).
-        const CHUNK_MIN: usize = 64;
-        const CHUNK_MAX: usize = 4096;
-        let mut chunk_cap = CHUNK_MIN;
-
-        let mut results: Vec<GrepTextMatch> = Vec::new();
-        let mut total_bytes: usize = 0;
-        let mut unreadable: usize = 0;
-        let mut chunk: Vec<(String, Vec<u8>)> = Vec::with_capacity(chunk_cap);
-
-        for row in rows {
-            chunk.push(row?);
-            if chunk.len() < chunk_cap {
-                continue;
-            }
-            let (stop, u) = Self::grep_zstd_chunk(
-                &chunk,
-                compiled,
-                limit,
-                context_lines,
-                max_total_bytes,
-                &mut results,
-                &mut total_bytes,
-            );
-            unreadable += u;
-            chunk.clear();
-            chunk_cap = (chunk_cap * 2).min(CHUNK_MAX);
-            chunk.reserve(chunk_cap.saturating_sub(chunk.capacity()));
-            if stop {
-                return Ok((results, true, unreadable));
-            }
-        }
-        if !chunk.is_empty() {
-            let (stop, u) = Self::grep_zstd_chunk(
-                &chunk,
-                compiled,
-                limit,
-                context_lines,
-                max_total_bytes,
-                &mut results,
-                &mut total_bytes,
-            );
-            unreadable += u;
-            if stop {
-                return Ok((results, true, unreadable));
-            }
-        }
-        Ok((results, false, unreadable))
-    }
-
-    /// Одна порция файлов: распаковка и отсев идут параллельно, слияние в
-    /// результат — последовательно и строго в порядке путей, поэтому потолки
-    /// срабатывают на том же файле и той же строке, что и при обходе по одному.
-    /// Возвращает (упёрлись в потолок, число непрочитанных файлов ДО остановки).
-    fn grep_zstd_chunk(
-        chunk: &[(String, Vec<u8>)],
-        compiled: &regex::Regex,
-        limit: usize,
-        context_lines: usize,
-        max_total_bytes: usize,
-        results: &mut Vec<GrepTextMatch>,
-        total_bytes: &mut usize,
-    ) -> (bool, usize) {
-        use rayon::prelude::*;
-
-        // Параллельно делается только тяжёлая часть — распаковка и отсев по
-        // файлу целиком. Построчный разбор с набором контекста идёт ниже,
-        // последовательно и лишь для файлов, которые реально попадут в ответ:
-        // иначе на частом образце порция целиком обходится построчно, а в
-        // ответ уходит десяток строк. Файлы под разбор разжимаются второй раз,
-        // но их не больше `limit` штук — против десятков тысяч в порции.
-        let matched: Vec<Option<bool>> = chunk
-            .par_iter()
-            .map(|(_, blob)| Self::grep_zstd_probe(blob, compiled))
-            .collect();
-
-        let mut unreadable: usize = 0;
-        for ((path, blob), flag) in chunk.iter().zip(matched) {
-            let Some(has_match) = flag else {
-                unreadable += 1;
-                continue;
-            };
-            if !has_match {
-                continue;
-            }
-            let need = limit.saturating_sub(results.len()).max(1);
-            for m in Self::grep_zstd_lines(path, blob, compiled, context_lines, need) {
-                let row_bytes = m.content.len()
-                    + m.context.iter().map(|c| c.content.len()).sum::<usize>()
-                    + m.path.len();
-                *total_bytes = total_bytes.saturating_add(row_bytes);
-                if *total_bytes > max_total_bytes {
-                    // Упёрлись в байтовый потолок ответа — результат обрезан.
-                    return (true, unreadable);
-                }
-                results.push(m);
-                if results.len() >= limit {
-                    // Достигнут лимит совпадений — возможно, есть ещё.
-                    return (true, unreadable);
-                }
-            }
-        }
-        (false, unreadable)
-    }
-
-    /// Разжать blob и привести переводы строк к `\n`.
-    ///
-    /// H-2: файлы с окончаниями строк CRLF. Отсев применяет выражение к тексту
-    /// ЦЕЛИКОМ, где строка кончается на `\r\n`, а построчный обход — к строкам
-    /// из `lines()`, где `\r` уже убран. Из-за расхождения `$` не совпадал, и
-    /// файл отсекался целиком ещё до обхода. Нормализуем один раз; копия
-    /// делается, только если возврат каретки реально есть.
-    ///
-    /// `None` — файл не прочитан: битый blob, превышение лимита распаковки
-    /// (защита от zstd-bomb) или не-UTF-8 содержимое.
-    fn grep_zstd_text(blob: &[u8]) -> Option<String> {
-        let bytes = Self::decode_zstd_safe(blob).ok()?;
-        let content = String::from_utf8(bytes).ok()?;
-        Some(if content.contains('\r') {
-            content.replace("\r\n", "\n")
-        } else {
-            content
-        })
-    }
-
-    /// Отсев по файлу целиком: `None` — файл не прочитан, иначе есть ли в нём
-    /// хоть одно совпадение. Построчный обход для несовпавших не нужен.
-    fn grep_zstd_probe(blob: &[u8], compiled: &regex::Regex) -> Option<bool> {
-        Self::grep_zstd_text(blob).map(|c| compiled.is_match(&c))
-    }
-
-    /// Построчные совпадения одного файла с контекстом, не более `need` штук.
-    fn grep_zstd_lines(
-        path: &str,
-        blob: &[u8],
-        compiled: &regex::Regex,
-        context_lines: usize,
-        need: usize,
-    ) -> Vec<GrepTextMatch> {
-        let Some(content) = Self::grep_zstd_text(blob) else {
-            return Vec::new();
-        };
-        let lines: Vec<&str> = content.lines().collect();
-        let mut out: Vec<GrepTextMatch> = Vec::new();
-        for (i, line) in lines.iter().enumerate() {
-            if !compiled.is_match(line) {
-                continue;
-            }
-            let context = if context_lines > 0 {
-                let from = i.saturating_sub(context_lines);
-                let to = (i + context_lines + 1).min(lines.len());
-                (from..to)
-                    .map(|j| ContextLine {
-                        line: j + 1,
-                        content: lines[j].to_string(),
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            out.push(GrepTextMatch {
-                path: path.to_string(),
-                line: i + 1,
-                content: line.to_string(),
-                context,
-            });
-            if out.len() >= need {
-                break;
-            }
-        }
-        out
-    }
-
     pub fn grep_code_filtered(
         &self,
         regex_pattern: &str,
@@ -1346,26 +1418,54 @@ impl Storage {
         context_lines: usize,
         max_total_bytes: usize,
     ) -> Result<(Vec<GrepTextMatch>, bool, usize)> {
-        // Многострочный режим обязателен: то же выражение работает и как быстрый
-        // отказ по файлу целиком (grep_zstd_stream), и построчно. Без него `^`/`$`
-        // привязаны к границам всего файла, и отказ выбрасывает файлы, где
-        // построчный поиск нашёл бы совпадение (M-10).
+        self.grep_code_filtered_budgeted(
+            regex_pattern,
+            path_glob,
+            language,
+            limit,
+            context_lines,
+            max_total_bytes,
+            crate::storage::search_support::SearchBudget::UNLIMITED,
+        )
+        .map(|(matches, truncated, unreadable, _)| (matches, truncated, unreadable))
+    }
+
+    /// Общий каркас grep по сжатому содержимому С БЮДЖЕТОМ прохода (#31).
+    ///
+    /// Общая реализация основных и дополнительных проходов. Порции проходят
+    /// параллельный regex-отсев после резервирования и ограниченной распаковки.
+    /// Слияние идёт в порядке путей; наружу передаётся фактический расход.
+    #[allow(clippy::too_many_arguments)]
+    fn grep_zstd_budgeted(
+        &self,
+        from: &str,
+        alias: &str,
+        base_conds: &[&str],
+        regex_pattern: &str,
+        path_glob: Option<&str>,
+        language: Option<&str>,
+        limit: usize,
+        context_lines: usize,
+        max_total_bytes: usize,
+        budget: crate::storage::search_support::SearchBudget,
+    ) -> Result<(
+        Vec<GrepTextMatch>,
+        bool,
+        usize,
+        crate::storage::search_support::SearchUsage,
+    )> {
         let compiled = regex::RegexBuilder::new(regex_pattern)
             .multi_line(true)
             .build()
-            .context("grep_code: невалидный regex")?;
+            .context("grep: невалидный regex")?;
 
-        let mut conds: Vec<String> = vec![
-            "fc.oversize = 0".to_string(),
-            "fc.content_blob IS NOT NULL".to_string(),
-        ];
+        let mut conds: Vec<String> = base_conds.iter().map(|c| (*c).to_string()).collect();
         let mut params_dyn: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         if let Some(g) = path_glob {
-            // W12-mini: brace-альтернативы `{a,b}` → OR-группа GLOB-условий.
             let variants = expand_glob_variants(g);
             conds.push(format!(
                 "({})",
-                vec!["fi.path GLOB ?"; variants.len()].join(" OR ")
+                vec!["unicode_nfc(fi.path) GLOB ?"; variants.len()].join(" OR ")
             ));
             for v in variants {
                 params_dyn.push(Box::new(normalize_glob(&v)));
@@ -1375,21 +1475,256 @@ impl Storage {
             conds.push("fi.language = ?".to_string());
             params_dyn.push(Box::new(l.to_string()));
         }
+        use crate::storage::search_support::{
+            deadline_expired, record_usage, remaining_budget, SearchStop, SearchUsage,
+        };
+        use std::io::Read;
+        let budget = remaining_budget(budget);
+        let limit = limit.max(1).min(budget.max_matches);
         let sql = format!(
-            "SELECT fi.path, fc.content_blob
-             FROM file_contents fc
-             JOIN files fi ON fi.id = fc.file_id
+            "SELECT fi.path, {alias}.content_blob, {alias}.oversize
+             FROM {from}
+             JOIN files fi ON fi.id = {alias}.file_id
              WHERE {}
              ORDER BY fi.path",
             conds.join(" AND ")
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let params_refs: Vec<&dyn rusqlite::ToSql> =
-            params_dyn.iter().map(|b| &**b as &dyn rusqlite::ToSql).collect();
-        let rows = stmt.query_map(params_refs.as_slice(), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-        })?;
-        Self::grep_zstd_stream(rows, &compiled, limit, context_lines, max_total_bytes)
+        let params_refs: Vec<&dyn rusqlite::ToSql> = params_dyn
+            .iter()
+            .map(|b| &**b as &dyn rusqlite::ToSql)
+            .collect();
+        let mut rows = stmt.query(params_refs.as_slice())?;
+        use rayon::prelude::*;
+        let mut results = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut usage = SearchUsage::new();
+        let mut chunk_cap = 64usize;
+        let mut exhausted = false;
+        let scan = (|| -> Result<()> {
+            while !exhausted && usage.stopped.is_none() {
+                let mut chunk: Vec<(String, String)> = Vec::new();
+                let mut chunk_bytes = 0usize;
+                let mut pending_stop = None;
+                // Расход и резерв распаковки определяются до передачи порции Rayon.
+                // Размер шапки zstd не предполагается известным: декодер ограничен
+                // фактическим остатком, а каждый файл распаковывается только один раз.
+                while chunk.len() < chunk_cap && chunk_bytes < 8 * 1024 * 1024 {
+                    if deadline_expired() {
+                        pending_stop = Some(SearchStop::Cancelled);
+                        break;
+                    }
+                    let Some(row) = rows.next()? else {
+                        exhausted = true;
+                        break;
+                    };
+                    if usage.files >= budget.max_files {
+                        pending_stop = Some(SearchStop::Files);
+                        break;
+                    }
+                    if results.len() >= limit {
+                        pending_stop = Some(SearchStop::Matches);
+                        break;
+                    }
+                    let path: String = row.get(0)?;
+                    usage.dependent_files.push(path.clone());
+                    let blob = row.get_ref(1)?.as_blob_or_null()?;
+                    let compressed = blob.map_or(0, <[u8]>::len);
+                    if compressed
+                        > budget
+                            .max_compressed_bytes
+                            .saturating_sub(usage.compressed_bytes)
+                    {
+                        pending_stop = Some(SearchStop::CompressedBytes);
+                        break;
+                    }
+                    let remaining = budget
+                        .max_uncompressed_bytes
+                        .saturating_sub(usage.uncompressed_bytes);
+                    if remaining == 0 {
+                        pending_stop = Some(SearchStop::UncompressedBytes);
+                        break;
+                    }
+                    usage.files += 1;
+                    usage.compressed_bytes += compressed;
+                    if row.get::<_, i64>(2)? != 0 {
+                        usage.oversize += 1;
+                        continue;
+                    }
+                    let Some(blob) = blob else {
+                        usage.unreadable += 1;
+                        continue;
+                    };
+                    let mut decoded = Vec::new();
+                    let decoded_ok =
+                        match zstd::stream::read::Decoder::new(blob) {
+                            Ok(decoder) => decoder
+                                .take(remaining.min(
+                                    Self::FILE_CONTENTS_MAX_DECOMPRESSED_BYTES.saturating_add(1),
+                                ) as u64)
+                                .read_to_end(&mut decoded)
+                                .is_ok(),
+                            Err(_) => false,
+                        };
+                    usage.uncompressed_bytes += decoded.len();
+                    if decoded.len() >= remaining {
+                        pending_stop = Some(SearchStop::UncompressedBytes);
+                        break;
+                    }
+                    if !decoded_ok || decoded.len() > Self::FILE_CONTENTS_MAX_DECOMPRESSED_BYTES {
+                        usage.unreadable += 1;
+                        continue;
+                    }
+                    let Ok(content) = text_without_bom(decoded) else {
+                        usage.unreadable += 1;
+                        continue;
+                    };
+                    chunk_bytes += content.len();
+                    chunk.push((path, content.replace("\r\n", "\n")));
+                }
+                let flags: Vec<bool> = chunk
+                    .par_iter()
+                    .map(|(_, content)| compiled.is_match(content))
+                    .collect();
+                'merge: for ((path, content), has_match) in chunk.iter().zip(flags) {
+                    if deadline_expired() {
+                        usage.stopped = Some(SearchStop::Cancelled);
+                        break;
+                    }
+                    if !has_match {
+                        continue;
+                    }
+                    let lines: Vec<&str> = content.lines().collect();
+                    for (i, line) in lines.iter().enumerate() {
+                        if !compiled.is_match(line) {
+                            continue;
+                        }
+                        let context: Vec<ContextLine> = if context_lines == 0 {
+                            Vec::new()
+                        } else {
+                            (i.saturating_sub(context_lines)
+                                ..i.saturating_add(context_lines)
+                                    .saturating_add(1)
+                                    .min(lines.len()))
+                                .map(|j| ContextLine {
+                                    line: j + 1,
+                                    content: lines[j].to_string(),
+                                })
+                                .collect()
+                        };
+                        let bytes = path.len()
+                            + line.len()
+                            + context.iter().map(|c| c.content.len()).sum::<usize>();
+                        if bytes > max_total_bytes.saturating_sub(total_bytes) {
+                            usage.stopped = Some(SearchStop::ResponseBytes);
+                            break 'merge;
+                        }
+                        total_bytes += bytes;
+                        results.push(GrepTextMatch {
+                            path: path.clone(),
+                            line: i + 1,
+                            content: line.to_string(),
+                            context,
+                        });
+                        usage.matches += 1;
+                        if results.len() >= limit {
+                            usage.stopped = Some(SearchStop::Matches);
+                            break 'merge;
+                        }
+                    }
+                }
+                if usage.stopped.is_none() {
+                    usage.stopped = pending_stop;
+                }
+                chunk_cap = (chunk_cap * 2).min(4096);
+            }
+            Ok(())
+        })();
+        record_usage(&usage);
+        scan?;
+        Ok((results, usage.stopped.is_some(), usage.unreadable, usage))
+    }
+
+    /// Ограниченный вариант [`Self::grep_code_filtered`] (#31): тот же отбор,
+    /// но с бюджетом прохода и сведениями о причинах остановки.
+    #[allow(clippy::too_many_arguments)]
+    pub fn grep_code_filtered_budgeted(
+        &self,
+        regex_pattern: &str,
+        path_glob: Option<&str>,
+        language: Option<&str>,
+        limit: usize,
+        context_lines: usize,
+        max_total_bytes: usize,
+        budget: crate::storage::search_support::SearchBudget,
+    ) -> Result<(
+        Vec<GrepTextMatch>,
+        bool,
+        usize,
+        crate::storage::search_support::SearchUsage,
+    )> {
+        self.grep_zstd_budgeted(
+            "file_contents fc",
+            "fc",
+            &["1 = 1"],
+            regex_pattern,
+            path_glob,
+            language,
+            limit,
+            context_lines,
+            max_total_bytes,
+            budget,
+        )
+    }
+
+    /// Ограниченный вариант [`Self::grep_text_filtered`] (#31).
+    #[allow(clippy::too_many_arguments)]
+    pub fn grep_text_filtered_budgeted(
+        &self,
+        regex_pattern: &str,
+        path_glob: Option<&str>,
+        language: Option<&str>,
+        limit: usize,
+        context_lines: usize,
+        max_total_bytes: usize,
+        budget: crate::storage::search_support::SearchBudget,
+    ) -> Result<(
+        Vec<GrepTextMatch>,
+        bool,
+        usize,
+        crate::storage::search_support::SearchUsage,
+    )> {
+        self.grep_zstd_budgeted(
+            "text_contents tc",
+            "tc",
+            &["1 = 1"],
+            regex_pattern,
+            path_glob,
+            language,
+            limit,
+            context_lines,
+            max_total_bytes,
+            budget,
+        )
+    }
+
+    /// Сколько файлов в области поиска пропущено по размеру (`oversize`):
+    /// у них нет content в `file_contents`, поэтому `grep_code` их не видит.
+    /// Нужно, чтобы пустая выдача называла ЧИСЛО, а не общую оговорку
+    /// «oversize-файлы пропускаются» (issue #23).
+    pub fn count_oversize_files(&self, language: Option<&str>) -> i64 {
+        let sql_with_lang = "SELECT COUNT(*)
+             FROM file_contents fc
+             JOIN files fi ON fi.id = fc.file_id
+             WHERE fc.oversize = 1 AND fi.language = ?1";
+        let sql_all = "SELECT COUNT(*) FROM file_contents WHERE oversize = 1";
+        let result = match language {
+            Some(lang) => self
+                .conn
+                .query_row(sql_with_lang, params![lang], |r| r.get(0)),
+            None => self.conn.query_row(sql_all, [], |r| r.get(0)),
+        };
+        result.unwrap_or(0)
     }
 
     // ── Поисковые запросы ────────────────────────────────────────────────────
@@ -1400,46 +1735,367 @@ impl Storage {
     /// (описание «расчёт цены продажи», а не точное имя) превращается в
     /// `"слово"* OR "слово"* …` — совпадение по ЛЮБОМУ слову, префиксные термы.
     /// Ранжирование — `bm25` с весами столбцов: имя важнее qualified_name,
-    /// тех важнее docstring, тех важнее тела. Так точные совпадения по имени
-    /// всплывают наверх, а функции, где слова лишь в теле/комментариях, идут
-    /// ниже, но не теряются (раньше неявный AND давал пусто).
-    pub fn search_functions(&self, query: &str, limit: usize, language: Option<&str>) -> Result<Vec<FunctionRecord>> {
+    /// тех важнее docstring, тех важнее тела. Функции, где слова лишь в
+    /// теле/комментариях, идут ниже, но не теряются (раньше неявный AND давал
+    /// пусто). Запрос из одного имени ставит функции с этим именем
+    /// ([`ExactName`]) впереди: по `bm25` их обгоняют функции с более
+    /// длинным именем того же начала (префиксный терм) и функции, которые часто
+    /// зовут искомую в теле, и без этого правила определение выпадает из `limit`.
+    pub fn search_functions(
+        &self,
+        query: &str,
+        limit: usize,
+        language: Option<&str>,
+    ) -> Result<Vec<FunctionRecord>> {
+        self.search_functions_ordered(query, limit, language, true)
+    }
+
+    /// Выдача [`search_functions`](Self::search_functions) в чистом порядке
+    /// `bm25` — предвыборка для сужения по пути: точные совпадения вне пути не
+    /// должны вытеснять из неё остальные. Без фильтра языка ранжирует один
+    /// полнотекстовый индекс ([`fts_ranked_ids`](Self::fts_ranked_ids)).
+    pub(crate) fn search_functions_by_rank(
+        &self,
+        query: &str,
+        limit: usize,
+        language: Option<&str>,
+    ) -> Result<Vec<FunctionRecord>> {
+        if language.is_none() {
+            let ids = self.fts_ranked_ids("fts_functions", "10.0, 5.0, 2.0, 1.0", query, limit)?;
+            let one = format!(
+                "SELECT {} FROM functions f WHERE f.id = ?1",
+                function_columns("f.")
+            );
+            if let Some(rows) = self.load_in_order(&one, &ids, row_to_function)? {
+                return Ok(rows);
+            }
+        }
+        self.search_functions_ordered(query, limit, language, false)
+    }
+
+    /// `rowid` первых `limit` строк полнотекстового индекса `fts` по `bm25` с
+    /// весами столбцов `weights` — порядок и веса те же, что у запроса с
+    /// соединением, но таблица при ранжировании не читается. У популярного слова
+    /// кандидатов тысячи, и поиск строки таблицы ради каждого из них — основная
+    /// цена такого запроса; полные записи дочитываются только для попавших в
+    /// предел ([`load_in_order`](Self::load_in_order)).
+    fn fts_ranked_ids(
+        &self,
+        fts: &str,
+        weights: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT rowid FROM {fts} WHERE {fts} MATCH ?1 ORDER BY bm25({fts}, {weights}) LIMIT ?2"
+        ))?;
+        let ids = stmt
+            .query_map(params![build_fts_or_query(query), limit as i64], |r| {
+                r.get(0)
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
+    /// Записи по `id` в их порядке (`sql` выбирает одну запись по `?1`). `None`,
+    /// если какой-то записи нет: индекс отстал от таблицы (при пакетном
+    /// обновлении он перестраивается в конце), и вызывающий берёт запрос с
+    /// соединением, который такие строки отбрасывает.
+    fn load_in_order<T>(
+        &self,
+        sql: &str,
+        ids: &[i64],
+        row: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Option<Vec<T>>> {
+        let mut one = self.conn.prepare(sql)?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            match one.query_row(params![id], &row).optional()? {
+                Some(record) => out.push(record),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// `id` строк с точным именем `exact` в файлах под образцом `glob`, чей путь
+    /// пропускает `keep`, по возрастанию — не больше `want`.
+    ///
+    /// Кандидаты — слова запроса по столбцу имени (`sql.candidates`), их
+    /// `rowid` полнотекстовый индекс отдаёт без чтения таблицы. Если образец
+    /// ограничивает файлы буквальным началом пути и файлов под ним не больше, чем
+    /// кандидатов ([`files_under_glob`](Self::files_under_glob)), строка таблицы
+    /// читается (`sql.by_id`: язык и точное имя) только у кандидатов среди
+    /// функций этих файлов (`sql.in_scope`, по индексам пути и `file_id`): полный
+    /// путь, каталог без файлов или без функций не читают тысячи строк
+    /// популярного имени вне пути. Иначе кандидаты с точным именем идут одним
+    /// запросом (`sql.by_name`) по возрастанию `id`, путь проверяется у каждого, и
+    /// обход останавливается, набрав `want`.
+    ///
+    /// Запросы не сортируют в SQLite: у популярного имени тысячи строк, и
+    /// сортировка под кешем соединения пула уходит во временный файл, который на
+    /// базе только для чтения может не открыться. `bm25` не считается: у строк с
+    /// точным именем столбец имени одинаковый, и счёт у них равный.
+    #[allow(clippy::too_many_arguments)]
+    fn exact_name_ids(
+        &self,
+        sql: &NamedSql,
+        query: &str,
+        language: Option<&str>,
+        exact: &ExactName,
+        want: usize,
+        glob: &str,
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<i64>> {
+        let words = format!("name : ({})", build_fts_or_query(query));
+        let candidates: Vec<i64> = self
+            .conn
+            .prepare_cached(sql.candidates)?
+            .query_map(params![words], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut ids = Vec::new();
+        if let Some(files) = self.files_under_glob(glob, candidates.len(), keep)? {
+            let files: std::collections::HashSet<i64> = files.into_iter().collect();
+            let mut in_scope = std::collections::HashSet::new();
+            let mut stmt = self.conn.prepare_cached(sql.in_scope)?;
+            for prefix in glob_prefixes(glob).unwrap_or_default() {
+                let rows = stmt.query_map(params![format!("{prefix}*")], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                })?;
+                for row in rows {
+                    let (file_id, id) = row?;
+                    if files.contains(&file_id) {
+                        in_scope.insert(id);
+                    }
+                }
+            }
+            let mut by_id = self.conn.prepare_cached(sql.by_id)?;
+            for id in candidates.into_iter().filter(|id| in_scope.contains(id)) {
+                if ids.len() == want {
+                    break;
+                }
+                let found = by_id
+                    .query_row(
+                        params![id, language, exact.key, exact.min_len, exact.max_len],
+                        |_| Ok(()),
+                    )
+                    .optional()?;
+                if found.is_some() {
+                    ids.push(id);
+                }
+            }
+            return Ok(ids);
+        }
+        let mut stmt = self.conn.prepare_cached(sql.by_name)?;
+        let mut rows = stmt.query(params![
+            words,
+            language,
+            exact.key,
+            exact.min_len,
+            exact.max_len
+        ])?;
+        while ids.len() < want {
+            let Some(row) = rows.next()? else { break };
+            if keep(row.get_ref(1)?.as_str()?) {
+                ids.push(row.get::<_, i64>(0)?);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Файлы под образцом пути `glob`, которые пропускает `keep`, по
+    /// возрастанию `id` — если у каждого варианта образца есть буквальное начало
+    /// ([`glob_prefixes`]) и файлов с таким началом не больше `cap`. Начало ищется
+    /// по индексу пути, и полный путь или каталог, которого нет, обходятся за один
+    /// поиск по индексу. Иначе `None`: образец без буквального начала
+    /// (`**/Module.bsl`) или файлов под ним больше `cap`.
+    pub(crate) fn files_under_glob(
+        &self,
+        glob: &str,
+        cap: usize,
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Result<Option<Vec<i64>>> {
+        let Some(prefixes) = glob_prefixes(glob) else {
+            return Ok(None);
+        };
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT id, path FROM files WHERE path GLOB ?1 LIMIT ?2")?;
+        let mut ids = Vec::new();
+        let mut seen = 0;
+        for prefix in prefixes {
+            let mut rows = stmt.query(params![format!("{prefix}*"), cap as i64 + 1])?;
+            while let Some(row) = rows.next()? {
+                seen += 1;
+                if seen > cap {
+                    return Ok(None);
+                }
+                if keep(row.get_ref(1)?.as_str()?) {
+                    ids.push(row.get::<_, i64>(0)?);
+                }
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(Some(ids))
+    }
+
+    /// Функции с точным именем запроса ([`ExactName`]) в файлах под образцом
+    /// `glob`, чей путь пропускает `keep`, — не больше `want`; без точного имени —
+    /// пусто. Тела и описания не читаются, и определения под путём находятся,
+    /// сколько бы их ни было вне его. Кандидаты — слова запроса по столбцу имени с
+    /// префиксом, как у основного запроса: фраза целиком не находит имя,
+    /// записанное в разложенной форме (NFD).
+    pub(crate) fn search_functions_named(
+        &self,
+        query: &str,
+        language: Option<&str>,
+        want: usize,
+        glob: &str,
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<FunctionRecord>> {
+        let Some(exact) = ExactName::of(query) else {
+            return Ok(Vec::new());
+        };
+        let ids = self.exact_name_ids(
+            &FUNCTIONS_NAMED_SQL,
+            query,
+            language,
+            &exact,
+            want,
+            glob,
+            keep,
+        )?;
+        let mut one = self.conn.prepare(&format!(
+            "SELECT {} FROM functions f WHERE f.id = ?1",
+            function_columns("f.")
+        ))?;
+        ids.into_iter()
+            .map(|id| {
+                one.query_row(params![id], row_to_function)
+                    .map_err(Into::into)
+            })
+            .collect()
+    }
+
+    fn search_functions_ordered(
+        &self,
+        query: &str,
+        limit: usize,
+        language: Option<&str>,
+        exact_first: bool,
+    ) -> Result<Vec<FunctionRecord>> {
         let safe_query = build_fts_or_query(query);
+        let exact = exact_first.then(|| ExactName::of(query)).flatten();
+        let (key, min_len, max_len) = exact_name_params(exact.as_ref());
         match language {
             Some(lang) => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT f.id, f.file_id, f.name, f.qualified_name, f.line_start, f.line_end,
-                            f.args, f.return_type, f.docstring, f.body, f.is_async, f.node_hash
+                let mut stmt = self.conn.prepare(&format!(
+                    "SELECT {}
                      FROM fts_functions ft
                      JOIN functions f ON f.id = ft.rowid
                      JOIN files fi ON fi.id = f.file_id
                      WHERE fts_functions MATCH ?1 AND fi.language = ?2
-                     ORDER BY bm25(fts_functions, 10.0, 5.0, 2.0, 1.0)
+                     ORDER BY CASE WHEN length(f.name) BETWEEN ?5 AND ?6
+                                   THEN lower(unicode_nfc(f.name)) = ?4 ELSE 0 END DESC,
+                              bm25(fts_functions, 10.0, 5.0, 2.0, 1.0)
                      LIMIT ?3",
+                    function_columns("f.")
+                ))?;
+                let rows = stmt.query_map(
+                    params![safe_query, lang, limit as i64, key, min_len, max_len],
+                    row_to_function,
                 )?;
-                let rows = stmt.query_map(params![safe_query, lang, limit as i64], row_to_function)?;
                 rows.map(|r| r.map_err(Into::into)).collect()
             }
             None => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT f.id, f.file_id, f.name, f.qualified_name, f.line_start, f.line_end,
-                            f.args, f.return_type, f.docstring, f.body, f.is_async, f.node_hash
+                let mut stmt = self.conn.prepare(&format!(
+                    "SELECT {}
                      FROM fts_functions ft
                      JOIN functions f ON f.id = ft.rowid
                      WHERE fts_functions MATCH ?1
-                     ORDER BY bm25(fts_functions, 10.0, 5.0, 2.0, 1.0)
+                     ORDER BY CASE WHEN length(f.name) BETWEEN ?4 AND ?5
+                                   THEN lower(unicode_nfc(f.name)) = ?3 ELSE 0 END DESC,
+                              bm25(fts_functions, 10.0, 5.0, 2.0, 1.0)
                      LIMIT ?2",
+                    function_columns("f.")
+                ))?;
+                let rows = stmt.query_map(
+                    params![safe_query, limit as i64, key, min_len, max_len],
+                    row_to_function,
                 )?;
-                let rows = stmt.query_map(params![safe_query, limit as i64], row_to_function)?;
                 rows.map(|r| r.map_err(Into::into)).collect()
             }
         }
     }
 
     /// Полнотекстовый поиск классов через FTS5. См. [`search_functions`] —
-    /// та же OR-семантика и bm25-ранжирование (столбцы: имя, docstring, тело).
-    pub fn search_classes(&self, query: &str, limit: usize, language: Option<&str>) -> Result<Vec<ClassRecord>> {
+    /// та же OR-семантика, bm25-ранжирование (столбцы: имя, docstring, тело) и
+    /// точное имя впереди.
+    pub fn search_classes(
+        &self,
+        query: &str,
+        limit: usize,
+        language: Option<&str>,
+    ) -> Result<Vec<ClassRecord>> {
+        self.search_classes_ordered(query, limit, language, true)
+    }
+
+    /// Выдача [`search_classes`](Self::search_classes) в чистом порядке `bm25` —
+    /// зеркало [`search_functions_by_rank`](Self::search_functions_by_rank).
+    pub(crate) fn search_classes_by_rank(
+        &self,
+        query: &str,
+        limit: usize,
+        language: Option<&str>,
+    ) -> Result<Vec<ClassRecord>> {
+        if language.is_none() {
+            let ids = self.fts_ranked_ids("fts_classes", "10.0, 2.0, 1.0", query, limit)?;
+            if let Some(rows) = self.load_in_order(CLASS_BY_ID_SQL, &ids, row_to_class)? {
+                return Ok(rows);
+            }
+        }
+        self.search_classes_ordered(query, limit, language, false)
+    }
+
+    /// Классы с точным именем запроса — зеркало
+    /// [`search_functions_named`](Self::search_functions_named).
+    pub(crate) fn search_classes_named(
+        &self,
+        query: &str,
+        language: Option<&str>,
+        want: usize,
+        glob: &str,
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<ClassRecord>> {
+        let Some(exact) = ExactName::of(query) else {
+            return Ok(Vec::new());
+        };
+        let ids = self.exact_name_ids(
+            &CLASSES_NAMED_SQL,
+            query,
+            language,
+            &exact,
+            want,
+            glob,
+            keep,
+        )?;
+        let mut one = self.conn.prepare(CLASS_BY_ID_SQL)?;
+        ids.into_iter()
+            .map(|id| one.query_row(params![id], row_to_class).map_err(Into::into))
+            .collect()
+    }
+
+    fn search_classes_ordered(
+        &self,
+        query: &str,
+        limit: usize,
+        language: Option<&str>,
+        exact_first: bool,
+    ) -> Result<Vec<ClassRecord>> {
         let safe_query = build_fts_or_query(query);
+        let exact = exact_first.then(|| ExactName::of(query)).flatten();
+        let (key, min_len, max_len) = exact_name_params(exact.as_ref());
         match language {
             Some(lang) => {
                 let mut stmt = self.conn.prepare(
@@ -1449,10 +2105,15 @@ impl Storage {
                      JOIN classes c ON c.id = ft.rowid
                      JOIN files fi ON fi.id = c.file_id
                      WHERE fts_classes MATCH ?1 AND fi.language = ?2
-                     ORDER BY bm25(fts_classes, 10.0, 2.0, 1.0)
+                     ORDER BY CASE WHEN length(c.name) BETWEEN ?5 AND ?6
+                                   THEN lower(unicode_nfc(c.name)) = ?4 ELSE 0 END DESC,
+                              bm25(fts_classes, 10.0, 2.0, 1.0)
                      LIMIT ?3",
                 )?;
-                let rows = stmt.query_map(params![safe_query, lang, limit as i64], row_to_class)?;
+                let rows = stmt.query_map(
+                    params![safe_query, lang, limit as i64, key, min_len, max_len],
+                    row_to_class,
+                )?;
                 rows.map(|r| r.map_err(Into::into)).collect()
             }
             None => {
@@ -1462,10 +2123,15 @@ impl Storage {
                      FROM fts_classes ft
                      JOIN classes c ON c.id = ft.rowid
                      WHERE fts_classes MATCH ?1
-                     ORDER BY bm25(fts_classes, 10.0, 2.0, 1.0)
+                     ORDER BY CASE WHEN length(c.name) BETWEEN ?4 AND ?5
+                                   THEN lower(unicode_nfc(c.name)) = ?3 ELSE 0 END DESC,
+                              bm25(fts_classes, 10.0, 2.0, 1.0)
                      LIMIT ?2",
                 )?;
-                let rows = stmt.query_map(params![safe_query, limit as i64], row_to_class)?;
+                let rows = stmt.query_map(
+                    params![safe_query, limit as i64, key, min_len, max_len],
+                    row_to_class,
+                )?;
                 rows.map(|r| r.map_err(Into::into)).collect()
             }
         }
@@ -1516,7 +2182,12 @@ impl Storage {
     /// Указатель `fts_text_files` теперь contentless → `snippet()` недоступен:
     /// берём rowid (=file_id) + путь по rank, затем строим вырезку в Rust из
     /// разжатого `text_contents`.
-    pub fn search_text(&self, query: &str, limit: usize, language: Option<&str>) -> Result<Vec<(String, String)>> {
+    pub fn search_text(
+        &self,
+        query: &str,
+        limit: usize,
+        language: Option<&str>,
+    ) -> Result<Vec<(String, String)>> {
         let safe_query = build_fts_or_query(query);
         let hits: Vec<(i64, String)> = match language {
             Some(lang) => {
@@ -1531,7 +2202,8 @@ impl Storage {
                 let rows = stmt.query_map(params![safe_query, lang, limit as i64], |row| {
                     Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
                 })?;
-                rows.map(|r| r.map_err(Into::into)).collect::<Result<Vec<_>>>()?
+                rows.map(|r| r.map_err(Into::into))
+                    .collect::<Result<Vec<_>>>()?
             }
             None => {
                 let mut stmt = self.conn.prepare(
@@ -1545,7 +2217,8 @@ impl Storage {
                 let rows = stmt.query_map(params![safe_query, limit as i64], |row| {
                     Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
                 })?;
-                rows.map(|r| r.map_err(Into::into)).collect::<Result<Vec<_>>>()?
+                rows.map(|r| r.map_err(Into::into))
+                    .collect::<Result<Vec<_>>>()?
             }
         };
         let mut out: Vec<(String, String)> = Vec::with_capacity(hits.len());
@@ -1633,17 +2306,19 @@ impl Storage {
         let raw_results: Vec<GrepBodyRaw> = match language {
             Some(lang) => {
                 let rows = stmt.query_map(params![body_param, lang, limit as i64], row_mapper)?;
-                rows.map(|r| r.map_err(Into::into)).collect::<Result<Vec<_>>>()?
+                rows.map(|r| r.map_err(Into::into))
+                    .collect::<Result<Vec<_>>>()?
             }
             None => {
                 let rows = stmt.query_map(params![body_param, limit as i64], row_mapper)?;
-                rows.map(|r| r.map_err(Into::into)).collect::<Result<Vec<_>>>()?
+                rows.map(|r| r.map_err(Into::into))
+                    .collect::<Result<Vec<_>>>()?
             }
         };
 
         // Компилируем regex один раз (если задан)
         let compiled_re = regex_pattern
-            .map(|r| regex::Regex::new(r))
+            .map(regex::Regex::new)
             .transpose()
             .context("grep_body: невалидный regex")?;
 
@@ -1686,12 +2361,21 @@ impl Storage {
 
     /// Найти функции по точному имени
     pub fn get_function_by_name(&self, name: &str) -> Result<Vec<FunctionRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, file_id, name, qualified_name, line_start, line_end,
-                    args, return_type, docstring, body, is_async, node_hash
-             FROM functions WHERE name = ?1",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {} FROM functions WHERE name = ?1",
+            function_columns("")
+        ))?;
         let rows = stmt.query_map(params![name], row_to_function)?;
+        let exact: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
+        if !exact.is_empty() {
+            return Ok(exact);
+        }
+        let normalized: String = name.nfc().collect();
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {} FROM functions WHERE unicode_nfc(name) = ?1",
+            function_columns("")
+        ))?;
+        let rows = stmt.query_map(params![normalized], row_to_function)?;
         rows.map(|r| r.map_err(Into::into)).collect()
     }
 
@@ -1703,6 +2387,17 @@ impl Storage {
              FROM classes WHERE name = ?1",
         )?;
         let rows = stmt.query_map(params![name], row_to_class)?;
+        let exact: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
+        if !exact.is_empty() {
+            return Ok(exact);
+        }
+        let normalized: String = name.nfc().collect();
+        let mut stmt = self.conn.prepare(
+            "SELECT id, file_id, name, line_start, line_end,
+                    bases, docstring, body, node_hash
+             FROM classes WHERE unicode_nfc(name) = ?1",
+        )?;
+        let rows = stmt.query_map(params![normalized], row_to_class)?;
         rows.map(|r| r.map_err(Into::into)).collect()
     }
 
@@ -1717,22 +2412,107 @@ impl Storage {
     /// оправдан: исполняется лишь когда точный поиск уже вернул 0.
     pub fn get_function_by_name_ci(&self, name: &str) -> Result<Vec<FunctionRecord>> {
         let want = name.to_lowercase();
-        let cands = self.search_functions(name, 100, None)?;
-        Ok(cands
-            .into_iter()
-            .filter(|f| f.name.to_lowercase() == want)
-            .collect())
+        // Кандидаты — только по столбцу имени и без предела: при поиске по всем
+        // столбцам частое имя набирает первые места телами, где оно вызывается,
+        // и определения за пределами первой сотни молча терялись.
+        let Some(phrase) = fts_name_phrase(name) else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {}
+             FROM fts_functions ft
+             JOIN functions f ON f.id = ft.rowid
+             WHERE fts_functions MATCH ?1",
+            function_columns("f.")
+        ))?;
+        let rows = stmt.query_map(params![phrase], row_to_function)?;
+        let mut found = Vec::new();
+        for f in rows {
+            let f = f?;
+            if f.name.to_lowercase() == want {
+                found.push(f);
+            }
+        }
+        Ok(found)
     }
 
     /// Регистронезависимый поиск классов по имени — зеркало
     /// [`get_function_by_name_ci`]. Fallback для [`get_class_by_name`].
     pub fn get_class_by_name_ci(&self, name: &str) -> Result<Vec<ClassRecord>> {
         let want = name.to_lowercase();
-        let cands = self.search_classes(name, 100, None)?;
-        Ok(cands
-            .into_iter()
-            .filter(|c| c.name.to_lowercase() == want)
-            .collect())
+        let Some(phrase) = fts_name_phrase(name) else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.file_id, c.name, c.line_start, c.line_end,
+                    c.bases, c.docstring, c.body, c.node_hash
+             FROM fts_classes ft
+             JOIN classes c ON c.id = ft.rowid
+             WHERE fts_classes MATCH ?1",
+        )?;
+        let rows = stmt.query_map(params![phrase], row_to_class)?;
+        let mut found = Vec::new();
+        for c in rows {
+            let c = c?;
+            if c.name.to_lowercase() == want {
+                found.push(c);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Другие написания имени переменной 1С. Точное имя уже найдено через
+    /// индекс. Здесь читаются уникальные написания с подходящими первыми
+    /// буквами. Для найденных имён отбираются язык и путь файла.
+    pub(crate) fn find_variable_case_variants(
+        &self,
+        name: &str,
+        include_metadata: bool,
+        path_matches: impl Fn(&str) -> bool,
+        limit: usize,
+    ) -> Result<(Vec<VariableRecord>, bool)> {
+        if limit == 0 {
+            return Ok((Vec::new(), false));
+        }
+        let want = name.to_lowercase();
+        let Some(first) = want.chars().next() else {
+            return Ok((Vec::new(), false));
+        };
+        let patterns = case_insensitive_name_globs(first);
+        let mut names = self
+            .conn
+            .prepare_cached("SELECT DISTINCT name FROM variables WHERE name GLOB ?1")?;
+        let mut records = self.conn.prepare_cached(
+            "SELECT v.id, v.file_id, v.name, v.value, v.line, fi.path
+             FROM variables v JOIN files fi ON fi.id = v.file_id
+             WHERE v.name = ?1 AND (fi.language = 'bsl' OR (?2 AND fi.language = 'xml_1c'))",
+        )?;
+        let mut found = Vec::new();
+        for pattern in patterns {
+            let mut names = names.query([pattern])?;
+            while let Some(row) = names.next()? {
+                if search_support::deadline_expired() {
+                    return Ok((found, true));
+                }
+                let spelling = row.get_ref(0)?.as_str()?;
+                if spelling == name || spelling.to_lowercase() != want {
+                    continue;
+                }
+                let mut rows = records.query(params![spelling, include_metadata])?;
+                while let Some(row) = rows.next()? {
+                    if search_support::deadline_expired() {
+                        return Ok((found, true));
+                    }
+                    if path_matches(row.get_ref(5)?.as_str()?) {
+                        found.push(row_to_variable(row)?);
+                        if found.len() == limit {
+                            return Ok((found, false));
+                        }
+                    }
+                }
+            }
+        }
+        Ok((found, false))
     }
 
     /// Похожие имена функций для `did_you_mean` при пустом get_function
@@ -1768,7 +2548,10 @@ impl Storage {
     /// вариантах: как есть, нижний, с заглавной первой буквой.
     fn names_by_prefix(&self, table: &str, name: &str) -> Result<Vec<String>> {
         let chars: Vec<char> = name.chars().collect();
-        let sql = format!("SELECT DISTINCT name FROM {} WHERE name LIKE ?1 LIMIT 50", table);
+        let sql = format!(
+            "SELECT DISTINCT name FROM {} WHERE name LIKE ?1 LIMIT 50",
+            table
+        );
         let mut stmt = self.conn.prepare(&sql)?;
         let mut out: Vec<String> = Vec::new();
         let mut probed: Vec<String> = Vec::new();
@@ -1860,40 +2643,32 @@ impl Storage {
     /// модуля в имени нет никогда, поэтому берутся рёбра `caller = X` из файлов
     /// её определения (см. `resolve_qualified`). Определений нет — имя ищется
     /// буквально, как раньше.
-    pub fn get_callees(&self, function_name: &str, language: Option<&str>) -> Result<Vec<CallRecord>> {
-        if let Some(target) = self.resolve_qualified(function_name)? {
-            let (cond, mut bind) = target.anchor_sql(CallSide::Caller, 1);
-            return self.query_calls_where(&cond, &mut bind, language);
-        }
-        match language {
-            Some(lang) => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT c.id, c.file_id, c.caller, c.callee, c.line
-                     FROM calls c JOIN files fi ON fi.id = c.file_id
-                     WHERE c.caller = ?1 AND fi.language = ?2",
-                )?;
-                let rows = stmt.query_map(params![function_name, lang], row_to_call)?;
-                rows.map(|r| r.map_err(Into::into)).collect()
-            }
-            None => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT id, file_id, caller, callee, line FROM calls WHERE caller = ?1",
-                )?;
-                let rows = stmt.query_map(params![function_name], row_to_call)?;
-                rows.map(|r| r.map_err(Into::into)).collect()
-            }
-        }
+    pub fn get_callees(
+        &self,
+        function_name: &str,
+        language: Option<&str>,
+    ) -> Result<Vec<CallRecord>> {
+        self.get_callees_filtered(function_name, language, None)
+    }
+
+    /// Как [`Self::get_callees`], но с фильтром по пути файла-ИСТОЧНИКА вызова.
+    ///
+    /// `path_glob` — тот же синтаксис, что у `grep_*` и `list_files`: `*`
+    /// матчит и `/` (рекурсивно), `**` схлопывается в `*`, `{a,b}` — группы
+    /// альтернатив. Фильтр нужен там, где имя неоднозначно: у `Dispose`,
+    /// `RunAsync`, `new` вызовы разных классов сливаются в один список, а
+    /// различающего поля (класс, тип приёмника) в ребре графа нет — путь файла
+    /// остаётся единственным проверяемым отбором (issue #22).
+    pub fn get_callees_filtered(
+        &self,
+        function_name: &str,
+        language: Option<&str>,
+        path_glob: Option<&str>,
+    ) -> Result<Vec<CallRecord>> {
+        self.calls_filtered(CallSide::Caller, function_name, language, path_glob)
     }
 
     /// Найти все вызовы, где данная функция является callee.
-    ///
-    /// Голое имя (без точки) дополняется квалифицированными формами по местам
-    /// его определения (см. `callee_name_variants`): процедура `X` из
-    /// `CommonModules/M/Ext/Module.bsl` вызывается как `M.X`, из
-    /// `Catalogs/C/Ext/ManagerModule.bsl` — как `Справочники.C.X`. Без этого
-    /// экспортная процедура общего модуля отвечала «0 вызывающих», хотя рёбра
-    /// `M.X` в графе были: на конфигурации КА (08.09.2026) 53 из 210 процедур
-    /// одного модуля выглядели мёртвыми, реально без вызывающих было 6.
     ///
     /// Квалифицированное имя (`M.X`, `Справочники.C.X`) означает процедуру `X`
     /// модуля `M`, а не строку: ответ — вызовы с префиксом в любой форме
@@ -1903,45 +2678,37 @@ impl Storage {
     /// точкой искалось буквально, и процедура, которую зовут только изнутри
     /// своего модуля, выглядела мёртвой. Определений по квалификатору нет —
     /// прежний буквальный поиск.
-    pub fn get_callers(&self, function_name: &str, language: Option<&str>) -> Result<Vec<CallRecord>> {
-        if let Some(target) = self.resolve_qualified(function_name)? {
-            let (cond, mut bind) = target.anchor_sql(CallSide::Callee, 1);
-            return self.query_calls_where(&cond, &mut bind, language);
-        }
-        let names = self.callee_name_variants(function_name)?;
-        let placeholders = (1..=names.len())
-            .map(|i| format!("?{}", i))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut bind: Vec<&dyn rusqlite::ToSql> =
-            names.iter().map(|n| n as &dyn rusqlite::ToSql).collect();
-        let sql = match language {
-            Some(_) => format!(
-                "SELECT c.id, c.file_id, c.caller, c.callee, c.line
-                 FROM calls c JOIN files fi ON fi.id = c.file_id
-                 WHERE c.callee IN ({}) AND fi.language = ?{}
-                 ORDER BY c.id",
-                placeholders,
-                names.len() + 1
-            ),
-            None => format!(
-                "SELECT id, file_id, caller, callee, line FROM calls WHERE callee IN ({}) ORDER BY id",
-                placeholders
-            ),
-        };
-        if let Some(lang) = language.as_ref() {
-            bind.push(lang as &dyn rusqlite::ToSql);
-        }
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(bind.as_slice(), row_to_call)?;
-        rows.map(|r| r.map_err(Into::into)).collect()
+    ///
+    /// Голое имя дополняется формами `Модуль.Имя` / `Справочники.C.Имя` по
+    /// местам определения (`callee_name_variants`); вызовы через переменные
+    /// добирает процессор языка (для 1С — `bsl-extension::qualified_callers`).
+    pub fn get_callers(
+        &self,
+        function_name: &str,
+        language: Option<&str>,
+    ) -> Result<Vec<CallRecord>> {
+        self.get_callers_filtered(function_name, language, None)
+    }
+
+    /// Как [`Self::get_callers`], но с фильтром по пути файла-ИСТОЧНИКА вызова
+    /// (обоснование — [`Self::get_callees_filtered`]).
+    pub fn get_callers_filtered(
+        &self,
+        function_name: &str,
+        language: Option<&str>,
+        path_glob: Option<&str>,
+    ) -> Result<Vec<CallRecord>> {
+        self.calls_filtered(CallSide::Callee, function_name, language, path_glob)
     }
 
     /// Варианты записи вызываемого имени в `calls.callee` для голого имени
     /// процедуры: само имя плюс `Квалификатор.Имя` по каждому файлу, где
     /// процедура с таким именем определена. Квалификатор выводится из пути
     /// файла по раскладке выгрузки 1С (`manager_qualifiers`). Имя с точкой
-    /// возвращается как есть — оно уже квалифицировано.
+    /// возвращается как есть — оно уже квалифицировано. Без этого экспортная
+    /// процедура общего модуля отвечала «0 вызывающих», хотя рёбра `M.X` в
+    /// графе были: на конфигурации КА (08.09.2026) 53 из 210 процедур одного
+    /// модуля выглядели мёртвыми, реально без вызывающих было 6.
     fn callee_name_variants(&self, function_name: &str) -> Result<Vec<String>> {
         let mut names = vec![function_name.to_string()];
         if function_name.contains('.') || function_name.is_empty() {
@@ -1986,7 +2753,11 @@ impl Storage {
         )?;
         let rows = stmt
             .query_map(params![short], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut target = QualifiedTarget {
@@ -2057,6 +2828,72 @@ impl Storage {
         rows.map(|r| r.map_err(Into::into)).collect()
     }
 
+    /// Общий запрос по таблице `calls`: `side` — сторона ребра, к которой
+    /// привязано имя (`Caller` — `c.caller`, `Callee` — `c.callee`).
+    ///
+    /// Квалифицированное имя с определениями в индексе разворачивается
+    /// якорем процедуры (`QualifiedTarget::anchor_sql`), иначе — точное
+    /// сравнение имени. Условия языка и glob по пути файла добавляются
+    /// следом; плейсхолдеры нумерованные, привязка — в порядке добавления.
+    fn calls_filtered(
+        &self,
+        side: CallSide,
+        function_name: &str,
+        language: Option<&str>,
+        path_glob: Option<&str>,
+    ) -> Result<Vec<CallRecord>> {
+        use rusqlite::types::Value;
+        let mut conds: Vec<String> = Vec::new();
+        let mut values: Vec<Value> = Vec::new();
+        match self.resolve_qualified(function_name)? {
+            Some(target) => {
+                let (cond, bind) = target.anchor_sql(side, 1);
+                conds.push(format!("({cond})"));
+                values = bind;
+            }
+            None => match side {
+                CallSide::Caller => {
+                    values.push(function_name.to_string().into());
+                    conds.push("c.caller = ?1".to_string());
+                }
+                CallSide::Callee => {
+                    // Голое имя дополняется формами `Квалификатор.Имя` по местам
+                    // определения (см. `callee_name_variants`): CLI ходит сюда
+                    // напрямую, без процессора языка. MCP-слой добирает те же
+                    // вызовы процессором и отбрасывает дубли по id.
+                    let names = self.callee_name_variants(function_name)?;
+                    let mut slots = Vec::with_capacity(names.len());
+                    for n in names {
+                        values.push(n.into());
+                        slots.push(format!("?{}", values.len()));
+                    }
+                    conds.push(format!("c.callee IN ({})", slots.join(", ")));
+                }
+            },
+        }
+        if let Some(lang) = language {
+            values.push(lang.to_string().into());
+            conds.push(format!("fi.language = ?{}", values.len()));
+        }
+        if let Some(g) = path_glob.filter(|g| !g.trim().is_empty()) {
+            // W12-mini: brace-альтернативы `{a,b}` → OR-группа GLOB-условий.
+            let mut alternatives = Vec::new();
+            for v in expand_glob_variants(g) {
+                values.push(normalize_glob(&v).into());
+                alternatives.push(format!("unicode_nfc(fi.path) GLOB ?{}", values.len()));
+            }
+            conds.push(format!("({})", alternatives.join(" OR ")));
+        }
+        let sql = format!(
+            "SELECT c.id, c.file_id, c.caller, c.callee, c.line FROM calls c \
+             JOIN files fi ON fi.id = c.file_id WHERE {} ORDER BY c.id",
+            conds.join(" AND ")
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), row_to_call)?;
+        rows.map(|r| r.map_err(Into::into)).collect()
+    }
+
     /// Кратчайший путь A→B в универсальном графе вызовов (итеративный cycle-safe BFS по `calls`).
     ///
     /// Возвращает рёбра первого найденного пути (BFS, длина ≤ `max_depth`) или
@@ -2104,13 +2941,29 @@ impl Storage {
     }
 
     /// См. [`CallPathOutcome`]: кроме самого пути возвращает признаки обрыва
-    /// обхода, иначе «пути нет» неотличимо от «не досмотрели».
+    /// обхода, иначе «пути нет» неотличимо от «не досмотрели». Языко-нейтральный
+    /// вариант без привязки вызовов с приёмником — [`Self::find_call_path_with`].
     pub fn find_call_path(
         &self,
         from: &str,
         to: &str,
         max_depth: i64,
         language: Option<&str>,
+    ) -> Result<CallPathOutcome> {
+        self.find_call_path_with(from, to, max_depth, language, &|_, _, _| None)
+    }
+
+    /// То же, что [`Self::find_call_path`], но вызов, записанный с приёмником
+    /// (`ОбработкаОбъект.Метод`), продолжается процедурой, которую вернул `bind`
+    /// по `(file_id источника, процедура-узел, вызов как записан)`. `bind` вернул
+    /// `None` — узел-продолжение остаётся вызовом как записан (прежнее поведение).
+    pub fn find_call_path_with(
+        &self,
+        from: &str,
+        to: &str,
+        max_depth: i64,
+        language: Option<&str>,
+        bind: &dyn Fn(i64, &str, &str) -> Option<String>,
     ) -> Result<CallPathOutcome> {
         use std::collections::{HashMap, HashSet, VecDeque};
         let depth_limit = max_depth.clamp(1, 10);
@@ -2156,13 +3009,14 @@ impl Storage {
         let mut stmt = self.conn.prepare(sql)?;
         let mut visited: HashSet<String> = HashSet::new();
         visited.insert(from.to_string());
-        // parent: узел → (предшественник, номер строки ребра, file_id источника)
-        // для реконструкции пути и резолва пути файла.
-        let mut parent: HashMap<String, (String, i64, i64)> = HashMap::new();
+        // parent: узел → (предшественник, номер строки ребра, file_id источника,
+        // вызов как записан) — последнее нужно, чтобы `CallEdge.callee` остался
+        // исходной записью с приёмником, а узел обхода был именем процедуры.
+        let mut parent: HashMap<String, (String, i64, i64, String)> = HashMap::new();
         let mut queue: VecDeque<(String, i64)> = VecDeque::new();
         queue.push_back((from.to_string(), 0));
-        // Последнее ребро найденного пути: (узел-источник, callee, строка,
-        // file_id). Хранится отдельно от `parent`: квалифицированный `to`
+        // Последнее ребро найденного пути: (узел-источник, вызов как записан,
+        // строка, file_id). Хранится отдельно от `parent`: квалифицированный `to`
         // достигается под разными записями (`M.X`, голое `X`), и голое `X`
         // могло уже встретиться в обходе как одноимённая процедура чужого
         // файла — перезапись его `parent` дала бы цикл в реконструкции.
@@ -2179,40 +3033,56 @@ impl Storage {
             let rows: Vec<(String, i64, i64)> = if let (0, Some(t)) = (d, &from_q) {
                 // Первый уровень квалифицированного `from` — только рёбра
                 // процедуры из файлов её определения.
-                let (cond, mut bind) = t.anchor_sql(CallSide::Caller, 1);
-                self.query_calls_where(&cond, &mut bind, language)?
+                let (cond, mut bind_values) = t.anchor_sql(CallSide::Caller, 1);
+                self.query_calls_where(&cond, &mut bind_values, language)?
                     .into_iter()
                     .map(|c| (c.callee, c.line as i64, c.file_id))
                     .collect()
             } else if let Some(lang) = language {
                 stmt.query_map(params![node, lang], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?
             } else {
                 stmt.query_map(params![node], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?
             };
             for (callee, line, file_id) in rows {
+                // Вызов с приёмником не равен имени процедуры: продолжаем обход
+                // тем, к чему привязал его граф.
+                let next = if callee.contains('.') {
+                    bind(file_id, &node, &callee).unwrap_or_else(|| callee.clone())
+                } else {
+                    callee.clone()
+                };
                 // Цель проверяется до `visited`: голое `X` из файла определения
                 // квалифицированного `to` достижимо, даже если одноимённое `X`
-                // другого файла уже обойдено.
-                if reaches_to(&callee, file_id) {
+                // другого файла уже обойдено. Голый `to` достигается и вызовом,
+                // который граф привязал к процедуре с этим именем.
+                if reaches_to(&callee, file_id) || (to_q.is_none() && next == to) {
                     last_edge = Some((node.clone(), callee, line, file_id));
                     break 'bfs;
                 }
-                if visited.contains(&callee) {
+                if visited.contains(&next) {
                     continue;
                 }
-                visited.insert(callee.clone());
-                parent.insert(callee.clone(), (node.clone(), line, file_id));
+                visited.insert(next.clone());
+                parent.insert(next.clone(), (node.clone(), line, file_id, callee.clone()));
                 if visited.len() >= NODE_CAP {
                     nodes_capped = true;
                     break 'bfs;
                 }
-                queue.push_back((callee, d + 1));
+                queue.push_back((next, d + 1));
             }
         }
         let Some((last_from, last_callee, last_line, last_file)) = last_edge else {
@@ -2231,13 +3101,13 @@ impl Storage {
         }];
         let mut cur = last_from;
         while cur != from {
-            let Some((prev, line, file_id)) = parent.get(&cur) else {
+            let Some((prev, line, file_id, written)) = parent.get(&cur) else {
                 break;
             };
             let path = self.get_path_by_file_id(*file_id).ok().flatten();
             chain.push(CallEdge {
                 caller: prev.clone(),
-                callee: cur.clone(),
+                callee: written.clone(),
                 line: *line,
                 path,
             });
@@ -2275,7 +3145,11 @@ impl Storage {
         // join зависят от `down`.
         let node_recur = if down { "c.callee" } else { "c.caller" };
         let start_col = if down { "caller" } else { "callee" };
-        let join_recur = if down { "c.caller = t.node" } else { "c.callee = t.node" };
+        let join_recur = if down {
+            "c.caller = t.node"
+        } else {
+            "c.callee = t.node"
+        };
         let (anchor_join, lang_filter, recur_join) = if language.is_some() {
             (
                 " JOIN files fi ON fi.id = c.file_id",
@@ -2299,7 +3173,11 @@ impl Storage {
         ];
         let anchor_cond = match self.resolve_qualified(root)? {
             Some(t) => {
-                let side = if down { CallSide::Caller } else { CallSide::Callee };
+                let side = if down {
+                    CallSide::Caller
+                } else {
+                    CallSide::Callee
+                };
                 let (cond, extra) = t.anchor_sql(side, bind.len() + 1);
                 bind.extend(extra);
                 format!("({})", cond)
@@ -2361,29 +3239,110 @@ impl Storage {
         Ok((rows, truncated))
     }
 
+    /// Дерево вызовов для языков, где вызов записан с приёмником (1С): обход по
+    /// уровням с памятью о посещённых именах. Вверх — к `calls.callee = узел`
+    /// добавляются вызовы из `extra_callers(узел)` (с квалификатором); вниз —
+    /// вызов с точкой продолжается процедурой, к которой его привязал `bind`.
+    /// Узлы дерева — имена процедур, поэтому `callee` ребра — имя узла, а не
+    /// запись с приёмником: иначе дерево не связать по уровням.
+    pub fn call_tree_walk(
+        &self,
+        root: &str,
+        down: bool,
+        max_depth: i64,
+        max_nodes: i64,
+        extra_callers: &dyn Fn(&str) -> Vec<CallRecord>,
+        bind: &dyn Fn(i64, &str, &str) -> Option<String>,
+    ) -> Result<(Vec<CallTreeEdge>, bool)> {
+        use std::collections::HashSet;
+        let depth = max_depth.clamp(1, 10);
+        let cap = max_nodes.clamp(1, 5000);
+        let mut frontier: Vec<String> = vec![root.to_string()];
+        let mut visited: HashSet<String> = HashSet::new();
+        visited.insert(root.to_string());
+        let mut edges: Vec<CallTreeEdge> = Vec::new();
+        let mut truncated = false;
+        'levels: for d in 1..=depth {
+            if frontier.is_empty() {
+                break;
+            }
+            // Рёбра уровня: (caller, callee, line, file_id) + имена следующего уровня.
+            let mut level: Vec<(String, String, i64, i64)> = Vec::new();
+            let mut next_names: Vec<String> = Vec::new();
+            for node in &frontier {
+                if down {
+                    for cr in self.get_callees(node, None)? {
+                        let next = if cr.callee.contains('.') {
+                            bind(cr.file_id, node, &cr.callee).unwrap_or_else(|| cr.callee.clone())
+                        } else {
+                            cr.callee.clone()
+                        };
+                        level.push((node.clone(), next.clone(), cr.line as i64, cr.file_id));
+                        next_names.push(next);
+                    }
+                } else {
+                    let mut callers = self.get_callers(node, None)?;
+                    let mut seen_ids: HashSet<i64> = callers.iter().filter_map(|c| c.id).collect();
+                    for c in extra_callers(node) {
+                        if c.id.is_none_or(|id| seen_ids.insert(id)) {
+                            callers.push(c);
+                        }
+                    }
+                    for cr in callers {
+                        level.push((cr.caller.clone(), node.clone(), cr.line as i64, cr.file_id));
+                        next_names.push(cr.caller.clone());
+                    }
+                }
+            }
+            level.sort();
+            level.dedup();
+            for (caller, callee, line, file_id) in level {
+                // Рёбер больше, чем разрешено, — дальше обход не продолжаем.
+                if edges.len() as i64 == cap {
+                    truncated = true;
+                    break 'levels;
+                }
+                edges.push(CallTreeEdge {
+                    caller,
+                    callee,
+                    line,
+                    depth: d,
+                    path: self.get_path_by_file_id(file_id).ok().flatten(),
+                });
+            }
+            // Дальше идём только по ещё не посещённым именам (циклы не разворачиваем).
+            frontier = next_names
+                .into_iter()
+                .filter(|n| visited.insert(n.clone()))
+                .collect();
+        }
+        Ok((edges, truncated))
+    }
+
     /// Объединённый поиск символа по имени (функции + классы + переменные + импорты)
     pub fn find_symbol(&self, name: &str, language: Option<&str>) -> Result<SymbolSearchResult> {
         // Функции
         let functions = {
             match language {
                 Some(lang) => {
-                    let mut stmt = self.conn.prepare(
-                        "SELECT f.id, f.file_id, f.name, f.qualified_name, f.line_start, f.line_end,
-                                f.args, f.return_type, f.docstring, f.body, f.is_async, f.node_hash
+                    let mut stmt = self.conn.prepare(&format!(
+                        "SELECT {}
                          FROM functions f JOIN files fi ON fi.id = f.file_id
                          WHERE (f.name = ?1 OR f.qualified_name = ?1) AND fi.language = ?2",
-                    )?;
+                        function_columns("f.")
+                    ))?;
                     let rows = stmt.query_map(params![name, lang], row_to_function)?;
-                    rows.map(|r| r.map_err(Into::into)).collect::<Result<Vec<_>>>()?
+                    rows.map(|r| r.map_err(Into::into))
+                        .collect::<Result<Vec<_>>>()?
                 }
                 None => {
-                    let mut stmt = self.conn.prepare(
-                        "SELECT id, file_id, name, qualified_name, line_start, line_end,
-                                args, return_type, docstring, body, is_async, node_hash
-                         FROM functions WHERE name = ?1 OR qualified_name = ?1",
-                    )?;
+                    let mut stmt = self.conn.prepare(&format!(
+                        "SELECT {} FROM functions WHERE name = ?1 OR qualified_name = ?1",
+                        function_columns("")
+                    ))?;
                     let rows = stmt.query_map(params![name], row_to_function)?;
-                    rows.map(|r| r.map_err(Into::into)).collect::<Result<Vec<_>>>()?
+                    rows.map(|r| r.map_err(Into::into))
+                        .collect::<Result<Vec<_>>>()?
                 }
             }
         };
@@ -2398,7 +3357,8 @@ impl Storage {
                          WHERE c.name = ?1 AND fi.language = ?2",
                     )?;
                     let rows = stmt.query_map(params![name, lang], row_to_class)?;
-                    rows.map(|r| r.map_err(Into::into)).collect::<Result<Vec<_>>>()?
+                    rows.map(|r| r.map_err(Into::into))
+                        .collect::<Result<Vec<_>>>()?
                 }
                 None => {
                     let mut stmt = self.conn.prepare(
@@ -2407,16 +3367,19 @@ impl Storage {
                          FROM classes WHERE name = ?1",
                     )?;
                     let rows = stmt.query_map(params![name], row_to_class)?;
-                    rows.map(|r| r.map_err(Into::into)).collect::<Result<Vec<_>>>()?
+                    rows.map(|r| r.map_err(Into::into))
+                        .collect::<Result<Vec<_>>>()?
                 }
             }
         };
-        // Переменные (фильтр language не применяется — variables не имеют прямой связи с language)
+        // Язык переменной берётся из файла, как в ограниченном поиске.
         let variables = {
             let mut stmt = self.conn.prepare(
-                "SELECT id, file_id, name, value, line FROM variables WHERE name = ?1",
+                "SELECT v.id, v.file_id, v.name, v.value, v.line FROM variables v
+                 JOIN files fi ON fi.id = v.file_id
+                 WHERE v.name = ?1 AND (?2 IS NULL OR fi.language = ?2)",
             )?;
-            let rows = stmt.query_map(params![name], row_to_variable)?;
+            let rows = stmt.query_map(params![name, language], row_to_variable)?;
             rows.map(|r| r.map_err(Into::into))
                 .collect::<Result<Vec<_>>>()?
         };
@@ -2430,7 +3393,8 @@ impl Storage {
                          WHERE (i.name = ?1 OR i.alias = ?1) AND fi.language = ?2",
                     )?;
                     let rows = stmt.query_map(params![name, lang], row_to_import)?;
-                    rows.map(|r| r.map_err(Into::into)).collect::<Result<Vec<_>>>()?
+                    rows.map(|r| r.map_err(Into::into))
+                        .collect::<Result<Vec<_>>>()?
                 }
                 None => {
                     let mut stmt = self.conn.prepare(
@@ -2438,12 +3402,104 @@ impl Storage {
                          FROM imports WHERE name = ?1 OR alias = ?1",
                     )?;
                     let rows = stmt.query_map(params![name], row_to_import)?;
-                    rows.map(|r| r.map_err(Into::into)).collect::<Result<Vec<_>>>()?
+                    rows.map(|r| r.map_err(Into::into))
+                        .collect::<Result<Vec<_>>>()?
                 }
             }
         };
 
-        Ok(SymbolSearchResult { functions, classes, variables, imports })
+        Ok(SymbolSearchResult {
+            functions,
+            classes,
+            variables,
+            imports,
+        })
+    }
+
+    /// Ограничение применяется в SQL до извлечения локаций и тел.
+    pub fn find_symbol_limited(
+        &self,
+        name: &str,
+        language: Option<&str>,
+        path_glob: Option<&str>,
+        limit: usize,
+    ) -> Result<SymbolSearchResult> {
+        let query = |columns: &str, table: &str, condition: &str, remaining: usize| {
+            let mut values: Vec<rusqlite::types::Value> = vec![
+                name.to_string().into(),
+                language.map_or(rusqlite::types::Value::Null, |s| s.to_string().into()),
+            ];
+            let mut sql = format!("SELECT {columns} FROM {table} s JOIN files fi ON fi.id=s.file_id WHERE ({condition}) AND (?2 IS NULL OR fi.language=?2)");
+            if let Some(glob) = path_glob {
+                let variants = expand_glob_variants(glob);
+                let clauses: Vec<String> = variants
+                    .into_iter()
+                    .map(|g| {
+                        values.push(normalize_glob(&g).into());
+                        format!("unicode_nfc(fi.path) GLOB ?{}", values.len())
+                    })
+                    .collect();
+                sql.push_str(&format!(" AND ({})", clauses.join(" OR ")));
+            }
+            values.push((remaining as i64).into());
+            sql.push_str(&format!(" ORDER BY fi.path, s.id LIMIT ?{}", values.len()));
+            (sql, values)
+        };
+        // Тело в выдачу локаций не идёт — из базы его не читаем.
+        let columns = FUNCTION_COLUMNS
+            .map(|column| match column {
+                "body" => "'' AS body".to_string(),
+                _ => format!("s.{column}"),
+            })
+            .join(", ");
+        let (sql, values) = query(
+            &columns,
+            "functions",
+            "s.name=?1 OR s.qualified_name=?1",
+            limit,
+        );
+        let functions = self
+            .conn
+            .prepare(&sql)?
+            .query_map(rusqlite::params_from_iter(values), row_to_function)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut remaining = limit.saturating_sub(functions.len());
+        let (sql, values) = query("s.id,s.file_id,s.name,s.line_start,s.line_end,s.bases,s.docstring,'' AS body,s.node_hash", "classes", "s.name=?1", remaining);
+        let classes = self
+            .conn
+            .prepare(&sql)?
+            .query_map(rusqlite::params_from_iter(values), row_to_class)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        remaining = remaining.saturating_sub(classes.len());
+        let (sql, values) = query(
+            "s.id,s.file_id,s.name,s.value,s.line",
+            "variables",
+            "s.name=?1",
+            remaining,
+        );
+        let variables = self
+            .conn
+            .prepare(&sql)?
+            .query_map(rusqlite::params_from_iter(values), row_to_variable)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        remaining = remaining.saturating_sub(variables.len());
+        let (sql, values) = query(
+            "s.id,s.file_id,s.module,s.name,s.alias,s.line,s.kind",
+            "imports",
+            "s.name=?1 OR s.alias=?1",
+            remaining,
+        );
+        let imports = self
+            .conn
+            .prepare(&sql)?
+            .query_map(rusqlite::params_from_iter(values), row_to_import)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(SymbolSearchResult {
+            functions,
+            classes,
+            variables,
+            imports,
+        })
     }
 
     /// Получить все импорты файла
@@ -2457,7 +3513,11 @@ impl Storage {
     }
 
     /// Найти все импорты указанного модуля
-    pub fn get_imports_by_module(&self, module: &str, language: Option<&str>) -> Result<Vec<ImportRecord>> {
+    pub fn get_imports_by_module(
+        &self,
+        module: &str,
+        language: Option<&str>,
+    ) -> Result<Vec<ImportRecord>> {
         match language {
             Some(lang) => {
                 let mut stmt = self.conn.prepare(
@@ -2481,7 +3541,10 @@ impl Storage {
 
     /// Сводная информация о файле по пути
     pub fn get_file_summary(&self, path: &str) -> Result<Option<FileSummary>> {
-        let file = match self.get_file_by_path(path)? {
+        let Some(path) = self.resolve_user_path(path)? else {
+            return Ok(None);
+        };
+        let file = match self.get_file_by_path(&path)? {
             Some(f) => f,
             None => return Ok(None),
         };
@@ -2489,11 +3552,10 @@ impl Storage {
 
         // Функции файла
         let functions = {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, file_id, name, qualified_name, line_start, line_end,
-                        args, return_type, docstring, body, is_async, node_hash
-                 FROM functions WHERE file_id = ?1 ORDER BY line_start",
-            )?;
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT {} FROM functions WHERE file_id = ?1 ORDER BY line_start",
+                function_columns("")
+            ))?;
             let rows = stmt.query_map(params![file_id], row_to_function)?;
             rows.map(|r| r.map_err(Into::into))
                 .collect::<Result<Vec<_>>>()?
@@ -2522,26 +3584,32 @@ impl Storage {
                 .collect::<Result<Vec<_>>>()?
         };
 
-        Ok(Some(FileSummary { file, functions, classes, imports, variables }))
+        Ok(Some(FileSummary {
+            file,
+            functions,
+            classes,
+            imports,
+            variables,
+        }))
     }
 
     /// Статистика базы данных
     pub fn get_stats(&self) -> Result<DbStats> {
         let count = |table: &str| -> Result<usize> {
-            let n: i64 = self.conn.query_row(
-                &format!("SELECT COUNT(*) FROM {table}"),
-                [],
-                |row| row.get(0),
-            )?;
+            let n: i64 =
+                self.conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })?;
             Ok(n as usize)
         };
         Ok(DbStats {
-            total_files:      count("files")?,
-            total_functions:  count("functions")?,
-            total_classes:    count("classes")?,
-            total_imports:    count("imports")?,
-            total_calls:      count("calls")?,
-            total_variables:  count("variables")?,
+            total_files: count("files")?,
+            total_functions: count("functions")?,
+            total_classes: count("classes")?,
+            total_imports: count("imports")?,
+            total_calls: count("calls")?,
+            total_variables: count("variables")?,
             total_text_files: count("text_contents")?,
             indexing_status: None,
         })
@@ -2562,7 +3630,9 @@ impl Storage {
     /// stat_file: метаданные одного файла из таблицы `files`.
     /// Возвращает `exists=false` если файл не индексирован.
     pub fn stat_file_meta(&self, path: &str) -> Result<StatFileResult> {
-        let row: Option<(String, String, i64, String, Option<i64>, Option<i64>, String)> = self
+        let resolved = self.resolve_user_path(path)?;
+        let path = resolved.as_deref().unwrap_or(path);
+        let row: Option<StatFileRow> = self
             .conn
             .query_row(
                 "SELECT language, content_hash, lines_total, indexed_at, mtime, file_size, path
@@ -2570,13 +3640,13 @@ impl Storage {
                 params![path],
                 |r| {
                     Ok((
-                        r.get::<_, String>(0)?,        // language
-                        r.get::<_, String>(1)?,        // content_hash
-                        r.get::<_, i64>(2)?,           // lines_total
-                        r.get::<_, String>(3)?,        // indexed_at
-                        r.get::<_, Option<i64>>(4)?,   // mtime
-                        r.get::<_, Option<i64>>(5)?,   // file_size
-                        r.get::<_, String>(6)?,        // path
+                        r.get::<_, String>(0)?,      // language
+                        r.get::<_, String>(1)?,      // content_hash
+                        r.get::<_, i64>(2)?,         // lines_total
+                        r.get::<_, String>(3)?,      // indexed_at
+                        r.get::<_, Option<i64>>(4)?, // mtime
+                        r.get::<_, Option<i64>>(5)?, // file_size
+                        r.get::<_, String>(6)?,      // path
                     ))
                 },
             )
@@ -2668,7 +3738,7 @@ impl Storage {
             let variants = expand_glob_variants(g);
             conds.push(format!(
                 "({})",
-                vec!["path GLOB ?"; variants.len()].join(" OR ")
+                vec!["unicode_nfc(path) GLOB ?"; variants.len()].join(" OR ")
             ));
             for v in variants {
                 params_dyn.push(Box::new(normalize_glob(&v)));
@@ -2680,8 +3750,12 @@ impl Storage {
             // считает обратный слэш обычным символом и ищет путь, в котором он
             // буквально стоит, — совпадений не бывает никогда, отказ молчаливый
             // (H-5). До правки экранирование не помогало, а само создавало дефект.
-            conds.push("path LIKE ? ESCAPE '\\'".to_string());
-            let escaped = p.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            conds.push("unicode_nfc(path) LIKE ? ESCAPE '\\'".to_string());
+            let normalized: String = p.nfc().collect();
+            let escaped = normalized
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
             params_dyn.push(Box::new(format!("{}%", escaped)));
         }
         if let Some(l) = language {
@@ -2694,6 +3768,28 @@ impl Storage {
             format!("WHERE {}", conds.join(" AND "))
         };
         (where_clause, params_dyn)
+    }
+
+    /// Есть ли в индексе хотя бы один файл, в том числе текстовый или oversize.
+    pub fn has_indexed_files(&self) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM files)", [], |row| row.get(0))?)
+    }
+
+    /// Проверка отбора без чтения содержимого и без подсчёта всех совпадений.
+    pub(crate) fn has_files_matching(
+        &self,
+        path_glob: Option<&str>,
+        language: Option<&str>,
+    ) -> Result<bool> {
+        let (clause, params) = Self::files_filter_clause(path_glob, None, language);
+        let sql = format!("SELECT EXISTS(SELECT 1 FROM files {clause})");
+        Ok(self.conn.query_row(
+            &sql,
+            rusqlite::params_from_iter(params.iter().map(Box::as_ref)),
+            |row| row.get(0),
+        )?)
     }
 
     /// Сколько файлов подходит под те же фильтры, что и `list_files_filtered`,
@@ -2709,12 +3805,108 @@ impl Storage {
     ) -> Result<usize> {
         let (where_clause, params_dyn) = Self::files_filter_clause(pattern, path_prefix, language);
         let sql = format!("SELECT COUNT(*) FROM files {}", where_clause);
-        let params_refs: Vec<&dyn rusqlite::ToSql> =
-            params_dyn.iter().map(|b| &**b as &dyn rusqlite::ToSql).collect();
+        let params_refs: Vec<&dyn rusqlite::ToSql> = params_dyn
+            .iter()
+            .map(|b| &**b as &dyn rusqlite::ToSql)
+            .collect();
         let total: i64 = self
             .conn
             .query_row(&sql, params_refs.as_slice(), |row| row.get(0))?;
         Ok(total.max(0) as usize)
+    }
+
+    fn bounded_files_query(
+        pattern: Option<&str>,
+        path_prefix: Option<&str>,
+        language: Option<&str>,
+        max_files: usize,
+    ) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
+        let (clause, mut params) = Self::files_filter_clause(pattern, path_prefix, language);
+        let predicate = clause.strip_prefix("WHERE ").unwrap_or("1");
+        // Фильтр в SELECT: отвергнутые строки тоже расходуют бюджет прохода.
+        let sql = format!(
+            "SELECT path, language, lines_total, file_size, mtime, ({predicate})
+             FROM files INDEXED BY idx_files_path ORDER BY path LIMIT ?"
+        );
+        params.push(Box::new(i64::try_from(max_files).unwrap_or(i64::MAX)));
+        (sql, params)
+    }
+
+    pub fn list_files_filtered_budgeted(
+        &self,
+        pattern: Option<&str>,
+        path_prefix: Option<&str>,
+        language: Option<&str>,
+        limit: usize,
+        budget: search_support::SearchBudget,
+    ) -> Result<BoundedFileList> {
+        use search_support::{deadline_expired, SearchStop, SearchUsage};
+        let mut result = BoundedFileList {
+            files: Vec::new(),
+            usage: SearchUsage::default(),
+            complete: false,
+        };
+        let stop = if deadline_expired() {
+            Some(SearchStop::Cancelled)
+        } else if budget.max_files == 0 {
+            Some(SearchStop::Files)
+        } else if limit == 0 || budget.max_matches == 0 {
+            Some(SearchStop::Matches)
+        } else {
+            None
+        };
+        if let Some(stop) = stop {
+            result.usage.stopped = Some(stop);
+            return Ok(result);
+        }
+        let (sql, params) =
+            Self::bounded_files_query(pattern, path_prefix, language, budget.max_files);
+        let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| &**p).collect();
+        let mut stmt = self.conn.prepare(&sql)?;
+        if deadline_expired() {
+            result.usage.stopped = Some(SearchStop::Cancelled);
+            return Ok(result);
+        }
+        let mut rows = stmt.query(refs.as_slice())?;
+        loop {
+            if deadline_expired() {
+                result.usage.stopped = Some(SearchStop::Cancelled);
+                break;
+            }
+            if result.usage.files >= budget.max_files {
+                result.usage.stopped = Some(SearchStop::Files);
+                break;
+            }
+            let row = rows.next()?;
+            if row.is_some() {
+                result.usage.files += 1;
+            }
+            if deadline_expired() {
+                result.usage.stopped = Some(SearchStop::Cancelled);
+                break;
+            }
+            let Some(row) = row else {
+                result.complete = true;
+                break;
+            };
+            if row.get::<_, bool>(5)? {
+                let file = ListedFile {
+                    path: row.get(0)?,
+                    language: row.get(1)?,
+                    lines_total: row.get::<_, i64>(2)? as usize,
+                    size: row.get(3)?,
+                    mtime: row.get(4)?,
+                };
+                result.usage.dependent_files.push(file.path.clone());
+                result.files.push(file);
+                result.usage.matches += 1;
+                if result.files.len() >= limit.min(budget.max_matches) {
+                    result.usage.stopped = Some(SearchStop::Matches);
+                    break;
+                }
+            }
+        }
+        Ok(result)
     }
 
     /// list_files: список файлов с опциональными фильтрами (glob по пути,
@@ -2738,8 +3930,10 @@ impl Storage {
             where_clause
         );
         params_dyn.push(Box::new(limit as i64));
-        let params_refs: Vec<&dyn rusqlite::ToSql> =
-            params_dyn.iter().map(|b| &**b as &dyn rusqlite::ToSql).collect();
+        let params_refs: Vec<&dyn rusqlite::ToSql> = params_dyn
+            .iter()
+            .map(|b| &**b as &dyn rusqlite::ToSql)
+            .collect();
 
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_refs.as_slice(), |row| {
@@ -2764,21 +3958,27 @@ impl Storage {
     pub fn read_file_text(
         &self,
         path: &str,
-        line_start: Option<usize>,
-        line_end: Option<usize>,
-        soft_cap_lines: usize,
-        soft_cap_bytes: usize,
-        hard_cap_bytes: usize,
-        // Эффективный лимит размера code-файла для этого репо (per-path > [indexer] > 5 МБ).
-        // Используется только для заполнения `size_limit` и `hint` в oversize-ответе.
-        // None — поля останутся пустыми (например, в тестах или для text-файлов).
-        size_limit_bytes: Option<i64>,
+        options: ReadFileOptions,
     ) -> Result<Option<ReadFileResult>> {
-        // Сначала ищем файл в files (берём id, lines_total, indexed_at, file_size)
-        let meta: Option<(i64, i64, String, Option<i64>)> = self
+        let Some(path) = self.resolve_user_path(path)? else {
+            return Ok(None);
+        };
+        let ReadFileOptions {
+            line_start,
+            line_end,
+            soft_cap_lines,
+            soft_cap_bytes,
+            hard_cap_bytes,
+            // Эффективный лимит размера code-файла для этого репо.
+            size_limit_bytes,
+        } = options;
+        // Сначала ищем файл в files (берём id, lines_total, indexed_at, file_size, mtime)
+        // Тип строки метаданных файла: id, lines_total, indexed_at, file_size, mtime.
+        type FileMetaRow = (i64, i64, String, Option<i64>, Option<i64>);
+        let meta: Option<FileMetaRow> = self
             .conn
             .query_row(
-                "SELECT id, lines_total, indexed_at, file_size FROM files WHERE path = ?1",
+                "SELECT id, lines_total, indexed_at, file_size, mtime FROM files WHERE path = ?1",
                 params![path],
                 |r| {
                     Ok((
@@ -2786,13 +3986,14 @@ impl Storage {
                         r.get::<_, i64>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
                     ))
                 },
             )
             .optional()
             .context("read_file_text: ошибка SELECT files")?;
 
-        let Some((file_id, lines_total_i, indexed_at, file_size)) = meta else {
+        let Some((file_id, lines_total_i, indexed_at, file_size, mtime)) = meta else {
             return Ok(None);
         };
         let lines_total = lines_total_i as usize;
@@ -2821,6 +4022,7 @@ impl Storage {
                 category: "text".to_string(),
                 oversize: false,
                 file_size,
+                mtime,
                 size_limit: None,
                 hint: None,
             }));
@@ -2843,6 +4045,7 @@ impl Storage {
                     category: "code".to_string(),
                     oversize: false,
                     file_size,
+                    mtime,
                     size_limit: None,
                     hint: Some(
                         "Content code-файла ещё не наполнен (backfill в процессе после v0.8.0). \
@@ -2875,6 +4078,7 @@ impl Storage {
                     category: "code".to_string(),
                     oversize: true,
                     file_size,
+                    mtime,
                     size_limit: size_limit_bytes,
                     hint: Some(hint),
                 }))
@@ -2898,6 +4102,7 @@ impl Storage {
                     category: "code".to_string(),
                     oversize: false,
                     file_size,
+                    mtime,
                     size_limit: None,
                     hint: None,
                 }))
@@ -2915,6 +4120,7 @@ impl Storage {
                     category: "code".to_string(),
                     oversize: false,
                     file_size,
+                    mtime,
                     size_limit: None,
                     hint: Some(
                         "Битая запись file_contents (blob=NULL без oversize). \
@@ -2937,46 +4143,16 @@ impl Storage {
         context_lines: usize,
         max_total_bytes: usize,
     ) -> Result<(Vec<GrepTextMatch>, bool, usize)> {
-        // Многострочный режим — по той же причине, что в grep_code (M-10).
-        let compiled = regex::RegexBuilder::new(regex_pattern)
-            .multi_line(true)
-            .build()
-            .context("grep_text: невалидный regex")?;
-
-        // Контент text-файлов теперь сжат (zstd) в text_contents — SQL REGEXP по
-        // нему невозможен. SQL делает только pre-filter по path_glob/language,
-        // regex применяется к разжатому тексту в Rust (как в grep_code).
-        let mut conds: Vec<String> = vec!["tc.content_blob IS NOT NULL".to_string()];
-        let mut params_dyn: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-        if let Some(g) = path_glob {
-            // W12-mini: brace-альтернативы `{a,b}` → OR-группа GLOB-условий.
-            let variants = expand_glob_variants(g);
-            conds.push(format!(
-                "({})",
-                vec!["fi.path GLOB ?"; variants.len()].join(" OR ")
-            ));
-            for v in variants {
-                params_dyn.push(Box::new(normalize_glob(&v)));
-            }
-        }
-        if let Some(l) = language {
-            conds.push("fi.language = ?".to_string());
-            params_dyn.push(Box::new(l.to_string()));
-        }
-        let sql = format!(
-            "SELECT fi.path, tc.content_blob
-             FROM text_contents tc JOIN files fi ON fi.id = tc.file_id
-             WHERE {}
-             ORDER BY fi.path",
-            conds.join(" AND ")
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let params_refs: Vec<&dyn rusqlite::ToSql> =
-            params_dyn.iter().map(|b| &**b as &dyn rusqlite::ToSql).collect();
-        let rows = stmt.query_map(params_refs.as_slice(), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-        })?;
-        Self::grep_zstd_stream(rows, &compiled, limit, context_lines, max_total_bytes)
+        self.grep_text_filtered_budgeted(
+            regex_pattern,
+            path_glob,
+            language,
+            limit,
+            context_lines,
+            max_total_bytes,
+            crate::storage::search_support::SearchBudget::UNLIMITED,
+        )
+        .map(|(matches, truncated, unreadable, _)| (matches, truncated, unreadable))
     }
 
     /// grep_body с поддержкой context_lines. Существующий `grep_body` без
@@ -2985,14 +4161,17 @@ impl Storage {
     /// первой партии совпадений (до 3, как у `match_lines`).
     pub fn grep_body_with_options(
         &self,
-        pattern: Option<&str>,
-        regex_pattern: Option<&str>,
-        language: Option<&str>,
-        path_glob: Option<&str>,
-        limit: usize,
-        context_lines: usize,
-        max_total_bytes: usize,
+        options: GrepBodyOptions<'_>,
     ) -> Result<(Vec<GrepBodyMatch>, bool)> {
+        let GrepBodyOptions {
+            pattern,
+            regex_pattern,
+            language,
+            path_glob,
+            limit,
+            context_lines,
+            max_total_bytes,
+        } = options;
         // Базовое условие body (см. `body_substring_param` о подстроке)
         let (body_condition, body_param) = match (pattern, regex_pattern) {
             (Some(p), _) => ("body REGEXP ?".to_string(), body_substring_param(p)),
@@ -3003,7 +4182,12 @@ impl Storage {
         // Доп. условия для общей секции (применяются и к functions, и к classes)
         // W12-mini: brace-альтернативы `{a,b}` → OR-группа GLOB-условий.
         let glob_variants: Vec<String> = path_glob
-            .map(|g| expand_glob_variants(g).iter().map(|v| normalize_glob(v)).collect())
+            .map(|g| {
+                expand_glob_variants(g)
+                    .iter()
+                    .map(|v| normalize_glob(v))
+                    .collect()
+            })
             .unwrap_or_default();
         let mut extra_conds: Vec<String> = Vec::new();
         if language.is_some() {
@@ -3012,7 +4196,7 @@ impl Storage {
         if !glob_variants.is_empty() {
             extra_conds.push(format!(
                 "({})",
-                vec!["fi.path GLOB ?"; glob_variants.len()].join(" OR ")
+                vec!["unicode_nfc(fi.path) GLOB ?"; glob_variants.len()].join(" OR ")
             ));
         }
         let extra_clause_str = if extra_conds.is_empty() {
@@ -3051,8 +4235,10 @@ impl Storage {
         );
 
         let mut stmt = self.conn.prepare(&sql)?;
-        let params_refs: Vec<&dyn rusqlite::ToSql> =
-            full_params.iter().map(|b| &**b as &dyn rusqlite::ToSql).collect();
+        let params_refs: Vec<&dyn rusqlite::ToSql> = full_params
+            .iter()
+            .map(|b| &**b as &dyn rusqlite::ToSql)
+            .collect();
         let raw: Vec<(String, String, String, i64, i64, String)> = stmt
             .query_map(params_refs.as_slice(), |r| {
                 Ok((
@@ -3091,11 +4277,8 @@ impl Storage {
                 }
             }
             let total = all_matches.len();
-            let match_lines: Vec<usize> = all_matches
-                .iter()
-                .take(3)
-                .map(|i| line_start + i)
-                .collect();
+            let match_lines: Vec<usize> =
+                all_matches.iter().take(3).map(|i| line_start + i).collect();
             let match_count = if total > 3 { Some(total) } else { None };
             // Контекст: первые до 3 матчей, по context_lines строк до/после;
             // строки склеиваются в общий список без дублей.
@@ -3210,7 +4393,10 @@ impl Storage {
                     .join(",");
                 for table in TABLES {
                     self.conn
-                        .execute(&format!("DELETE FROM {table} WHERE file_id IN ({list})"), [])
+                        .execute(
+                            &format!("DELETE FROM {table} WHERE file_id IN ({list})"),
+                            [],
+                        )
                         .with_context(|| format!("delete_file_data_bulk: DELETE FROM {table}"))?;
                 }
             }
@@ -3263,6 +4449,90 @@ impl Storage {
         schema::bulk_load_in_progress(&self.conn)
     }
 
+    /// Ключ отметки «слой надстройки дошёл до конца».
+    pub const EXTRAS_BUILD_COMPLETE_KEY: &'static str = schema::EXTRAS_BUILD_COMPLETE_KEY;
+
+    /// Достроена ли надстройка до конца в прошлом проходе.
+    ///
+    /// Отсутствие ключа — «да»: база прежней версии или репозиторий без
+    /// надстройки не должны гонять полный пересбор на каждом старте. Значение
+    /// `0` ставят процессоры-расширения на время своей работы; успешное
+    /// завершение снова пишет `1`.
+    pub fn extras_build_complete(&self) -> bool {
+        !matches!(self.extras_build_complete_state(), Ok(Some(false)))
+    }
+
+    /// Прочитать отметку без подмены ошибки «да»: `Ok(None)` — ключа нет (база
+    /// прежней версии или репозиторий без надстройки), `Err` — прочитать не
+    /// удалось. Нужен гейту инструментов: при сбое чтения он обязан закрыться,
+    /// а не открыть неполный слой.
+    pub fn extras_build_complete_state(&self) -> Result<Option<bool>> {
+        match self.conn.query_row(
+            "SELECT value FROM index_state WHERE key = ?1",
+            params![Self::EXTRAS_BUILD_COMPLETE_KEY],
+            |r| r.get::<_, String>(0),
+        ) {
+            Ok(v) => Ok(Some(v.trim() != "0")),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e).context("extras_build_complete: не удалось прочитать отметку"),
+        }
+    }
+
+    /// Поставить отметку о завершённости (или незавершённости) надстройки.
+    ///
+    /// Пишется отдельной транзакцией, как и [`Self::set_bulk_in_progress`]:
+    /// отметка обязана пережить убийство процесса.
+    pub fn set_extras_build_complete(&self, complete: bool) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO index_state (key, value) VALUES (?1, ?2)",
+                params![
+                    Self::EXTRAS_BUILD_COMPLETE_KEY,
+                    if complete { "1" } else { "0" }
+                ],
+            )
+            .context("set_extras_build_complete: не удалось записать отметку")?;
+        Ok(())
+    }
+
+    /// Номер версии данных, который собирает ТЕКУЩИЙ бинарник.
+    pub const INDEX_DATA_VERSION: u32 = schema::INDEX_DATA_VERSION;
+
+    /// Ключ номера версии данных в таблице `index_state`.
+    pub const DATA_VERSION_KEY: &'static str = schema::DATA_VERSION_KEY;
+
+    /// Записать номер версии данных, которой собрана база.
+    ///
+    /// Отдельная транзакция вне батчей записи файлов: номер подводит итог всему
+    /// проходу и должен попасть на диск вместе с ним, а не раствориться в откате
+    /// последнего батча.
+    pub fn set_data_version(&self, version: u32) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO index_state (key, value) VALUES (?1, ?2)",
+                params![Self::DATA_VERSION_KEY, version.to_string()],
+            )
+            .context("set_data_version: не удалось записать номер версии данных")?;
+        Ok(())
+    }
+
+    /// Номер версии данных, которым собрана база. `0` — база от прежней версии
+    /// (номера в ней нет).
+    pub fn data_version(&self) -> u32 {
+        schema::index_data_version(&self.conn)
+    }
+
+    /// Расхождение номера в базе с номером текущего бинарника — признак того,
+    /// что часть данных собрана прежней версией.
+    pub fn data_version_status(&self) -> DataVersionStatus {
+        let built = self.data_version();
+        DataVersionStatus {
+            built,
+            current: Self::INDEX_DATA_VERSION,
+            stale: built < Self::INDEX_DATA_VERSION,
+        }
+    }
+
     pub fn prepare_bulk_load(&self) -> Result<()> {
         schema::drop_indexes_and_triggers(&self.conn)
             .context("prepare_bulk_load: ошибка удаления индексов и триггеров")?;
@@ -3274,8 +4544,163 @@ impl Storage {
     /// Вызывать после завершения bulk-load. Пересоздание индексов одним проходом
     /// дешевле, чем инкрементальное обновление на каждый INSERT.
     pub fn finish_bulk_load(&self) -> Result<()> {
-        schema::rebuild_indexes_and_triggers(&self.conn)
+        // Отложенная сборка (`defer_fts`): FTS не перестраиваем сейчас, только
+        // триггеры и индексы. Поиск закрыт флагом `fts_build_pending` до
+        // `build_fts_deferred`.
+        let skip_fts = self.fts_build_pending();
+        schema::rebuild_indexes_and_triggers(&self.conn, skip_fts)
             .context("finish_bulk_load: ошибка пересоздания индексов и триггеров")?;
+        Ok(())
+    }
+
+    /// Ключ отметки «полнотекстовый поиск ещё не собран».
+    pub const FTS_BUILD_PENDING_KEY: &'static str = schema::FTS_BUILD_PENDING_KEY;
+
+    /// Идёт ли отложенная сборка полнотекста: пока да, `search_*` закрыты.
+    ///
+    /// Отсутствие ключа/таблицы читается как «собран» — базы прежних версий не
+    /// должны закрывать поиск.
+    pub fn fts_build_pending(&self) -> bool {
+        self.conn
+            .query_row(
+                "SELECT value FROM index_state WHERE key = ?1",
+                params![Self::FTS_BUILD_PENDING_KEY],
+                |r| r.get::<_, String>(0),
+            )
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false)
+    }
+
+    /// Поставить/снять отметку «полнотекст ещё не собран». Отдельная
+    /// транзакция: отметка должна пережить убийство процесса, иначе поиск
+    /// откроется на несобранном FTS.
+    pub fn set_fts_build_pending(&self, on: bool) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO index_state (key, value) VALUES (?1, ?2)",
+                params![Self::FTS_BUILD_PENDING_KEY, if on { "1" } else { "0" }],
+            )
+            .context("set_fts_build_pending: не удалось записать отметку")?;
+        Ok(())
+    }
+
+    /// Собрать отложенный полнотекст: `fts_functions`, `fts_classes` и (заново)
+    /// `fts_text_files` из `text_contents`. Снимает флаг `fts_build_pending`.
+    ///
+    /// Вызывается вызывающим ПОСЛЕ объявления папки готовой (ранняя готовность):
+    /// пока функция не вернулась, `search_*` закрыты флагом. `fts_text_files`
+    /// пересобирается с нуля — при отложенной загрузке токены текстовых файлов
+    /// не писались вовсе, а старые (при обновлении существующей базы) подлежат
+    /// замене.
+    pub fn build_fts_deferred(&self) -> Result<()> {
+        // 1. Функции и классы: источники — основные таблицы, одна команда rebuild.
+        let t = std::time::Instant::now();
+        self.conn
+            .execute_batch("INSERT INTO fts_functions(fts_functions) VALUES('rebuild');")
+            .context("build_fts_deferred: rebuild fts_functions")?;
+        tracing::debug!(
+            "отложенный FTS: функции перестроены за {} мс",
+            t.elapsed().as_millis()
+        );
+        let t = std::time::Instant::now();
+        self.conn
+            .execute_batch("INSERT INTO fts_classes(fts_classes) VALUES('rebuild');")
+            .context("build_fts_deferred: rebuild fts_classes")?;
+        tracing::debug!(
+            "отложенный FTS: классы перестроены за {} мс",
+            t.elapsed().as_millis()
+        );
+
+        // 2. Текст: чистый contentless-указатель + проход по сжатым содержимым.
+        // DROP+CREATE одной транзакцией: читатели видят либо старую таблицу,
+        // либо новую, но не «пропавшую». Ошибку внутри (например, откат
+        // `CREATE VIRTUAL TABLE`) снимаем сами: `execute_batch` останавливается
+        // на первом сбое, оставляя транзакцию открытой.
+        let t = std::time::Instant::now();
+        let recreate = self.conn.execute_batch(
+            "BEGIN;
+             DROP TABLE IF EXISTS fts_text_files;
+             CREATE VIRTUAL TABLE fts_text_files USING fts5(content, content='');
+             COMMIT;",
+        );
+        if let Err(e) = recreate {
+            if let Err(rb) = self.rollback_batch() {
+                tracing::warn!("отложенный FTS: откат пересоздания не удался: {}", rb);
+            }
+            return Err(e).context("build_fts_deferred: пересоздание fts_text_files");
+        }
+
+        let mut scanned = 0usize;
+        let mut written = 0usize;
+        // Откатываем только СВОЮ транзакцию: если `begin_batch` не прошёл
+        // (например, чужой открытый батч), чужие изменения трогать нельзя.
+        let mut begun = false;
+        let fill = (|| -> Result<()> {
+            self.begin_batch()?;
+            begun = true;
+            let mut ins = self
+                .conn
+                .prepare_cached("INSERT INTO fts_text_files(rowid, content) VALUES (?1, ?2)")?;
+            let mut sel = self.conn.prepare(
+                "SELECT file_id, content_blob FROM text_contents WHERE content_blob IS NOT NULL",
+            )?;
+            let rows = sel.query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))
+            })?;
+            let mut in_batch = 0usize;
+            for row in rows {
+                let (file_id, blob) = row?;
+                let Some(blob) = blob else { continue };
+                scanned += 1;
+                let bytes = match Self::decode_zstd_safe(&blob) {
+                    Ok(b) => b,
+                    // Как и в `fts_text_delete`: битый/вредоносный blob не должен
+                    // ронять сборку. Слова файла просто не попадут в указатель.
+                    Err(e) => {
+                        tracing::warn!(
+                            "отложенный FTS: разжатие file_id={} не удалось: {}",
+                            file_id,
+                            e
+                        );
+                        continue;
+                    }
+                };
+                let Ok(text) = String::from_utf8(bytes) else {
+                    continue;
+                };
+                ins.execute(params![file_id, text])?;
+                written += 1;
+                in_batch += 1;
+                if in_batch >= 2000 {
+                    self.commit_batch()?;
+                    self.begin_batch()?;
+                    in_batch = 0;
+                }
+            }
+            drop(sel);
+            drop(ins);
+            self.commit_batch()?;
+            Ok(())
+        })();
+        if let Err(e) = fill {
+            // Открытая транзакция не должна пережить ошибку: для in-memory она
+            // ломает последующий `flush_to_disk`, для файла — следующий BEGIN
+            // (watcher / инкремент). Флаг pending остаётся — сборка повторится.
+            if begun {
+                if let Err(rb) = self.rollback_batch() {
+                    tracing::warn!("отложенный FTS: откат после ошибки не удался: {}", rb);
+                }
+            }
+            return Err(e);
+        }
+        tracing::debug!(
+            "отложенный FTS: текстовые файлы — {} из {} за {} мс",
+            written,
+            scanned,
+            t.elapsed().as_millis()
+        );
+
+        self.set_fts_build_pending(false)?;
         Ok(())
     }
 
@@ -3286,7 +4711,10 @@ impl Storage {
     where
         F: FnOnce(&rusqlite::Transaction) -> Result<T>,
     {
-        let tx = self.conn.transaction().context("Не удалось начать транзакцию")?;
+        let tx = self
+            .conn
+            .transaction()
+            .context("Не удалось начать транзакцию")?;
         let result = f(&tx)?;
         tx.commit().context("Не удалось закоммитить транзакцию")?;
         Ok(result)
@@ -3376,6 +4804,174 @@ fn sanitize_fts_query(query: &str) -> String {
 /// Токены без алфанумерик-символов (например, одиночный `_`) отбрасываются —
 /// они дают пустой phrase и ломают FTS-парсер. Если значимых токенов не
 /// осталось — откатываемся на [`sanitize_fts_query`] (старое поведение).
+/// FTS5-запрос «имя целиком» по столбцу `name`: токены имени фразой, в том же
+/// разбиении, что у токенайзера (`_` и прочие знаки — разделители). `None`, если
+/// в имени нет ни одной буквы или цифры.
+fn fts_name_phrase(name: &str) -> Option<String> {
+    let tokens: Vec<&str> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    (!tokens.is_empty()).then(|| format!("name : \"{}\"", tokens.join(" ")))
+}
+
+/// Класс по `id` (`?1`) — столбцы, которые читает `row_to_class`.
+const CLASS_BY_ID_SQL: &str = "SELECT c.id, c.file_id, c.name, c.line_start, c.line_end,
+        c.bases, c.docstring, c.body, c.node_hash
+ FROM classes c WHERE c.id = ?1";
+
+/// Запросы точного имени для [`Storage::exact_name_ids`]. `candidates` —
+/// `rowid` по словам запроса в столбце имени (`?1`). `in_scope` — `(file_id,
+/// id)` функций или классов файлов, путь которых начинается с `?1` (образец
+/// `GLOB`). `by_id` — строка `?1`, если подходят язык (`?2`), ключ и границы
+/// длины [`ExactName`] (`?3`-`?5`). `by_name` — `(id, путь файла)` кандидатов
+/// `?1` с подходящими языком и именем (`?2`-`?5`), по возрастанию `id`. Первые
+/// два читают только индексы.
+struct NamedSql {
+    candidates: &'static str,
+    in_scope: &'static str,
+    by_id: &'static str,
+    by_name: &'static str,
+}
+
+const FUNCTIONS_NAMED_SQL: NamedSql = NamedSql {
+    candidates: "SELECT rowid FROM fts_functions WHERE fts_functions MATCH ?1",
+    in_scope: "SELECT f.file_id, f.id FROM files fi JOIN functions f ON f.file_id = fi.id
+WHERE fi.path GLOB ?1",
+    by_id: "SELECT 1
+FROM functions f
+JOIN files fi ON fi.id = f.file_id
+WHERE f.id = ?1 AND (?2 IS NULL OR fi.language = ?2)
+  AND length(f.name) BETWEEN ?4 AND ?5 AND lower(unicode_nfc(f.name)) = ?3",
+    by_name: "SELECT f.id, fi.path
+FROM fts_functions ft
+JOIN functions f ON f.id = ft.rowid
+JOIN files fi ON fi.id = f.file_id
+WHERE fts_functions MATCH ?1 AND (?2 IS NULL OR fi.language = ?2)
+  AND length(f.name) BETWEEN ?4 AND ?5 AND lower(unicode_nfc(f.name)) = ?3
+ORDER BY ft.rowid",
+};
+
+const CLASSES_NAMED_SQL: NamedSql = NamedSql {
+    candidates: "SELECT rowid FROM fts_classes WHERE fts_classes MATCH ?1",
+    in_scope: "SELECT c.file_id, c.id FROM files fi JOIN classes c ON c.file_id = fi.id
+WHERE fi.path GLOB ?1",
+    by_id: "SELECT 1
+FROM classes c
+JOIN files fi ON fi.id = c.file_id
+WHERE c.id = ?1 AND (?2 IS NULL OR fi.language = ?2)
+  AND length(c.name) BETWEEN ?4 AND ?5 AND lower(unicode_nfc(c.name)) = ?3",
+    by_name: "SELECT c.id, fi.path
+FROM fts_classes ft
+JOIN classes c ON c.id = ft.rowid
+JOIN files fi ON fi.id = c.file_id
+WHERE fts_classes MATCH ?1 AND (?2 IS NULL OR fi.language = ?2)
+  AND length(c.name) BETWEEN ?4 AND ?5 AND lower(unicode_nfc(c.name)) = ?3
+ORDER BY ft.rowid",
+};
+
+/// Буквальные начала всех вариантов образца пути ([`expand_glob_variants`],
+/// [`stable_path_prefix`]); `None`, если хоть у одного варианта начала нет.
+fn glob_prefixes(glob: &str) -> Option<Vec<String>> {
+    expand_glob_variants(glob)
+        .iter()
+        .map(|variant| stable_path_prefix(&normalize_glob(variant)).map(str::to_string))
+        .collect()
+}
+
+/// Символы, в которые при нормализации переходит другой символ целиком
+/// (каноническое разложение из одного символа): `K` из знака кельвина U+212A,
+/// `;` из греческого вопросительного знака U+037E, `Ω` из знака ома U+2126.
+static NORMALIZATION_TARGETS: LazyLock<std::collections::HashSet<char>> = LazyLock::new(|| {
+    use unicode_normalization::char::decompose_canonical;
+    (0..=u32::from(char::MAX))
+        .filter_map(char::from_u32)
+        .filter_map(|c| {
+            let mut parts = Vec::new();
+            decompose_canonical(c, |d| parts.push(d));
+            match parts.as_slice() {
+                [d] if *d != c => Some(*d),
+                _ => None,
+            }
+        })
+        .collect()
+});
+
+/// Буквальное начало образца пути, с которого начинается любая
+/// Unicode-эквивалентная запись подходящего пути, или `None`, если оно пустое.
+/// Образец уже в NFC ([`normalize_glob`]), а путь в индексе хранится как
+/// записан на диске: в том числе в разложенной форме (NFD) или с символом,
+/// который нормализуется в другой (знак кельвина в `K`). Поэтому начало
+/// обрывается на первом знаке образца (`*`, `?`, `[`, `{`, `\`) или на первом
+/// символе, который раскладывается, сам комбинирующий или получается из другого
+/// при нормализации ([`NORMALIZATION_TARGETS`]), а последний символ перед
+/// обрывом снимается: с ним мог сложиться следующий знак.
+fn stable_path_prefix(pattern: &str) -> Option<&str> {
+    use unicode_normalization::char::{canonical_combining_class, decompose_canonical};
+    // Начало последнего символа, вошедшего в буквальное начало: по нему режем.
+    let mut last = 0;
+    for (i, c) in pattern.char_indices() {
+        let mut parts = 0;
+        let mut itself = true;
+        decompose_canonical(c, |d| {
+            parts += 1;
+            itself &= d == c;
+        });
+        let stable = parts == 1
+            && itself
+            && canonical_combining_class(c) == 0
+            && !NORMALIZATION_TARGETS.contains(&c);
+        if !stable || matches!(c, '*' | '?' | '[' | '{' | '\\') {
+            break;
+        }
+        last = i;
+    }
+    let prefix = &pattern[..last];
+    (!prefix.is_empty()).then_some(prefix)
+}
+
+/// Точное имя в поиске функций и классов: запрос из одного имени (буквы, цифры,
+/// `_`) после NFC и `to_lowercase`. Имя в SQL приводится так же — функциями
+/// `unicode_nfc` и `lower` этого соединения — и совпадает в любом регистре и в
+/// разложенной форме (NFD). Фраза из нескольких
+/// слов точного имени не даёт, её порядок — чистый `bm25`.
+#[derive(Debug)]
+pub(crate) struct ExactName {
+    key: String,
+    /// Длина имени, при которой оно может совпасть: от составной формы до
+    /// разложенной. Встроенный `length` отсекает остальные строки выдачи до
+    /// `unicode_nfc` и `lower` — функций на Rust с выделением строки.
+    min_len: i64,
+    max_len: i64,
+}
+
+impl ExactName {
+    pub(crate) fn of(query: &str) -> Option<Self> {
+        let query = query.trim();
+        let nfc: String = query.nfc().collect();
+        if nfc.is_empty() || !nfc.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            return None;
+        }
+        let key = nfc.to_lowercase();
+        let len = |s: &str| s.chars().count() as i64;
+        let nfd = |s: &str| s.nfd().collect::<String>();
+        Some(Self {
+            min_len: len(&nfc).min(len(&key)),
+            max_len: len(&nfd(query)).max(len(&nfd(&key))),
+            key,
+        })
+    }
+}
+
+/// Параметры SQL-сортировки «точное имя первым»: ключ и границы длины. Без
+/// точного имени границы пусты, и до сравнения имени не доходит.
+fn exact_name_params(exact: Option<&ExactName>) -> (String, i64, i64) {
+    match exact {
+        Some(e) => (e.key.clone(), e.min_len, e.max_len),
+        None => (String::new(), -1, -1),
+    }
+}
+
 fn build_fts_or_query(query: &str) -> String {
     let tokens: Vec<&str> = query
         .split(|c: char| !c.is_alphanumeric() && c != '_')
@@ -3415,7 +5011,7 @@ fn body_substring_param(pattern: &str) -> String {
 /// с привычным синтаксисом, не меняя семантику.
 pub(crate) fn normalize_glob(pattern: &str) -> String {
     // Многократная замена для последовательностей `***` и т.п.
-    let mut s = pattern.to_string();
+    let mut s: String = pattern.nfc().collect();
     while s.contains("**") {
         s = s.replace("**", "*");
     }
@@ -3499,6 +5095,23 @@ pub(crate) fn expand_glob_braces(pattern: &str) -> Vec<String> {
     vec![pattern.to_string()]
 }
 
+/// Текст файла из его байтов: UTF-8 без метки порядка байтов.
+///
+/// Содержимое хранится как в файле, а модули и XML выгрузки 1С начинаются
+/// с U+FEFF. Метка — признак кодировки, а не текст: с ней якорь `^` не
+/// совпадает на первой строке, а читатель файла получает невидимый символ
+/// перед первым. Через эту функцию текст получают поиск, чтение файла из
+/// индекса и чтение его версии из истории git.
+pub(crate) fn text_without_bom(
+    bytes: Vec<u8>,
+) -> std::result::Result<String, std::string::FromUtf8Error> {
+    let mut text = String::from_utf8(bytes)?;
+    if text.starts_with('\u{feff}') {
+        text.drain(..'\u{feff}'.len_utf8());
+    }
+    Ok(text)
+}
+
 /// Слайс контента по диапазону строк (1-based, inclusive) + применение
 /// soft-cap по числу строк / байтам и hard-cap (отказ).
 ///
@@ -3525,10 +5138,7 @@ pub(crate) fn slice_with_caps(
         (None, None) => (0, total),
         (Some(s), None) => (s.saturating_sub(1).min(total), total),
         (None, Some(e)) => (0, e.min(total)),
-        (Some(s), Some(e)) => (
-            s.saturating_sub(1).min(total),
-            e.min(total),
-        ),
+        (Some(s), Some(e)) => (s.saturating_sub(1).min(total), e.min(total)),
     };
     if start_idx > end_idx {
         // Пустой диапазон — возвращаем пусто без ошибки.
@@ -3590,61 +5200,92 @@ pub(crate) fn slice_with_caps(
 
 fn row_to_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRecord> {
     Ok(FileRecord {
-        id:           Some(row.get(0)?),
-        path:         row.get(1)?,
+        id: Some(row.get(0)?),
+        path: row.get(1)?,
         content_hash: row.get(2)?,
-        language:     row.get(3)?,
-        lines_total:  row.get::<_, i64>(4)? as usize,
-        indexed_at:   row.get(5)?,
-        mtime:        row.get(6)?,
-        file_size:    row.get(7)?,
+        language: row.get(3)?,
+        lines_total: row.get::<_, i64>(4)? as usize,
+        indexed_at: row.get(5)?,
+        mtime: row.get(6)?,
+        file_size: row.get(7)?,
     })
+}
+
+/// Столбцы `functions` в том порядке, в каком их читает [`row_to_function`].
+/// Список один на все запросы, чтобы SELECT и разбор строки не расходились.
+const FUNCTION_COLUMNS: [&str; 14] = [
+    "id",
+    "file_id",
+    "name",
+    "qualified_name",
+    "line_start",
+    "line_end",
+    "args",
+    "return_type",
+    "docstring",
+    "body",
+    "is_async",
+    "node_hash",
+    "override_type",
+    "override_target",
+];
+
+/// Список столбцов функции для SELECT. `prefix` — псевдоним таблицы
+/// `functions` с точкой (`"f."`) либо пустая строка, если таблица в запросе одна.
+fn function_columns(prefix: &str) -> String {
+    FUNCTION_COLUMNS
+        .iter()
+        .map(|column| format!("{prefix}{column}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn row_to_function(row: &rusqlite::Row<'_>) -> rusqlite::Result<FunctionRecord> {
     Ok(FunctionRecord {
-        id:              Some(row.get(0)?),
-        file_id:         row.get(1)?,
-        name:            row.get(2)?,
-        qualified_name:  row.get(3)?,
-        line_start:      row.get::<_, i64>(4)? as usize,
-        line_end:        row.get::<_, i64>(5)? as usize,
-        args:            row.get(6)?,
-        return_type:     row.get(7)?,
-        docstring:       row.get(8)?,
-        body:            row.get(9)?,
-        is_async:        row.get::<_, i32>(10)? != 0,
-        node_hash:       row.get(11)?,
-        // Колонки 12 и 13 появились в миграции v2 — читаем через try_get,
-        // чтобы не ломаться на старых индексах без этих колонок
-        override_type:   row.get(12).ok(),
-        override_target: row.get(13).ok(),
+        id: Some(row.get(0)?),
+        file_id: row.get(1)?,
+        // Путь заполняет MCP-слой при выдаче (см. FunctionRecord::path).
+        path: None,
+        name: row.get(2)?,
+        qualified_name: row.get(3)?,
+        line_start: row.get::<_, i64>(4)? as usize,
+        line_end: row.get::<_, i64>(5)? as usize,
+        args: row.get(6)?,
+        return_type: row.get(7)?,
+        docstring: row.get(8)?,
+        body: row.get(9)?,
+        is_async: row.get::<_, i32>(10)? != 0,
+        node_hash: row.get(11)?,
+        override_type: row.get(12)?,
+        override_target: row.get(13)?,
     })
 }
 
 fn row_to_class(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClassRecord> {
     Ok(ClassRecord {
-        id:        Some(row.get(0)?),
-        file_id:   row.get(1)?,
-        name:      row.get(2)?,
+        id: Some(row.get(0)?),
+        file_id: row.get(1)?,
+        // Путь заполняет MCP-слой при выдаче (см. ClassRecord::path).
+        path: None,
+        name: row.get(2)?,
         line_start: row.get::<_, i64>(3)? as usize,
-        line_end:   row.get::<_, i64>(4)? as usize,
-        bases:     row.get(5)?,
+        line_end: row.get::<_, i64>(4)? as usize,
+        bases: row.get(5)?,
         docstring: row.get(6)?,
-        body:      row.get(7)?,
+        body: row.get(7)?,
         node_hash: row.get(8)?,
     })
 }
 
 fn row_to_import(row: &rusqlite::Row<'_>) -> rusqlite::Result<ImportRecord> {
     Ok(ImportRecord {
-        id:      Some(row.get(0)?),
+        id: Some(row.get(0)?),
         file_id: row.get(1)?,
-        module:  row.get(2)?,
-        name:    row.get(3)?,
-        alias:   row.get(4)?,
-        line:    row.get::<_, i64>(5)? as usize,
-        kind:    row.get(6)?,
+        module: row.get(2)?,
+        name: row.get(3)?,
+        alias: row.get(4)?,
+        line: row.get::<_, i64>(5)? as usize,
+        kind: row.get(6)?,
     })
 }
 
@@ -3687,7 +5328,12 @@ pub(crate) fn manager_qualifiers(path: &str) -> Vec<String> {
         (folder, "ManagerModule.bsl") => MANAGER_FOLDERS
             .iter()
             .filter(|(en, _)| *en == folder)
-            .flat_map(|(en, ru)| [format!("{}.{}", ru, parts[1]), format!("{}.{}", en, parts[1])])
+            .flat_map(|(en, ru)| {
+                [
+                    format!("{}.{}", ru, parts[1]),
+                    format!("{}.{}", en, parts[1]),
+                ]
+            })
             .collect(),
         _ => Vec::new(),
     }
@@ -3700,11 +5346,13 @@ pub(crate) fn manager_qualifiers(path: &str) -> Vec<String> {
 pub(crate) fn qualifier_module_paths(q: &str) -> Vec<String> {
     match q.split_once('.') {
         None if !q.is_empty() => vec![format!("CommonModules/{}/Ext/Module.bsl", q)],
-        Some((collection, object)) if !object.is_empty() && !object.contains('.') => MANAGER_FOLDERS
-            .iter()
-            .filter(|(en, ru)| *en == collection || *ru == collection)
-            .map(|(en, _)| format!("{}/{}/Ext/ManagerModule.bsl", en, object))
-            .collect(),
+        Some((collection, object)) if !object.is_empty() && !object.contains('.') => {
+            MANAGER_FOLDERS
+                .iter()
+                .filter(|(en, ru)| *en == collection || *ru == collection)
+                .map(|(en, _)| format!("{}/{}/Ext/ManagerModule.bsl", en, object))
+                .collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -3761,7 +5409,10 @@ impl QualifiedTarget {
                 let forms = put(self.forms.iter().map(|f| f.clone().into()).collect());
                 let short = put(vec![self.short.clone().into()]);
                 let ids = put(ids);
-                format!("c.callee IN ({}) OR (c.callee = {} AND c.file_id IN ({}))", forms, short, ids)
+                format!(
+                    "c.callee IN ({}) OR (c.callee = {} AND c.file_id IN ({}))",
+                    forms, short, ids
+                )
             }
         };
         (cond, bind)
@@ -3776,25 +5427,312 @@ impl QualifiedTarget {
 
 fn row_to_call(row: &rusqlite::Row<'_>) -> rusqlite::Result<CallRecord> {
     Ok(CallRecord {
-        id:      Some(row.get(0)?),
+        id: Some(row.get(0)?),
         file_id: row.get(1)?,
-        caller:  row.get(2)?,
-        callee:  row.get(3)?,
-        line:    row.get::<_, i64>(4)? as usize,
+        caller: row.get(2)?,
+        callee: row.get(3)?,
+        line: row.get::<_, i64>(4)? as usize,
     })
 }
 
 fn row_to_variable(row: &rusqlite::Row<'_>) -> rusqlite::Result<VariableRecord> {
     Ok(VariableRecord {
-        id:      Some(row.get(0)?),
+        id: Some(row.get(0)?),
         file_id: row.get(1)?,
-        name:    row.get(2)?,
-        value:   row.get(3)?,
-        line:    row.get::<_, i64>(4)? as usize,
+        name: row.get(2)?,
+        value: row.get(3)?,
+        line: row.get::<_, i64>(4)? as usize,
     })
 }
 
 // ── Тесты ────────────────────────────────────────────────────────────────────
+
+// ── Массовая запись: накопитель многострочных INSERT ─────────────────────
+
+/// Накопитель строк символов для массовой записи.
+///
+/// Одна строка — один `execute` подготовленного выражения: на выгрузке УТ
+/// это ~4 млн вызовов только для `calls`, и массовая запись упирается в
+/// число вызовов SQLite, а не в объём данных. Здесь строки копятся и
+/// сбрасываются многострочными `INSERT ... VALUES (…),(…)`: тот же объём
+/// пишется тысячами запросов вместо миллионов.
+///
+/// Записи разных файлов сбрасываются вместе — это безопасно: построчные
+/// `DELETE` прежних строк файла идут ДО накопления его записей
+/// (см. `Indexer::write_code_to_db_accum`), а между файлами конфликтов нет.
+#[derive(Default)]
+pub struct WriteAccum {
+    functions: Vec<FunctionRecord>,
+    classes: Vec<ClassRecord>,
+    imports: Vec<ImportRecord>,
+    calls: Vec<CallRecord>,
+    variables: Vec<VariableRecord>,
+}
+
+/// Размеры буферов [`WriteAccum`] на момент [`WriteAccum::checkpoint`].
+#[derive(Clone, Copy)]
+pub struct WriteAccumCheckpoint {
+    functions: usize,
+    classes: usize,
+    imports: usize,
+    calls: usize,
+    variables: usize,
+}
+
+impl WriteAccum {
+    /// Порог сброса в строках: подобран так, чтобы уложиться в лимит
+    /// параметров SQLite (обычно 32 766) с запасом, но не мельчить: чем
+    /// крупнее пачка, тем меньше накладных расходов на запрос.
+    const FUNCTION_ROWS: usize = 800; // 13 колонок → 10 400 параметров
+    const CLASS_ROWS: usize = 1500; // 8 → 12 000
+    const IMPORT_ROWS: usize = 3000; // 6 → 18 000
+    const CALL_ROWS: usize = 4000; // 4 → 16 000
+    const VARIABLE_ROWS: usize = 3000; // 4 → 12 000
+
+    pub fn push_function(&mut self, storage: &Storage, record: FunctionRecord) -> Result<()> {
+        self.functions.push(record);
+        if self.functions.len() >= Self::FUNCTION_ROWS {
+            self.flush_functions(storage)?;
+        }
+        Ok(())
+    }
+
+    pub fn push_class(&mut self, storage: &Storage, record: ClassRecord) -> Result<()> {
+        self.classes.push(record);
+        if self.classes.len() >= Self::CLASS_ROWS {
+            self.flush_classes(storage)?;
+        }
+        Ok(())
+    }
+
+    pub fn push_import(&mut self, storage: &Storage, record: ImportRecord) -> Result<()> {
+        self.imports.push(record);
+        if self.imports.len() >= Self::IMPORT_ROWS {
+            self.flush_imports(storage)?;
+        }
+        Ok(())
+    }
+
+    pub fn push_call(&mut self, storage: &Storage, record: CallRecord) -> Result<()> {
+        self.calls.push(record);
+        if self.calls.len() >= Self::CALL_ROWS {
+            self.flush_calls(storage)?;
+        }
+        Ok(())
+    }
+
+    pub fn push_variable(&mut self, storage: &Storage, record: VariableRecord) -> Result<()> {
+        self.variables.push(record);
+        if self.variables.len() >= Self::VARIABLE_ROWS {
+            self.flush_variables(storage)?;
+        }
+        Ok(())
+    }
+
+    /// Сбросить все остатки. Вызывать перед `commit_batch` порции.
+    pub fn flush(&mut self, storage: &Storage) -> Result<()> {
+        self.flush_functions(storage)?;
+        self.flush_classes(storage)?;
+        self.flush_imports(storage)?;
+        self.flush_calls(storage)?;
+        self.flush_variables(storage)?;
+        Ok(())
+    }
+
+    /// Запомнить текущие размеры буферов — до записи очередного файла.
+    /// Используется вместе с [`Self::truncate`] на пути ошибки.
+    pub fn checkpoint(&self) -> WriteAccumCheckpoint {
+        WriteAccumCheckpoint {
+            functions: self.functions.len(),
+            classes: self.classes.len(),
+            imports: self.imports.len(),
+            calls: self.calls.len(),
+            variables: self.variables.len(),
+        }
+    }
+
+    /// Откатить накопленное до позиции `checkpoint`. Нужен, когда запись файла
+    /// упала после части `push_*`: без этого его строки уехали бы в ближайший
+    /// коммит, а сам файл остался бы помечен проиндексированным (mtime+hash) —
+    /// resume пропустил бы его, и символы потерялись бы навсегда.
+    pub fn truncate(&mut self, checkpoint: WriteAccumCheckpoint) {
+        self.functions.truncate(checkpoint.functions);
+        self.classes.truncate(checkpoint.classes);
+        self.imports.truncate(checkpoint.imports);
+        self.calls.truncate(checkpoint.calls);
+        self.variables.truncate(checkpoint.variables);
+    }
+
+    fn flush_functions(&mut self, storage: &Storage) -> Result<()> {
+        if self.functions.is_empty() {
+            return Ok(());
+        }
+        const HEAD: &str = "functions (file_id, name, qualified_name, line_start, \
+             line_end, args, return_type, docstring, body, is_async, node_hash, \
+             override_type, override_target)";
+        let starts: Vec<i64> = self.functions.iter().map(|r| r.line_start as i64).collect();
+        let ends: Vec<i64> = self.functions.iter().map(|r| r.line_end as i64).collect();
+        let async_flags: Vec<i32> = self.functions.iter().map(|r| r.is_async as i32).collect();
+        for chunk_start in (0..self.functions.len()).step_by(Self::FUNCTION_ROWS) {
+            let chunk_end = (chunk_start + Self::FUNCTION_ROWS).min(self.functions.len());
+            let sql = multi_row_insert_sql(HEAD, 13, chunk_end - chunk_start);
+            let mut args: Vec<&dyn rusqlite::ToSql> =
+                Vec::with_capacity((chunk_end - chunk_start) * 13);
+            for i in chunk_start..chunk_end {
+                let r = &self.functions[i];
+                args.push(&r.file_id);
+                args.push(&r.name);
+                args.push(&r.qualified_name);
+                args.push(&starts[i]);
+                args.push(&ends[i]);
+                args.push(&r.args);
+                args.push(&r.return_type);
+                args.push(&r.docstring);
+                args.push(&r.body);
+                args.push(&async_flags[i]);
+                args.push(&r.node_hash);
+                args.push(&r.override_type);
+                args.push(&r.override_target);
+            }
+            exec_multi(storage, &sql, &args)?;
+        }
+        self.functions.clear();
+        Ok(())
+    }
+
+    fn flush_classes(&mut self, storage: &Storage) -> Result<()> {
+        if self.classes.is_empty() {
+            return Ok(());
+        }
+        const HEAD: &str = "classes (file_id, name, line_start, line_end, bases, \
+             docstring, body, node_hash)";
+        let starts: Vec<i64> = self.classes.iter().map(|r| r.line_start as i64).collect();
+        let ends: Vec<i64> = self.classes.iter().map(|r| r.line_end as i64).collect();
+        for chunk_start in (0..self.classes.len()).step_by(Self::CLASS_ROWS) {
+            let chunk_end = (chunk_start + Self::CLASS_ROWS).min(self.classes.len());
+            let sql = multi_row_insert_sql(HEAD, 8, chunk_end - chunk_start);
+            let mut args: Vec<&dyn rusqlite::ToSql> =
+                Vec::with_capacity((chunk_end - chunk_start) * 8);
+            for i in chunk_start..chunk_end {
+                let r = &self.classes[i];
+                args.push(&r.file_id);
+                args.push(&r.name);
+                args.push(&starts[i]);
+                args.push(&ends[i]);
+                args.push(&r.bases);
+                args.push(&r.docstring);
+                args.push(&r.body);
+                args.push(&r.node_hash);
+            }
+            exec_multi(storage, &sql, &args)?;
+        }
+        self.classes.clear();
+        Ok(())
+    }
+
+    fn flush_imports(&mut self, storage: &Storage) -> Result<()> {
+        if self.imports.is_empty() {
+            return Ok(());
+        }
+        const HEAD: &str = "imports (file_id, module, name, alias, line, kind)";
+        let lines: Vec<i64> = self.imports.iter().map(|r| r.line as i64).collect();
+        for chunk_start in (0..self.imports.len()).step_by(Self::IMPORT_ROWS) {
+            let chunk_end = (chunk_start + Self::IMPORT_ROWS).min(self.imports.len());
+            let chunk = &self.imports[chunk_start..chunk_end];
+            let sql = multi_row_insert_sql(HEAD, 6, chunk.len());
+            let mut args: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() * 6);
+            for (r, line) in chunk.iter().zip(lines[chunk_start..chunk_end].iter()) {
+                args.push(&r.file_id);
+                args.push(&r.module);
+                args.push(&r.name);
+                args.push(&r.alias);
+                args.push(line);
+                args.push(&r.kind);
+            }
+            exec_multi(storage, &sql, &args)?;
+        }
+        self.imports.clear();
+        Ok(())
+    }
+
+    fn flush_calls(&mut self, storage: &Storage) -> Result<()> {
+        if self.calls.is_empty() {
+            return Ok(());
+        }
+        const HEAD: &str = "calls (file_id, caller, callee, line)";
+        let lines: Vec<i64> = self.calls.iter().map(|r| r.line as i64).collect();
+        for chunk_start in (0..self.calls.len()).step_by(Self::CALL_ROWS) {
+            let chunk_end = (chunk_start + Self::CALL_ROWS).min(self.calls.len());
+            let chunk = &self.calls[chunk_start..chunk_end];
+            let sql = multi_row_insert_sql(HEAD, 4, chunk.len());
+            let mut args: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() * 4);
+            for (r, line) in chunk.iter().zip(lines[chunk_start..chunk_end].iter()) {
+                args.push(&r.file_id);
+                args.push(&r.caller);
+                args.push(&r.callee);
+                args.push(line);
+            }
+            exec_multi(storage, &sql, &args)?;
+        }
+        self.calls.clear();
+        Ok(())
+    }
+
+    fn flush_variables(&mut self, storage: &Storage) -> Result<()> {
+        if self.variables.is_empty() {
+            return Ok(());
+        }
+        const HEAD: &str = "variables (file_id, name, value, line)";
+        let lines: Vec<i64> = self.variables.iter().map(|r| r.line as i64).collect();
+        for chunk_start in (0..self.variables.len()).step_by(Self::VARIABLE_ROWS) {
+            let chunk_end = (chunk_start + Self::VARIABLE_ROWS).min(self.variables.len());
+            let chunk = &self.variables[chunk_start..chunk_end];
+            let sql = multi_row_insert_sql(HEAD, 4, chunk.len());
+            let mut args: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() * 4);
+            for (r, line) in chunk.iter().zip(lines[chunk_start..chunk_end].iter()) {
+                args.push(&r.file_id);
+                args.push(&r.name);
+                args.push(&r.value);
+                args.push(line);
+            }
+            exec_multi(storage, &sql, &args)?;
+        }
+        self.variables.clear();
+        Ok(())
+    }
+}
+
+/// SQL многострочного `INSERT`: `<head> VALUES (?,…),(?,…),…`.
+fn multi_row_insert_sql(head: &str, cols: usize, rows: usize) -> String {
+    let mut group = String::with_capacity(cols * 2 + 2);
+    group.push('(');
+    for i in 0..cols {
+        if i > 0 {
+            group.push(',');
+        }
+        group.push('?');
+    }
+    group.push(')');
+    let mut sql = String::with_capacity(head.len() + rows * (group.len() + 1));
+    sql.push_str("INSERT INTO ");
+    sql.push_str(head);
+    sql.push_str(" VALUES ");
+    for i in 0..rows {
+        if i > 0 {
+            sql.push(',');
+        }
+        sql.push_str(&group);
+    }
+    sql
+}
+
+/// Выполнить многострочный INSERT с плоским списком параметров.
+fn exec_multi(storage: &Storage, sql: &str, args: &[&dyn rusqlite::ToSql]) -> Result<()> {
+    let mut stmt = storage.conn.prepare_cached(sql)?;
+    stmt.execute(rusqlite::params_from_iter(args.iter().copied()))
+        .context("exec_multi: многострочный INSERT")?;
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
@@ -3829,27 +5767,45 @@ mod tests {
 
     fn call(storage: &Storage, file_id: i64, caller: &str, callee: &str) {
         storage
-            .insert_calls(&[CallRecord { id: None, file_id, caller: caller.to_string(), callee: callee.to_string(), line: 5 }])
+            .insert_calls(&[CallRecord {
+                id: None,
+                file_id,
+                caller: caller.to_string(),
+                callee: callee.to_string(),
+                line: 5,
+            }])
             .unwrap();
     }
 
     #[test]
     fn manager_qualifiers_по_раскладке_выгрузки() {
-        assert_eq!(manager_qualifiers("CommonModules/ПродажиСервер/Ext/Module.bsl"), vec!["ПродажиСервер"]);
+        assert_eq!(
+            manager_qualifiers("CommonModules/ПродажиСервер/Ext/Module.bsl"),
+            vec!["ПродажиСервер"]
+        );
         assert_eq!(
             manager_qualifiers("Catalogs/Номенклатура/Ext/ManagerModule.bsl"),
             vec!["Справочники.Номенклатура", "Catalogs.Номенклатура"]
         );
-        assert_eq!(manager_qualifiers("Documents\\ЗаказКлиента\\Ext\\ManagerModule.bsl").len(), 2);
+        assert_eq!(
+            manager_qualifiers("Documents\\ЗаказКлиента\\Ext\\ManagerModule.bsl").len(),
+            2
+        );
         // Модуль объекта, формы, набора записей снаружи по имени не вызываются.
         assert!(manager_qualifiers("Documents/ЗаказКлиента/Ext/ObjectModule.bsl").is_empty());
-        assert!(manager_qualifiers("Documents/ЗаказКлиента/Forms/ФормаДокумента/Ext/Form/Module.bsl").is_empty());
+        assert!(manager_qualifiers(
+            "Documents/ЗаказКлиента/Forms/ФормаДокумента/Ext/Form/Module.bsl"
+        )
+        .is_empty());
         assert!(manager_qualifiers("src/main.rs").is_empty());
     }
 
     #[test]
     fn qualifier_module_paths_обратна_manager_qualifiers() {
-        assert_eq!(qualifier_module_paths("ПродажиСервер"), vec!["CommonModules/ПродажиСервер/Ext/Module.bsl"]);
+        assert_eq!(
+            qualifier_module_paths("ПродажиСервер"),
+            vec!["CommonModules/ПродажиСервер/Ext/Module.bsl"]
+        );
         assert_eq!(
             qualifier_module_paths("Справочники.Контрагенты"),
             vec!["Catalogs/Контрагенты/Ext/ManagerModule.bsl"]
@@ -3894,26 +5850,57 @@ mod tests {
         let manager = file(&st, "Catalogs/Контрагенты/Ext/ManagerModule.bsl");
         func(&st, manager, "ПолучитьАдрес");
         func(&st, manager, "Сформировать");
-        let form = file(&st, "Documents/ЗаказКлиента/Forms/ФормаДокумента/Ext/Form/Module.bsl");
+        let form = file(
+            &st,
+            "Documents/ЗаказКлиента/Forms/ФормаДокумента/Ext/Form/Module.bsl",
+        );
         func(&st, form, "ЗаполнитьАдрес"); // одноимённая локальная процедура формы
-        call(&st, form, "ПриСозданииНаСервере", "ПродажиСервер.ЗаполнитьАдрес"); // id 1
-        call(&st, form, "ПриОткрытии", "Справочники.Контрагенты.ПолучитьАдрес"); // id 2
+        call(
+            &st,
+            form,
+            "ПриСозданииНаСервере",
+            "ПродажиСервер.ЗаполнитьАдрес",
+        ); // id 1
+        call(
+            &st,
+            form,
+            "ПриОткрытии",
+            "Справочники.Контрагенты.ПолучитьАдрес",
+        ); // id 2
         call(&st, form, "ПриОткрытии", "ЗаполнитьАдрес"); // id 3: локальная формы
         call(&st, form, "ПриОткрытии", "ДругойМодуль.ЗаполнитьАдрес"); // id 4: такого определения нет
         call(&st, common, "ЗаполнитьВсё", "ЗаполнитьАдрес"); // id 5: голый изнутри модуля
         call(&st, manager, "Сформировать", "ПолучитьАдрес"); // id 6: голый изнутри менеджера
-        call(&st, form, "ПриЗакрытии", "Catalogs.Контрагенты.ПолучитьАдрес"); // id 7: EN-форма
+        call(
+            &st,
+            form,
+            "ПриЗакрытии",
+            "Catalogs.Контрагенты.ПолучитьАдрес",
+        ); // id 7: EN-форма
         call(&st, common, "ЗаполнитьАдрес", "СтрНайти"); // id 8: тело процедуры модуля
-        call(&st, common, "ЗаполнитьАдрес", "Справочники.Контрагенты.ПолучитьАдрес"); // id 9
+        call(
+            &st,
+            common,
+            "ЗаполнитьАдрес",
+            "Справочники.Контрагенты.ПолучитьАдрес",
+        ); // id 9
         call(&st, form, "ЗаполнитьАдрес", "Сообщить"); // id 10: тело одноимённой формы
-        ГрафФикстура { st, common, manager, form }
+        ГрафФикстура {
+            st,
+            common,
+            manager,
+            form,
+        }
     }
 
     /// Ребро графа в тестах: (file_id, caller, callee).
     type Ребро = (i64, String, String);
 
     fn рёбра(calls: Vec<CallRecord>) -> Vec<Ребро> {
-        calls.into_iter().map(|c| (c.file_id, c.caller, c.callee)).collect()
+        calls
+            .into_iter()
+            .map(|c| (c.file_id, c.caller, c.callee))
+            .collect()
     }
 
     #[test]
@@ -3922,12 +5909,27 @@ mod tests {
         // Голое имя: прямые вызовы + `Модуль.Имя` по месту определения; `ДругойМодуль.X`
         // не берётся — процедуры X в модуле ДругойМодуль в индексе нет. Одноимённые
         // по-прежнему все: различаются по `path`.
-        let callees: Vec<String> =
-            st.get_callers("ЗаполнитьАдрес", None).unwrap().into_iter().map(|c| c.callee).collect();
-        assert_eq!(callees, vec!["ПродажиСервер.ЗаполнитьАдрес", "ЗаполнитьАдрес", "ЗаполнитьАдрес"]);
+        let callees: Vec<String> = st
+            .get_callers("ЗаполнитьАдрес", None)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.callee)
+            .collect();
+        assert_eq!(
+            callees,
+            vec![
+                "ПродажиСервер.ЗаполнитьАдрес",
+                "ЗаполнитьАдрес",
+                "ЗаполнитьАдрес"
+            ]
+        );
         // Менеджер-модуль: обе коллекции.
-        let callees: Vec<String> =
-            st.get_callers("ПолучитьАдрес", None).unwrap().into_iter().map(|c| c.callee).collect();
+        let callees: Vec<String> = st
+            .get_callers("ПолучитьАдрес", None)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.callee)
+            .collect();
         assert_eq!(
             callees,
             vec![
@@ -3938,89 +5940,178 @@ mod tests {
             ]
         );
         // Фильтр языка сохраняет семантику.
-        assert_eq!(st.get_callers("ЗаполнитьАдрес", Some("bsl")).unwrap().len(), 3);
-        assert!(st.get_callers("ЗаполнитьАдрес", Some("python")).unwrap().is_empty());
+        assert_eq!(
+            st.get_callers("ЗаполнитьАдрес", Some("bsl")).unwrap().len(),
+            3
+        );
+        assert!(st
+            .get_callers("ЗаполнитьАдрес", Some("python"))
+            .unwrap()
+            .is_empty());
         // Имя без определений и без рёбер — пусто, без ошибки.
         assert!(st.get_callers("НетТакой", None).unwrap().is_empty());
     }
 
     #[test]
     fn get_callers_квалифицированное_имя_это_процедура_модуля() {
-        let ГрафФикстура { st, common, manager, form } = граф_фикстура();
+        let ГрафФикстура {
+            st,
+            common,
+            manager,
+            form,
+        } = граф_фикстура();
         // Вызов с префиксом из формы и голый вызов изнутри общего модуля; голый
         // вызов из формы — это её одноимённая процедура, он не берётся.
         assert_eq!(
-            рёбра(st.get_callers("ПродажиСервер.ЗаполнитьАдрес", None).unwrap()),
+            рёбра(
+                st.get_callers("ПродажиСервер.ЗаполнитьАдрес", None)
+                    .unwrap()
+            ),
             vec![
-                (form, "ПриСозданииНаСервере".into(), "ПродажиСервер.ЗаполнитьАдрес".into()),
+                (
+                    form,
+                    "ПриСозданииНаСервере".into(),
+                    "ПродажиСервер.ЗаполнитьАдрес".into()
+                ),
                 (common, "ЗаполнитьВсё".into(), "ЗаполнитьАдрес".into()),
             ]
         );
         // Менеджер-модуль: обе формы коллекции из любого места + голый изнутри
         // менеджера. RU- и EN-квалификатор дают один ответ.
         let ожидаемо = vec![
-            (form, "ПриОткрытии".into(), "Справочники.Контрагенты.ПолучитьАдрес".into()),
+            (
+                form,
+                "ПриОткрытии".into(),
+                "Справочники.Контрагенты.ПолучитьАдрес".into(),
+            ),
             (manager, "Сформировать".into(), "ПолучитьАдрес".into()),
-            (form, "ПриЗакрытии".into(), "Catalogs.Контрагенты.ПолучитьАдрес".into()),
-            (common, "ЗаполнитьАдрес".into(), "Справочники.Контрагенты.ПолучитьАдрес".into()),
+            (
+                form,
+                "ПриЗакрытии".into(),
+                "Catalogs.Контрагенты.ПолучитьАдрес".into(),
+            ),
+            (
+                common,
+                "ЗаполнитьАдрес".into(),
+                "Справочники.Контрагенты.ПолучитьАдрес".into(),
+            ),
         ];
-        assert_eq!(callers_ru_en(&st, "ПолучитьАдрес"), (ожидаемо.clone(), ожидаемо));
+        assert_eq!(
+            callers_ru_en(&st, "ПолучитьАдрес"),
+            (ожидаемо.clone(), ожидаемо)
+        );
         // Фильтр языка сохраняет семантику.
-        assert_eq!(st.get_callers("ПродажиСервер.ЗаполнитьАдрес", Some("bsl")).unwrap().len(), 2);
-        assert!(st.get_callers("ПродажиСервер.ЗаполнитьАдрес", Some("python")).unwrap().is_empty());
+        assert_eq!(
+            st.get_callers("ПродажиСервер.ЗаполнитьАдрес", Some("bsl"))
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(st
+            .get_callers("ПродажиСервер.ЗаполнитьАдрес", Some("python"))
+            .unwrap()
+            .is_empty());
         // Квалификатор без определений — прежний буквальный ответ.
         assert_eq!(
             рёбра(st.get_callers("ДругойМодуль.ЗаполнитьАдрес", None).unwrap()),
-            vec![(form, "ПриОткрытии".into(), "ДругойМодуль.ЗаполнитьАдрес".into())]
+            vec![(
+                form,
+                "ПриОткрытии".into(),
+                "ДругойМодуль.ЗаполнитьАдрес".into()
+            )]
         );
-        assert!(st.qualified_definition_missing("ДругойМодуль.ЗаполнитьАдрес").unwrap());
-        assert!(!st.qualified_definition_missing("ПродажиСервер.ЗаполнитьАдрес").unwrap());
-        assert!(!st.qualified_definition_missing("Catalogs.Контрагенты.ПолучитьАдрес").unwrap());
+        assert!(st
+            .qualified_definition_missing("ДругойМодуль.ЗаполнитьАдрес")
+            .unwrap());
+        assert!(!st
+            .qualified_definition_missing("ПродажиСервер.ЗаполнитьАдрес")
+            .unwrap());
+        assert!(!st
+            .qualified_definition_missing("Catalogs.Контрагенты.ПолучитьАдрес")
+            .unwrap());
         assert!(!st.qualified_definition_missing("ЗаполнитьАдрес").unwrap());
         // Процедура есть, но в другом модуле: определений по квалификатору нет.
-        assert!(st.qualified_definition_missing("ПродажиСервер.ПолучитьАдрес").unwrap());
-        assert!(st.get_callers("ПродажиСервер.ПолучитьАдрес", None).unwrap().is_empty());
+        assert!(st
+            .qualified_definition_missing("ПродажиСервер.ПолучитьАдрес")
+            .unwrap());
+        assert!(st
+            .get_callers("ПродажиСервер.ПолучитьАдрес", None)
+            .unwrap()
+            .is_empty());
     }
 
     fn callers_ru_en(st: &Storage, short: &str) -> (Vec<Ребро>, Vec<Ребро>) {
         (
-            рёбра(st.get_callers(&format!("Справочники.Контрагенты.{}", short), None).unwrap()),
-            рёбра(st.get_callers(&format!("Catalogs.Контрагенты.{}", short), None).unwrap()),
+            рёбра(
+                st.get_callers(&format!("Справочники.Контрагенты.{}", short), None)
+                    .unwrap(),
+            ),
+            рёбра(
+                st.get_callers(&format!("Catalogs.Контрагенты.{}", short), None)
+                    .unwrap(),
+            ),
         )
     }
 
     #[test]
     fn get_callees_квалифицированное_имя_это_процедура_модуля() {
-        let ГрафФикстура { st, common, form, .. } = граф_фикстура();
+        let ГрафФикстура {
+            st, common, form, ..
+        } = граф_фикстура();
         // Рёбра процедуры общего модуля, без рёбер одноимённой процедуры формы.
         assert_eq!(
-            рёбра(st.get_callees("ПродажиСервер.ЗаполнитьАдрес", None).unwrap()),
+            рёбра(
+                st.get_callees("ПродажиСервер.ЗаполнитьАдрес", None)
+                    .unwrap()
+            ),
             vec![
                 (common, "ЗаполнитьАдрес".into(), "СтрНайти".into()),
-                (common, "ЗаполнитьАдрес".into(), "Справочники.Контрагенты.ПолучитьАдрес".into()),
+                (
+                    common,
+                    "ЗаполнитьАдрес".into(),
+                    "Справочники.Контрагенты.ПолучитьАдрес".into()
+                ),
             ]
         );
         // Голое имя — как раньше, рёбра обеих одноимённых.
         assert_eq!(st.get_callees("ЗаполнитьАдрес", None).unwrap().len(), 3);
-        assert!(рёбра(st.get_callees("ЗаполнитьАдрес", None).unwrap()).contains(&(
-            form,
-            "ЗаполнитьАдрес".into(),
-            "Сообщить".into()
-        )));
+        assert!(
+            рёбра(st.get_callees("ЗаполнитьАдрес", None).unwrap()).contains(&(
+                form,
+                "ЗаполнитьАдрес".into(),
+                "Сообщить".into()
+            ))
+        );
         // Фильтр языка сохраняет семантику.
-        assert_eq!(st.get_callees("ПродажиСервер.ЗаполнитьАдрес", Some("bsl")).unwrap().len(), 2);
-        assert!(st.get_callees("ПродажиСервер.ЗаполнитьАдрес", Some("python")).unwrap().is_empty());
+        assert_eq!(
+            st.get_callees("ПродажиСервер.ЗаполнитьАдрес", Some("bsl"))
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(st
+            .get_callees("ПродажиСервер.ЗаполнитьАдрес", Some("python"))
+            .unwrap()
+            .is_empty());
         // Квалификатор без определений — прежний буквальный ответ (пусто).
-        assert!(st.get_callees("ДругойМодуль.ЗаполнитьАдрес", None).unwrap().is_empty());
+        assert!(st
+            .get_callees("ДругойМодуль.ЗаполнитьАдрес", None)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
     fn get_call_tree_квалифицированный_корень() {
         let ГрафФикстура { st, .. } = граф_фикстура();
         // Вниз: якорь — только процедура общего модуля; второй уровень — по именам.
-        let (down, _) = st.get_call_tree("ПродажиСервер.ЗаполнитьАдрес", true, 2, 100, None).unwrap();
-        let d1: Vec<(&str, &str)> =
-            down.iter().filter(|e| e.depth == 1).map(|e| (e.caller.as_str(), e.callee.as_str())).collect();
+        let (down, _) = st
+            .get_call_tree("ПродажиСервер.ЗаполнитьАдрес", true, 2, 100, None)
+            .unwrap();
+        let d1: Vec<(&str, &str)> = down
+            .iter()
+            .filter(|e| e.depth == 1)
+            .map(|e| (e.caller.as_str(), e.callee.as_str()))
+            .collect();
         assert_eq!(
             d1,
             vec![
@@ -4028,11 +6119,20 @@ mod tests {
                 ("ЗаполнитьАдрес", "СтрНайти"),
             ]
         );
-        assert!(down.iter().all(|e| e.callee != "Сообщить"), "рёбра одноимённой формы: {:?}", down);
+        assert!(
+            down.iter().all(|e| e.callee != "Сообщить"),
+            "рёбра одноимённой формы: {:?}",
+            down
+        );
         // Вверх: вызов с префиксом и голый изнутри модуля, затем вызывающие ЗаполнитьВсё.
-        let (up, _) = st.get_call_tree("ПродажиСервер.ЗаполнитьАдрес", false, 2, 100, None).unwrap();
-        let mut u1: Vec<(&str, &str)> =
-            up.iter().filter(|e| e.depth == 1).map(|e| (e.caller.as_str(), e.callee.as_str())).collect();
+        let (up, _) = st
+            .get_call_tree("ПродажиСервер.ЗаполнитьАдрес", false, 2, 100, None)
+            .unwrap();
+        let mut u1: Vec<(&str, &str)> = up
+            .iter()
+            .filter(|e| e.depth == 1)
+            .map(|e| (e.caller.as_str(), e.callee.as_str()))
+            .collect();
         u1.sort();
         assert_eq!(
             u1,
@@ -4042,18 +6142,39 @@ mod tests {
             ]
         );
         // Менеджер-модуль вверх: обе формы коллекции и голый изнутри менеджера.
-        let (up_m, _) = st.get_call_tree("Catalogs.Контрагенты.ПолучитьАдрес", false, 1, 100, None).unwrap();
+        let (up_m, _) = st
+            .get_call_tree("Catalogs.Контрагенты.ПолучитьАдрес", false, 1, 100, None)
+            .unwrap();
         assert_eq!(up_m.len(), 4);
         // Фильтр языка сохраняет семантику.
-        let (up_bsl, _) = st.get_call_tree("ПродажиСервер.ЗаполнитьАдрес", false, 1, 100, Some("bsl")).unwrap();
+        let (up_bsl, _) = st
+            .get_call_tree("ПродажиСервер.ЗаполнитьАдрес", false, 1, 100, Some("bsl"))
+            .unwrap();
         assert_eq!(up_bsl.len(), 2);
-        let (up_py, _) = st.get_call_tree("ПродажиСервер.ЗаполнитьАдрес", false, 1, 100, Some("python")).unwrap();
+        let (up_py, _) = st
+            .get_call_tree(
+                "ПродажиСервер.ЗаполнитьАдрес",
+                false,
+                1,
+                100,
+                Some("python"),
+            )
+            .unwrap();
         assert!(up_py.is_empty());
         // Голый корень — как раньше: якорь по буквальному имени, рёбра всех одноимённых.
-        let (up_bare, _) = st.get_call_tree("ЗаполнитьАдрес", false, 1, 100, None).unwrap();
-        assert_eq!(up_bare.len(), 2, "голое имя в дереве ищется буквально: {:?}", up_bare);
+        let (up_bare, _) = st
+            .get_call_tree("ЗаполнитьАдрес", false, 1, 100, None)
+            .unwrap();
+        assert_eq!(
+            up_bare.len(),
+            2,
+            "голое имя в дереве ищется буквально: {:?}",
+            up_bare
+        );
         // Квалификатор без определений — буквальный якорь.
-        let (lit, _) = st.get_call_tree("ДругойМодуль.ЗаполнитьАдрес", false, 1, 100, None).unwrap();
+        let (lit, _) = st
+            .get_call_tree("ДругойМодуль.ЗаполнитьАдрес", false, 1, 100, None)
+            .unwrap();
         assert_eq!(lit.len(), 1);
     }
 
@@ -4061,39 +6182,84 @@ mod tests {
     fn find_call_path_квалифицированные_концы() {
         let ГрафФикстура { st, .. } = граф_фикстура();
         // `to` квалифицирован: достигается голым вызовом изнутри модуля.
-        let p = st.find_call_path("ЗаполнитьВсё", "ПродажиСервер.ЗаполнитьАдрес", 3, None).unwrap();
+        let p = st
+            .find_call_path("ЗаполнитьВсё", "ПродажиСервер.ЗаполнитьАдрес", 3, None)
+            .unwrap();
         let path = p.path.expect("путь через голый вызов изнутри модуля");
         assert_eq!(path.len(), 1);
-        assert_eq!((path[0].caller.as_str(), path[0].callee.as_str()), ("ЗаполнитьВсё", "ЗаполнитьАдрес"));
+        assert_eq!(
+            (path[0].caller.as_str(), path[0].callee.as_str()),
+            ("ЗаполнитьВсё", "ЗаполнитьАдрес")
+        );
         // `from` квалифицирован: первый уровень — рёбра процедуры модуля.
-        let p = st.find_call_path("ПродажиСервер.ЗаполнитьАдрес", "СтрНайти", 3, None).unwrap();
+        let p = st
+            .find_call_path("ПродажиСервер.ЗаполнитьАдрес", "СтрНайти", 3, None)
+            .unwrap();
         assert_eq!(p.path.expect("путь из процедуры модуля").len(), 1);
         // Рёбра одноимённой процедуры формы из квалифицированного `from` не берутся.
-        let p = st.find_call_path("ПродажиСервер.ЗаполнитьАдрес", "Сообщить", 3, None).unwrap();
+        let p = st
+            .find_call_path("ПродажиСервер.ЗаполнитьАдрес", "Сообщить", 3, None)
+            .unwrap();
         assert!(p.path.is_none());
         // Оба конца квалифицированы, путь в два шага через голый вызов менеджера.
         let p = st
-            .find_call_path("ПродажиСервер.ЗаполнитьАдрес", "Catalogs.Контрагенты.ПолучитьАдрес", 3, None)
+            .find_call_path(
+                "ПродажиСервер.ЗаполнитьАдрес",
+                "Catalogs.Контрагенты.ПолучитьАдрес",
+                3,
+                None,
+            )
             .unwrap();
         let path = p.path.expect("путь между модулями");
         assert_eq!(path.len(), 1);
         assert_eq!(path[0].callee, "Справочники.Контрагенты.ПолучитьАдрес");
-        assert_eq!(path[0].path.as_deref(), Some("CommonModules/ПродажиСервер/Ext/Module.bsl"));
+        assert_eq!(
+            path[0].path.as_deref(),
+            Some("CommonModules/ПродажиСервер/Ext/Module.bsl")
+        );
         // Два шага: ЗаполнитьВсё → ЗаполнитьАдрес → Справочники.Контрагенты.ПолучитьАдрес.
-        let p = st.find_call_path("ЗаполнитьВсё", "Справочники.Контрагенты.ПолучитьАдрес", 3, None).unwrap();
+        let p = st
+            .find_call_path(
+                "ЗаполнитьВсё",
+                "Справочники.Контрагенты.ПолучитьАдрес",
+                3,
+                None,
+            )
+            .unwrap();
         assert_eq!(p.path.expect("два шага").len(), 2);
         // Путь к самому себе по квалифицированному имени — известный символ.
-        let p = st.find_call_path("ПродажиСервер.ЗаполнитьАдрес", "ПродажиСервер.ЗаполнитьАдрес", 3, None).unwrap();
+        let p = st
+            .find_call_path(
+                "ПродажиСервер.ЗаполнитьАдрес",
+                "ПродажиСервер.ЗаполнитьАдрес",
+                3,
+                None,
+            )
+            .unwrap();
         assert!(p.path.is_some_and(|v| v.is_empty()));
         let p = st
-            .find_call_path("ПродажиСервер.ЗаполнитьАдрес", "ПродажиСервер.ЗаполнитьАдрес", 3, Some("python"))
+            .find_call_path(
+                "ПродажиСервер.ЗаполнитьАдрес",
+                "ПродажиСервер.ЗаполнитьАдрес",
+                3,
+                Some("python"),
+            )
             .unwrap();
         assert!(p.path.is_none());
         // Фильтр языка сохраняет семантику.
-        let p = st.find_call_path("ЗаполнитьВсё", "ПродажиСервер.ЗаполнитьАдрес", 3, Some("python")).unwrap();
+        let p = st
+            .find_call_path(
+                "ЗаполнитьВсё",
+                "ПродажиСервер.ЗаполнитьАдрес",
+                3,
+                Some("python"),
+            )
+            .unwrap();
         assert!(p.path.is_none());
         // Квалификатор без определений — буквальный конец.
-        let p = st.find_call_path("ПриОткрытии", "ДругойМодуль.ЗаполнитьАдрес", 3, None).unwrap();
+        let p = st
+            .find_call_path("ПриОткрытии", "ДругойМодуль.ЗаполнитьАдрес", 3, None)
+            .unwrap();
         assert_eq!(p.path.expect("буквальная запись вызова").len(), 1);
     }
 
@@ -4112,6 +6278,30 @@ mod tests {
     }
 
     #[test]
+    fn write_accum_truncate_откатывает_только_новые_строки() {
+        let storage = Storage::open_in_memory().unwrap();
+        let record = |name: &str| VariableRecord {
+            id: None,
+            file_id: 1,
+            name: name.to_string(),
+            value: Some("1".to_string()),
+            line: 1,
+        };
+        let mut accum = WriteAccum::default();
+        accum.push_variable(&storage, record("до")).unwrap();
+        let checkpoint = accum.checkpoint();
+        accum.push_variable(&storage, record("после-1")).unwrap();
+        accum.push_variable(&storage, record("после-2")).unwrap();
+        accum.truncate(checkpoint);
+        assert_eq!(
+            accum.variables.len(),
+            1,
+            "осталась только строка до отметки"
+        );
+        assert_eq!(accum.variables[0].name, "до");
+    }
+
+    #[test]
     fn unicode_lower_upper_handles_cyrillic() {
         // Встроенный SQLite lower() понижает только латиницу; наш override
         // должен складывать регистр и у кириллицы — иначе срез по русским
@@ -4119,7 +6309,9 @@ mod tests {
         let st = Storage::open_in_memory().unwrap();
         let conn = st.conn();
 
-        let lo: String = conn.query_row("SELECT lower('ЭДО')", [], |r| r.get(0)).unwrap();
+        let lo: String = conn
+            .query_row("SELECT lower('ЭДО')", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(lo, "эдо");
 
         let up: String = conn
@@ -4163,6 +6355,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn unicode_path_lookup_and_glob_preserve_physical_name() {
+        let storage = Storage::open_in_memory().unwrap();
+        let physical = "dir/Тестовыи\u{306}.py";
+        let file_id = storage.upsert_file(&make_file(physical)).unwrap();
+        storage
+            .upsert_file_content(file_id, "needle", 4096)
+            .unwrap();
+        let stat = storage.stat_file_meta("dir/Тестовый.py").unwrap();
+        assert!(stat.exists);
+        assert_eq!(stat.path, physical);
+        let (matches, _, _) = storage
+            .grep_code_filtered("needle", Some("dir/Тестовый.py"), None, 10, 0, 1000)
+            .unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].path, physical);
+        let (matches, _, _) = storage
+            .grep_code_filtered("needle", Some("dir/Тестовы?.py"), None, 10, 0, 1000)
+            .unwrap();
+        assert_eq!(matches.len(), 1);
+    }
+
+    #[test]
+    fn unicode_path_lookup_rejects_ambiguous_equivalent_names() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage.upsert_file(&make_file("й/ё.py")).unwrap();
+        storage
+            .upsert_file(&make_file("и\u{306}/е\u{308}.py"))
+            .unwrap();
+        assert!(storage.resolve_user_path("й/е\u{308}.py").is_err());
+        assert_eq!(
+            storage.resolve_user_path("й/ё.py").unwrap().as_deref(),
+            Some("й/ё.py")
+        );
+    }
+
+    #[test]
+    fn unicode_path_lookup_supports_non_ascii_equivalent_of_ascii() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage.upsert_file(&make_file("dir/K.py")).unwrap();
+        assert_eq!(
+            storage.resolve_user_path("dir/K.py").unwrap().as_deref(),
+            Some("dir/K.py")
+        );
+    }
+
     /// Вспомогательный FunctionRecord для тестов
     fn make_function(file_id: i64, name: &str) -> FunctionRecord {
         FunctionRecord {
@@ -4183,6 +6421,38 @@ mod tests {
     }
 
     #[test]
+    fn unicode_function_name_lookup_accepts_both_forms() {
+        let storage = Storage::open_in_memory().unwrap();
+        let file_id = storage.upsert_file(&make_file("sample.py")).unwrap();
+        storage
+            .insert_functions(&[
+                make_function(file_id, "Первый"),
+                make_function(file_id, "Второи\u{306}"),
+            ])
+            .unwrap();
+        assert_eq!(
+            storage.get_function_by_name("Первыи\u{306}").unwrap()[0].name,
+            "Первый"
+        );
+        assert_eq!(
+            storage.get_function_by_name("Второй").unwrap()[0].name,
+            "Второи\u{306}"
+        );
+        let plan: String = storage
+            .conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT name FROM functions WHERE unicode_nfc(name) = ?1",
+                ["ОтсутствующееИмя"],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("SEARCH") && plan.contains("idx_functions_name_nfc"),
+            "{plan}"
+        );
+    }
+
+    #[test]
     fn test_create_and_query_file() {
         let storage = Storage::open_in_memory().expect("Ошибка создания in-memory БД");
 
@@ -4190,7 +6460,8 @@ mod tests {
         let id = storage.upsert_file(&rec).expect("upsert_file");
         assert!(id > 0, "id должен быть положительным");
 
-        let found = storage.get_file_by_path("/src/main.py")
+        let found = storage
+            .get_file_by_path("/src/main.py")
             .expect("get_file_by_path")
             .expect("файл должен существовать");
         assert_eq!(found.path, "/src/main.py");
@@ -4212,8 +6483,7 @@ mod tests {
         let id2 = storage.upsert_file(&rec2).expect("второй upsert");
 
         assert_eq!(id1, id2, "id не должен меняться при обновлении");
-        let found = storage.get_file_by_path("/src/utils.py")
-            .unwrap().unwrap();
+        let found = storage.get_file_by_path("/src/utils.py").unwrap().unwrap();
         assert_eq!(found.content_hash, "newHash");
         assert_eq!(found.lines_total, 200);
     }
@@ -4230,12 +6500,16 @@ mod tests {
         storage.insert_functions(&funcs).expect("insert_functions");
 
         // Поиск по точному имени
-        let found = storage.get_function_by_name("add").expect("get_function_by_name");
+        let found = storage
+            .get_function_by_name("add")
+            .expect("get_function_by_name");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "add");
 
         // Удаление
-        storage.delete_functions_by_file(file_id).expect("delete_functions_by_file");
+        storage
+            .delete_functions_by_file(file_id)
+            .expect("delete_functions_by_file");
         let empty = storage.get_function_by_name("add").unwrap();
         assert!(empty.is_empty(), "после удаления функций не должно быть");
     }
@@ -4280,7 +6554,9 @@ mod tests {
         storage.insert_functions(&funcs).unwrap();
 
         // FTS-поиск по слову в имени
-        let results = storage.search_functions("binary_search", 10, None).expect("search_functions");
+        let results = storage
+            .search_functions("binary_search", 10, None)
+            .expect("search_functions");
         assert_eq!(results.len(), 1, "должна найтись ровно одна функция");
         assert_eq!(results[0].name, "binary_search");
     }
@@ -4298,27 +6574,569 @@ mod tests {
 
         // Точное совпадение по регистру — работает как прежде.
         assert_eq!(
-            storage.get_function_by_name("ЗаполнитьЖурналОперацийМаксимо").unwrap().len(),
+            storage
+                .get_function_by_name("ЗаполнитьЖурналОперацийМаксимо")
+                .unwrap()
+                .len(),
             1,
         );
         // Другой регистр кириллицы → точный (побайтовый) поиск пуст.
         assert!(
-            storage.get_function_by_name("заполнитьжурналоперациймаксимо").unwrap().is_empty(),
+            storage
+                .get_function_by_name("заполнитьжурналоперациймаксимо")
+                .unwrap()
+                .is_empty(),
             "точный поиск обязан быть регистрозависимым (fast-path без изменений)",
         );
         // ci-fallback находит по имени независимо от регистра.
-        let ci = storage.get_function_by_name_ci("заполнитьжурналоперациймаксимо").unwrap();
+        let ci = storage
+            .get_function_by_name_ci("заполнитьжурналоперациймаксимо")
+            .unwrap();
         assert_eq!(ci.len(), 1, "ci-fallback должен найти функцию");
         assert_eq!(ci[0].name, "ЗаполнитьЖурналОперацийМаксимо");
         // Имя службы с подчёркиваниями (unicode61 бьёт по '_') — тоже находится.
-        let ci2 = storage.get_function_by_name_ci("получитьоперацииws_ibs_matrectrans").unwrap();
+        let ci2 = storage
+            .get_function_by_name_ci("получитьоперацииws_ibs_matrectrans")
+            .unwrap();
         assert_eq!(ci2.len(), 1, "имя с подчёркиваниями должно находиться ci");
         assert_eq!(ci2[0].name, "ПолучитьОперацииWS_IBS_MATRECTRANS");
         // Несуществующее имя — пусто (не ложное срабатывание по подстроке).
         assert!(
-            storage.get_function_by_name_ci("несуществующаяфункция").unwrap().is_empty(),
+            storage
+                .get_function_by_name_ci("несуществующаяфункция")
+                .unwrap()
+                .is_empty(),
             "ci-fallback не должен возвращать посторонние функции",
         );
+    }
+
+    #[test]
+    fn test_get_function_ci_fallback_finds_every_definition() {
+        // Частое имя: кандидаты брались первой сотней полнотекстового поиска по
+        // всем столбцам с префиксом, и её занимали `Отключить…`-соседи, а часть
+        // определений самого `Отключить` молча терялась.
+        let storage = Storage::open_in_memory().expect("Ошибка создания БД");
+        let mut functions = Vec::new();
+        for i in 0..150 {
+            let file_id = storage
+                .upsert_file(&make_file(&format!("/src/Соседи{i}.bsl")))
+                .unwrap();
+            let mut f = make_function(file_id, &format!("ОтключитьОбработчик{i}"));
+            f.body =
+                format!("Процедура ОтключитьОбработчик{i}()\n    Отключить();\nКонецПроцедуры");
+            functions.push(f);
+        }
+        for i in 0..5 {
+            let file_id = storage
+                .upsert_file(&make_file(&format!("/src/Модуль{i}.bsl")))
+                .unwrap();
+            let mut f = make_function(file_id, "Отключить");
+            f.body = "Процедура Отключить() Экспорт\nКонецПроцедуры".to_string();
+            functions.push(f);
+        }
+        storage.insert_functions(&functions).unwrap();
+
+        let ci = storage.get_function_by_name_ci("отключить").unwrap();
+        assert_eq!(
+            ci.len(),
+            5,
+            "все определения, а не те, что попали в первую сотню"
+        );
+        assert!(ci.iter().all(|f| f.name == "Отключить"));
+    }
+
+    /// Сто пятьдесят функций `{name}Обработчик{i}` дважды зовут `name` в теле и
+    /// по bm25 обгоняют определения `stored` (`defs` штук).
+    fn crowd_around(storage: &Storage, name: &str, stored: &str, defs: usize) {
+        let mut functions = Vec::new();
+        for i in 0..150 {
+            let file_id = storage
+                .upsert_file(&make_file(&format!("/src/{name}Соседи{i}.bsl")))
+                .unwrap();
+            let mut f = make_function(file_id, &format!("{name}Обработчик{i}"));
+            f.body = format!(
+                "Процедура {name}Обработчик{i}()\n    {name}();\n    {name}();\nКонецПроцедуры"
+            );
+            functions.push(f);
+        }
+        for i in 0..defs {
+            let file_id = storage
+                .upsert_file(&make_file(&format!("/src/{name}{i}.bsl")))
+                .unwrap();
+            functions.push(make_function(file_id, stored));
+        }
+        storage.insert_functions(&functions).unwrap();
+    }
+
+    #[test]
+    fn test_search_functions_puts_exact_name_first() {
+        let storage = Storage::open_in_memory().expect("Ошибка создания БД");
+        crowd_around(&storage, "Отключить", "Отключить", 3);
+        // Имена той же длины, что «Отключить»: сравнение имени для них идёт, но не
+        // совпадает, и место в выдаче остаётся за bm25.
+        let same_len = storage
+            .upsert_file(&make_file("/src/Включить.bsl"))
+            .unwrap();
+        let same_len: Vec<_> = ["ВключитьА", "ВключитьБ"]
+            .into_iter()
+            .map(|name| {
+                let mut f = make_function(same_len, name);
+                f.body = "Отключить();".into();
+                f
+            })
+            .collect();
+        storage.insert_functions(&same_len).unwrap();
+        let names =
+            |found: &[FunctionRecord]| found.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        // Без правила определения в первые пять не попадают.
+        let by_rank = storage
+            .search_functions_by_rank("Отключить", 5, None)
+            .unwrap();
+        assert!(
+            by_rank.iter().all(|f| f.name != "Отключить"),
+            "{:?}",
+            names(&by_rank)
+        );
+
+        for query in ["Отключить", "отключить", "ОТКЛЮЧИТЬ"] {
+            let found = storage.search_functions(query, 5, None).unwrap();
+            assert_eq!(found.len(), 5, "{query}");
+            assert!(
+                found[..3].iter().all(|f| f.name == "Отключить"),
+                "{query}: {:?}",
+                names(&found)
+            );
+            assert!(found[3..].iter().all(|f| f.name != "Отключить"), "{query}");
+        }
+        // Предел больше числа совпадений: каждая функция ровно раз, после точных
+        // совпадений — прежний порядок bm25.
+        let all = storage.search_functions("отключить", 500, None).unwrap();
+        let ids: std::collections::HashSet<_> = all.iter().map(|f| f.id).collect();
+        assert_eq!((all.len(), ids.len()), (155, 155));
+        let mut rest = names(
+            &storage
+                .search_functions_by_rank("отключить", 500, None)
+                .unwrap(),
+        );
+        rest.retain(|name| name != "Отключить");
+        assert_eq!(names(&all[3..]), rest);
+        // Отдельный запрос точных имён: только они, с отбором по пути и пределом.
+        let named = storage
+            .search_functions_named("отключить", None, 10, "*", &|_| true)
+            .unwrap();
+        assert_eq!(names(&named), ["Отключить"; 3]);
+        let second = named[1].file_id;
+        let path = storage.get_path_by_file_id(second).unwrap().unwrap();
+        let picked = storage
+            .search_functions_named("отключить", None, 1, &path, &|p| p == path)
+            .unwrap();
+        assert_eq!(
+            picked.iter().map(|f| f.file_id).collect::<Vec<_>>(),
+            [second]
+        );
+        // Предел — первые по `id`, и с отбором по пути тоже: обход по имени
+        // останавливается, набрав предел.
+        let ids = |found: Vec<FunctionRecord>| found.into_iter().map(|f| f.id).collect::<Vec<_>>();
+        let all_ids = ids(named.clone());
+        assert!(all_ids.windows(2).all(|w| w[0] < w[1]), "{all_ids:?}");
+        assert_eq!(
+            ids(storage
+                .search_functions_named("отключить", None, 2, "*", &|_| true)
+                .unwrap()),
+            all_ids[..2]
+        );
+        assert_eq!(
+            ids(storage
+                .search_functions_named("отключить", None, 1, "*", &|p| p != path)
+                .unwrap()),
+            all_ids[..1]
+        );
+        assert_eq!(
+            ids(storage
+                .search_functions_named("отключить", None, 2, "*", &|p| p != path)
+                .unwrap()),
+            [all_ids[0], all_ids[2]]
+        );
+        assert!(storage
+            .search_functions_named("Отключить обработчик", None, 10, "*", &|_| { true })
+            .unwrap()
+            .is_empty());
+        assert!(storage
+            .search_functions_named("Отключить", Some("bsl"), 10, "*", &|_| true)
+            .unwrap()
+            .is_empty());
+        // Фраза из нескольких слов — прежний порядок bm25.
+        let phrase = storage
+            .search_functions("Отключить обработчик", 10, None)
+            .unwrap();
+        let phrase_by_rank = storage
+            .search_functions_by_rank("Отключить обработчик", 10, None)
+            .unwrap();
+        assert_eq!(names(&phrase), names(&phrase_by_rank));
+        // Фильтр по языку действует и на точные совпадения (`make_file` пишет `python`).
+        assert!(storage
+            .search_functions("Отключить", 5, Some("bsl"))
+            .unwrap()
+            .is_empty());
+        let python = storage
+            .search_functions("Отключить", 5, Some("python"))
+            .unwrap();
+        assert!(python[..3].iter().all(|f| f.name == "Отключить"));
+    }
+
+    /// Предвыборка ранжирует один полнотекстовый индекс: порядок тот же, что у
+    /// запроса с соединением, и при равном `bm25`; строка индекса без записи в
+    /// таблице переводит на запрос с соединением.
+    #[test]
+    fn test_rank_by_fts_matches_join_and_falls_back() {
+        let storage = Storage::open_in_memory().unwrap();
+        crowd_around(&storage, "Отключить", "Отключить", 3);
+        let file_id = storage.upsert_file(&make_file("/src/types.py")).unwrap();
+        // Слово только в теле или только в описании: место таких строк задают
+        // веса столбцов.
+        let mut in_body = make_function(file_id, "Сервис");
+        in_body.body = "Отключить(); Отключить(); Отключить(); Отключить();".into();
+        let mut in_doc = make_function(file_id, "Служба");
+        in_doc.docstring = Some("Отключить отключить отключить".into());
+        storage.insert_functions(&[in_body, in_doc]).unwrap();
+        let class = |name: &str, docstring: &str, body: &str| ClassRecord {
+            id: None,
+            file_id,
+            path: None,
+            name: name.to_string(),
+            line_start: 1,
+            line_end: 2,
+            bases: None,
+            docstring: Some(docstring.to_string()),
+            body: body.to_string(),
+            node_hash: "h".into(),
+        };
+        let classes = [
+            class("SectionB", "", ""),
+            class("SectionA", "", ""),
+            class("Section", "", ""),
+            class("SectionC", "", ""),
+            class("Panel", "", "section section section section"),
+            class("Board", "section section section", ""),
+        ];
+        storage.insert_classes(&classes).unwrap();
+        let functions =
+            |rows: Vec<FunctionRecord>| rows.into_iter().map(|f| f.id).collect::<Vec<_>>();
+        let classes = |rows: Vec<ClassRecord>| rows.into_iter().map(|c| c.id).collect::<Vec<_>>();
+        let joined = |limit| {
+            functions(
+                storage
+                    .search_functions_ordered("отключить", limit, None, false)
+                    .unwrap(),
+            )
+        };
+        for limit in [5, 50, 500] {
+            let ranked = functions(
+                storage
+                    .search_functions_by_rank("отключить", limit, None)
+                    .unwrap(),
+            );
+            assert_eq!(ranked, joined(limit), "{limit}");
+            assert_eq!(
+                classes(
+                    storage
+                        .search_classes_by_rank("section", limit, None)
+                        .unwrap()
+                ),
+                classes(
+                    storage
+                        .search_classes_ordered("section", limit, None, false)
+                        .unwrap()
+                ),
+                "{limit}"
+            );
+        }
+        let first = joined(5)[0].unwrap();
+        schema::drop_fts_triggers(&storage.conn).unwrap();
+        storage
+            .conn
+            .execute("DELETE FROM functions WHERE id = ?1", params![first])
+            .unwrap();
+        let ranked = functions(
+            storage
+                .search_functions_by_rank("отключить", 5, None)
+                .unwrap(),
+        );
+        assert_eq!(ranked.len(), 5);
+        assert!(!ranked.contains(&Some(first)));
+        assert_eq!(ranked, joined(5));
+    }
+
+    #[test]
+    fn test_search_functions_exact_name_with_underscore_and_nfd() {
+        // Имя с `_`: токенайзер режет его на два слова, запрос — всё равно одно имя.
+        let storage = Storage::open_in_memory().unwrap();
+        crowd_around(&storage, "Получить_Данные", "Получить_Данные", 1);
+        let by_rank = storage
+            .search_functions_by_rank("получить_данные", 5, None)
+            .unwrap();
+        assert_ne!(by_rank[0].name, "Получить_Данные");
+        let found = storage
+            .search_functions("получить_данные", 5, None)
+            .unwrap();
+        assert_eq!(found[0].name, "Получить_Данные");
+
+        // Разложенная форма (NFD, как пишет macOS) в имени и в запросе, любой регистр.
+        let nfd = "Настрои\u{306}ка";
+        let exact = ExactName::of(nfd).unwrap();
+        // Длина имени: от составной формы (9) до разложенной (10).
+        assert_eq!(
+            (exact.key.as_str(), exact.min_len, exact.max_len),
+            ("настройка", 9, 10)
+        );
+        assert!(ExactName::of("Настройка()").is_none());
+        // Имя в NFD: FTS находит его и раньше, теперь оно и первое.
+        for (stored, query) in [("Cafe\u{301}", "café"), (nfd, "НАСТРОИ\u{306}КА")] {
+            let storage = Storage::open_in_memory().unwrap();
+            crowd_around(&storage, stored, stored, 1);
+            let names =
+                |found: Vec<FunctionRecord>| found.into_iter().map(|f| f.name).collect::<Vec<_>>();
+            let by_rank = names(storage.search_functions_by_rank(query, 5, None).unwrap());
+            assert!(
+                !by_rank.contains(&stored.to_string()),
+                "{query:?}: {by_rank:?}"
+            );
+            let found = names(storage.search_functions(query, 5, None).unwrap());
+            assert_eq!(found[0], stored, "{query:?}: {found:?}");
+            let named = storage
+                .search_functions_named(query, None, 5, "*", &|_| true)
+                .unwrap();
+            assert_eq!(names(named), [stored], "{query:?}");
+        }
+    }
+
+    /// План запроса: шаги `EXPLAIN QUERY PLAN` с привязанными параметрами.
+    fn query_plan(storage: &Storage, sql: &str, params: impl rusqlite::Params) -> Vec<String> {
+        storage
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(params, |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// Запросы точных имён не сортируют в SQLite: у популярного имени тысячи
+    /// строк, и под кешем соединения пула сортировка уходит во временный файл,
+    /// который на базе только для чтения может не открыться. Запрос по файлу идёт
+    /// по индексу `file_id`, файлы под началом пути — по индексу пути.
+    #[test]
+    fn test_named_queries_do_not_sort_in_sqlite() {
+        let storage = Storage::open_in_memory().unwrap();
+        for (sql, index) in [
+            (FUNCTIONS_NAMED_SQL, "COVERING INDEX idx_functions_file"),
+            (CLASSES_NAMED_SQL, "COVERING INDEX idx_classes_file"),
+        ] {
+            let candidates = query_plan(&storage, sql.candidates, params!["name : (\"x\"*)"]);
+            let in_scope = query_plan(&storage, sql.in_scope, params!["Documents/Заказ*"]);
+            let by_id = query_plan(&storage, sql.by_id, params![1, None::<String>, "x", 1, 1]);
+            let by_name = query_plan(
+                &storage,
+                sql.by_name,
+                params!["name : (\"x\"*)", None::<String>, "x", 1, 1],
+            );
+            for plan in [&candidates, &in_scope, &by_id, &by_name] {
+                assert!(
+                    plan.iter().all(|step| !step.contains("TEMP B-TREE")),
+                    "{plan:?}"
+                );
+            }
+            // Функции файлов под началом пути — только из индексов.
+            assert!(
+                in_scope.iter().any(|step| step.contains(index))
+                    && in_scope
+                        .iter()
+                        .any(|step| step.contains("idx_files_path (path>? AND path<?)")),
+                "{in_scope:?}"
+            );
+        }
+        let files = query_plan(
+            &storage,
+            "SELECT id, path FROM files WHERE path GLOB ?1 LIMIT ?2",
+            params!["Documents/Заказ*", 10],
+        );
+        assert!(
+            files
+                .iter()
+                .any(|step| step.contains("idx_files_path (path>? AND path<?)")),
+            "{files:?}"
+        );
+    }
+
+    /// Под образцом с буквальным началом путь проверяется по файлам под ним, а не
+    /// у каждого кандидата; ответ тот же. Обход останавливается, набрав предел.
+    #[test]
+    fn test_named_search_scope() {
+        let storage = Storage::open_in_memory().unwrap();
+        crowd_around(&storage, "Отключить", "Отключить", 3);
+        let all = storage
+            .search_functions_named("отключить", None, 10, "*", &|_| true)
+            .unwrap();
+        let target = storage
+            .get_path_by_file_id(all[2].file_id)
+            .unwrap()
+            .unwrap();
+        // `keep` и число его вызовов: по файлам под образцом или по кандидатам.
+        let run = |glob: &str, language: Option<&str>, want: usize| {
+            let calls = std::cell::Cell::new(0);
+            let found = storage
+                .search_functions_named("отключить", language, want, glob, &|p| {
+                    calls.set(calls.get() + 1);
+                    p == target
+                })
+                .unwrap();
+            (
+                found.into_iter().map(|f| f.id).collect::<Vec<_>>(),
+                calls.get(),
+            )
+        };
+        // Полный путь: один файл под образцом, один вызов `keep`.
+        assert_eq!(run(&target, None, 5), (vec![all[2].id], 1));
+        assert_eq!(run(&target, Some("python"), 5), (vec![all[2].id], 1));
+        assert_eq!(run(&target, Some("bsl"), 5), (vec![], 1));
+        // Без буквального начала — путь у каждого кандидата с точным именем.
+        assert_eq!(run("**/x", None, 5), (vec![all[2].id], 3));
+        // Начало пути общее у определений и у соседей, которые зовут имя в теле:
+        // ответ — точные имена под образцом, первые по `id`, и только те, чей файл
+        // пропускает `keep`.
+        let ids = |glob: &str, want: usize, keep: &dyn Fn(&str) -> bool| {
+            storage
+                .search_functions_named("отключить", None, want, glob, keep)
+                .unwrap()
+                .into_iter()
+                .map(|f| f.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("/src/Отключить*", 2, &|_| true), [all[0].id, all[1].id]);
+        assert_eq!(ids("/src/Отключить*", 5, &|p| p == target), [all[2].id]);
+        // Каталога нет: ни одного файла, ни одной строки таблицы.
+        assert_eq!(run("нет/**", None, 5).0, vec![]);
+        // Предел: первые по `id`, остальные кандидаты не проверяются.
+        let calls = std::cell::Cell::new(0);
+        let found = storage
+            .search_functions_named("отключить", None, 1, "*", &|_| {
+                calls.set(calls.get() + 1);
+                true
+            })
+            .unwrap();
+        assert_eq!((found[0].id, calls.get()), (all[0].id, 1));
+    }
+
+    #[test]
+    fn test_stable_path_prefix() {
+        for (pattern, prefix) in [
+            (
+                "Documents/Заказ/Ext/ObjectModule.bsl",
+                Some("Documents/Заказ/Ext/ObjectModule.bs"),
+            ),
+            ("Documents/Заказ/*", Some("Documents/Заказ")),
+            ("Documents/З?каз/*", Some("Documents/")),
+            ("Documents/[ЗП]аказ/*", Some("Documents")),
+            ("Documents/{Заказ,Счёт}/*", Some("Documents")),
+            ("Documents\\Заказ", Some("Document")),
+            // `й` и `ё` раскладываются: до них и без предыдущего символа.
+            ("Catalogs/Настройки/*", Some("Catalogs/Настр")),
+            ("Catalogs/Счёт", Some("Catalogs/С")),
+            // Комбинирующий знак сам по себе.
+            ("dir/cafe\u{301}", Some("dir/caf")),
+            // В записи пути `K` бывает знаком кельвина, `;` — греческим знаком вопроса.
+            ("src/Kiosk29.bsl", Some("src")),
+            ("src/a;b", Some("src/")),
+            ("*/Module.bsl", None),
+            ("й/x", None),
+            ("a", None),
+        ] {
+            assert_eq!(stable_path_prefix(pattern), prefix, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn test_files_under_glob() {
+        let storage = Storage::open_in_memory().unwrap();
+        let id = |path: &str| storage.upsert_file(&make_file(path)).unwrap();
+        let a = id("dir/a.bsl");
+        let b = id("dir/b.bsl");
+        let nfd = id("dir/Тестовыи\u{306}.bsl");
+        let kelvin = id("src/\u{212A}iosk29.bsl");
+        id("other/c.bsl");
+        let all = |_: &str| true;
+        let ids = |glob: &str, cap: usize, keep: &dyn Fn(&str) -> bool| {
+            storage.files_under_glob(glob, cap, keep).unwrap()
+        };
+        assert_eq!(ids("dir/a.bsl", 10, &all), Some(vec![a]));
+        assert_eq!(ids("dir/*", 10, &all), Some(vec![a, b, nfd]));
+        assert_eq!(ids("{dir/b.bsl,dir/a.bsl}", 10, &all), Some(vec![a, b]));
+        // `keep` решает окончательно: под началом `dir/a.bs` могут быть и другие файлы.
+        assert_eq!(ids("dir/*", 10, &|p| p.ends_with("a.bsl")), Some(vec![a]));
+        // Путь в индексе в разложенной форме, образец — в составной.
+        let nfc = |p: &str| p.nfc().collect::<String>() == "dir/Тестовый.bsl";
+        assert_eq!(ids("dir/Тестовый.bsl", 10, &nfc), Some(vec![nfd]));
+        // В индексе знак кельвина, в образце обычная `K`.
+        let k = |p: &str| p.nfc().collect::<String>() == "src/Kiosk29.bsl";
+        assert_eq!(ids("src/Kiosk29.bsl", 10, &k), Some(vec![kelvin]));
+        // Каталога нет — пусто; без буквального начала или шире предела — `None`.
+        assert_eq!(ids("нет/**", 10, &all), Some(vec![]));
+        assert_eq!(ids("**/a.bsl", 10, &all), None);
+        assert_eq!(ids("{dir/a.bsl,*/a.bsl}", 10, &all), None);
+        assert_eq!(ids("dir/*", 2, &all), None);
+        assert_eq!(ids("dir/*", 3, &all), Some(vec![a, b, nfd]));
+    }
+
+    #[test]
+    fn test_search_classes_puts_exact_name_first() {
+        // Как разделы `MasterDataSection*` в выгрузке 1С: слово только в имени,
+        // у соседей того же начала bm25 тот же, и при равенстве их записанные
+        // раньше строки шли впереди точного имени.
+        let storage = Storage::open_in_memory().expect("Ошибка создания БД");
+        let file_id = storage.upsert_file(&make_file("/src/types.py")).unwrap();
+        let class = |name: &str| ClassRecord {
+            id: None,
+            file_id,
+            path: None,
+            name: name.to_string(),
+            line_start: 1,
+            line_end: 2,
+            bases: None,
+            docstring: Some("Master data panel".into()),
+            body: String::new(),
+            node_hash: "h".into(),
+        };
+        let classes: Vec<ClassRecord> = [
+            "SectionCatalogs",
+            "SectionProduction",
+            "SectionWarehouse",
+            "Section",
+        ]
+        .into_iter()
+        .map(class)
+        .collect();
+        storage.insert_classes(&classes).unwrap();
+        let names =
+            |found: &[ClassRecord]| found.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+
+        let by_rank = storage.search_classes_by_rank("section", 3, None).unwrap();
+        assert!(
+            by_rank.iter().all(|c| c.name != "Section"),
+            "{:?}",
+            names(&by_rank)
+        );
+        let found = storage.search_classes("section", 3, None).unwrap();
+        assert_eq!(found[0].name, "Section", "{:?}", names(&found));
+        // Ветка с фильтром языка (`make_file` пишет `python`).
+        let python = storage
+            .search_classes("section", 3, Some("python"))
+            .unwrap();
+        assert_eq!(python[0].name, "Section", "{:?}", names(&python));
+        let named = storage
+            .search_classes_named("SECTION", Some("python"), 5, "*", &|_| true)
+            .unwrap();
+        assert_eq!(names(&named), ["Section"]);
     }
 
     #[test]
@@ -4329,6 +7147,7 @@ mod tests {
             .insert_classes(&[ClassRecord {
                 id: None,
                 file_id,
+                path: None,
                 name: "ОписаниеОперации".into(),
                 line_start: 1,
                 line_end: 5,
@@ -4340,7 +7159,10 @@ mod tests {
             .unwrap();
 
         assert!(
-            storage.get_class_by_name("описаниеоперации").unwrap().is_empty(),
+            storage
+                .get_class_by_name("описаниеоперации")
+                .unwrap()
+                .is_empty(),
             "точный поиск класса регистрозависим",
         );
         let ci = storage.get_class_by_name_ci("описаниеоперации").unwrap();
@@ -4361,7 +7183,9 @@ mod tests {
 
         // Опечатка в хвосте слова (…Операции вместо …Операций…): FTS-токен
         // целиком не совпадает, спасает префикс-LIKE.
-        let sugg = storage.suggest_function_names("ЗаполнитьЖурналОперации", 5).unwrap();
+        let sugg = storage
+            .suggest_function_names("ЗаполнитьЖурналОперации", 5)
+            .unwrap();
         assert!(
             sugg.contains(&"ЗаполнитьЖурналОперацийМаксимо".to_string()),
             "did_you_mean должен предложить настоящее имя, получили: {:?}",
@@ -4374,15 +7198,23 @@ mod tests {
         );
         // Запрос в нижнем регистре с опечаткой — ловится регистровым
         // вариантом префикса (LIKE кириллицу не фолдит).
-        let sugg_lower = storage.suggest_function_names("заполнитьжурналоперации", 5).unwrap();
+        let sugg_lower = storage
+            .suggest_function_names("заполнитьжурналоперации", 5)
+            .unwrap();
         assert!(
             sugg_lower.contains(&"ЗаполнитьЖурналОперацийМаксимо".to_string()),
             "lowercase-запрос с опечаткой должен давать подсказку: {:?}",
             sugg_lower,
         );
         // Мусорный запрос — без подсказок.
-        let none = storage.suggest_function_names("qqqzzzневедомое", 5).unwrap();
-        assert!(none.is_empty(), "мусорный запрос не должен давать подсказок: {:?}", none);
+        let none = storage
+            .suggest_function_names("qqqzzzневедомое", 5)
+            .unwrap();
+        assert!(
+            none.is_empty(),
+            "мусорный запрос не должен давать подсказок: {:?}",
+            none
+        );
     }
 
     #[test]
@@ -4393,6 +7225,7 @@ mod tests {
             .insert_classes(&[ClassRecord {
                 id: None,
                 file_id,
+                path: None,
                 name: "ОписаниеОперации".into(),
                 line_start: 1,
                 line_end: 5,
@@ -4416,12 +7249,23 @@ mod tests {
         let storage = Storage::open_in_memory().expect("Ошибка создания БД");
 
         let file_id = storage.upsert_file(&make_file("/src/cascade.py")).unwrap();
-        storage.insert_functions(&[make_function(file_id, "foo")]).unwrap();
-        storage.insert_classes(&[ClassRecord {
-            id: None, file_id, name: "Bar".into(),
-            line_start: 1, line_end: 5, bases: None, docstring: None,
-            body: "class Bar: pass".into(), node_hash: "h".into(),
-        }]).unwrap();
+        storage
+            .insert_functions(&[make_function(file_id, "foo")])
+            .unwrap();
+        storage
+            .insert_classes(&[ClassRecord {
+                id: None,
+                file_id,
+                path: None,
+                name: "Bar".into(),
+                line_start: 1,
+                line_end: 5,
+                bases: None,
+                docstring: None,
+                body: "class Bar: pass".into(),
+                node_hash: "h".into(),
+            }])
+            .unwrap();
 
         // Удаляем файл — ожидаем каскадное удаление
         storage.delete_file(file_id).unwrap();
@@ -4450,7 +7294,10 @@ mod tests {
         }
 
         let removed = storage.delete_files_under_prefix("src/dirA").unwrap();
-        assert_eq!(removed, 2, "каталог src/dirA удаляется целиком, включая вложенный");
+        assert_eq!(
+            removed, 2,
+            "каталог src/dirA удаляется целиком, включая вложенный"
+        );
 
         let left: Vec<String> = storage
             .get_all_files()
@@ -4501,17 +7348,162 @@ mod tests {
         let storage = Storage::open_in_memory().expect("Ошибка создания БД");
 
         let file_id = storage.upsert_file(&make_file("/src/symbols.py")).unwrap();
-        storage.insert_functions(&[make_function(file_id, "compute")]).unwrap();
-        storage.insert_variables(&[VariableRecord {
-            id: None, file_id, name: "compute".into(),
-            value: Some("42".into()), line: 5,
-        }]).unwrap();
+        storage
+            .insert_functions(&[make_function(file_id, "compute")])
+            .unwrap();
+        storage
+            .insert_variables(&[VariableRecord {
+                id: None,
+                file_id,
+                name: "compute".into(),
+                value: Some("42".into()),
+                line: 5,
+            }])
+            .unwrap();
 
         let result = storage.find_symbol("compute", None).expect("find_symbol");
         assert_eq!(result.functions.len(), 1, "должна найтись 1 функция");
         assert_eq!(result.variables.len(), 1, "должна найтись 1 переменная");
         assert!(result.classes.is_empty());
         assert!(result.imports.is_empty());
+    }
+
+    /// Другие написания имени отбираются по языку и пути до общего лимита.
+    #[test]
+    fn test_get_variables_by_name_ci_returns_every_spelling() {
+        let storage = Storage::open_in_memory().unwrap();
+        let file_id = storage
+            .upsert_file(&make_file_full("/Module.bsl", "bsl", 3))
+            .unwrap();
+        let variable = |name: &str, line| VariableRecord {
+            id: None,
+            file_id,
+            name: name.to_string(),
+            value: None,
+            line,
+        };
+        let page_id = storage
+            .upsert_file(&make_file_full("/Help/index.html", "html", 4))
+            .unwrap();
+        storage
+            .insert_variables(&[
+                variable("КэшЗначений", 1),
+                variable("кэшзначений", 2),
+                variable("КэшЗначенийФормы", 3),
+                variable("Kэш", 5),
+                variable("İz", 6),
+                variable("[Кэш", 7),
+                VariableRecord {
+                    file_id: page_id,
+                    ..variable("кэшЗначений", 4)
+                },
+            ])
+            .unwrap();
+
+        let lines = |name, path_matches: fn(&str) -> bool, limit| {
+            let (records, cancelled) = storage
+                .find_variable_case_variants(name, false, path_matches, limit)
+                .unwrap();
+            assert!(!cancelled);
+            let mut lines: Vec<usize> = records.iter().map(|v| v.line).collect();
+            lines.sort_unstable();
+            lines
+        };
+        assert_eq!(lines("КЭШЗНАЧЕНИЙ", |_| true, usize::MAX), [1, 2]);
+        assert_eq!(lines("КэшЗначений", |_| true, usize::MAX), [2]);
+        assert_eq!(lines("КЭШЗНАЧЕНИЙ", |path| path == "/Module.bsl", 1), [1]);
+        assert!(lines("КЭШЗНАЧЕНИЙ", |path| path.ends_with(".html"), 1).is_empty());
+        assert!(lines("КЭШЗНАЧЕНИЙ", |_| true, 0).is_empty());
+        assert_eq!(lines("KЭШ", |_| true, usize::MAX), [5]);
+        assert_eq!(lines("i\u{307}Z", |_| true, usize::MAX), [6]);
+        assert_eq!(lines("[кэш", |_| true, usize::MAX), [7]);
+        assert!(storage
+            .find_symbol("кэшЗначений", Some("bsl"))
+            .unwrap()
+            .variables
+            .is_empty());
+    }
+
+    /// Перехват расширения (`&Вместо("…")`) записан в `override_type` и
+    /// `override_target`, и каждый путь чтения функции обязан его вернуть.
+    /// Список столбцов SELECT и разбор строки расходились: запросы отдавали
+    /// двенадцать столбцов, тринадцатый и четырнадцатый читались как «нет».
+    #[test]
+    fn test_function_override_survives_every_read_path() {
+        let storage = Storage::open_in_memory().unwrap();
+        let path = "/Ext/ObjectModule.bsl";
+        let name = "Расш_УстановитьВидимостьПолей";
+        let file_id = storage
+            .upsert_file(&make_file_full(path, "bsl", 10))
+            .unwrap();
+        storage
+            .insert_functions(&[FunctionRecord {
+                override_type: Some("Вместо".to_string()),
+                override_target: Some("УстановитьВидимостьПолей".to_string()),
+                ..make_function(file_id, name)
+            }])
+            .unwrap();
+
+        let check = |read_path: &str, found: Vec<FunctionRecord>| {
+            assert_eq!(found.len(), 1, "{read_path}: функция не найдена");
+            assert_eq!(
+                found[0].override_type.as_deref(),
+                Some("Вместо"),
+                "{read_path}: override_type"
+            );
+            assert_eq!(
+                found[0].override_target.as_deref(),
+                Some("УстановитьВидимостьПолей"),
+                "{read_path}: override_target"
+            );
+        };
+        // «й» двумя знаками (NFD) — точное сравнение не находит имя, работает
+        // запасной запрос с нормализацией.
+        let decomposed: String = name.nfd().collect();
+        assert_ne!(decomposed, name);
+
+        check(
+            "search_functions",
+            storage.search_functions(name, 10, None).unwrap(),
+        );
+        check(
+            "search_functions(language)",
+            storage.search_functions(name, 10, Some("bsl")).unwrap(),
+        );
+        check(
+            "get_function_by_name",
+            storage.get_function_by_name(name).unwrap(),
+        );
+        check(
+            "get_function_by_name(NFD)",
+            storage.get_function_by_name(&decomposed).unwrap(),
+        );
+        check(
+            "get_function_by_name_ci",
+            storage
+                .get_function_by_name_ci(&name.to_lowercase())
+                .unwrap(),
+        );
+        check(
+            "find_symbol",
+            storage.find_symbol(name, None).unwrap().functions,
+        );
+        check(
+            "find_symbol(language)",
+            storage.find_symbol(name, Some("bsl")).unwrap().functions,
+        );
+        // Тело здесь подменено пустой строкой в самом запросе: список столбцов
+        // тот же, из базы не читается только оно.
+        let limited = storage
+            .find_symbol_limited(name, None, None, 10)
+            .unwrap()
+            .functions;
+        assert!(limited.iter().all(|f| f.body.is_empty()));
+        check("find_symbol_limited", limited);
+        check(
+            "get_file_summary",
+            storage.get_file_summary(path).unwrap().unwrap().functions,
+        );
     }
 
     #[test]
@@ -4523,13 +7515,18 @@ mod tests {
         assert_eq!(stats.total_files, 0);
 
         let file_id = storage.upsert_file(&make_file("/src/stats.py")).unwrap();
-        storage.insert_functions(&[
-            make_function(file_id, "f1"),
-            make_function(file_id, "f2"),
-        ]).unwrap();
-        storage.insert_calls(&[CallRecord {
-            id: None, file_id, caller: "f1".into(), callee: "f2".into(), line: 5,
-        }]).unwrap();
+        storage
+            .insert_functions(&[make_function(file_id, "f1"), make_function(file_id, "f2")])
+            .unwrap();
+        storage
+            .insert_calls(&[CallRecord {
+                id: None,
+                file_id,
+                caller: "f1".into(),
+                callee: "f2".into(),
+                line: 5,
+            }])
+            .unwrap();
 
         let stats = storage.get_stats().expect("get_stats после вставки");
         assert_eq!(stats.total_files, 1);
@@ -4555,6 +7552,62 @@ mod tests {
         storage.insert_calls(&calls).unwrap();
     }
 
+    /// Фильтр по пути файла-ИСТОЧНИКА вызова (issue #22): у одноимённых
+    /// методов (`Dispose`, `RunAsync`) вызовы разных файлов различаются только
+    /// путём, и без фильтра они слиты в один список.
+    #[test]
+    fn callers_and_callees_filter_by_source_path() {
+        let storage = Storage::open_in_memory().unwrap();
+        let a = storage.upsert_file(&make_file("/src/a.py")).unwrap();
+        let b = storage.upsert_file(&make_file("/src/nested/b.py")).unwrap();
+        seed_calls(&storage, a, &[("RunAsync", "Dispose")]);
+        seed_calls(&storage, b, &[("RunAsync", "Dispose")]);
+
+        // Без фильтра — оба ребра.
+        assert_eq!(storage.get_callers("Dispose", None).unwrap().len(), 2);
+        // Ровно один файл.
+        assert_eq!(
+            storage
+                .get_callers_filtered("Dispose", None, Some("/src/a.py"))
+                .unwrap()
+                .len(),
+            1
+        );
+        // Glob: `*` в SQLite GLOB матчит и `/`, поэтому вложенный файл
+        // находится по хвосту имени.
+        assert_eq!(
+            storage
+                .get_callers_filtered("Dispose", None, Some("*b.py"))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(storage
+            .get_callers_filtered("Dispose", None, Some("*нет*"))
+            .unwrap()
+            .is_empty());
+        // Зеркало — по вызывающему.
+        assert_eq!(
+            storage
+                .get_callees_filtered("RunAsync", None, Some("*a.py"))
+                .unwrap()
+                .len(),
+            1
+        );
+        // Язык и путь складываются: чужой язык отсекает всё.
+        assert!(storage
+            .get_callers_filtered("Dispose", Some("rust"), Some("*a.py"))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            storage
+                .get_callers_filtered("Dispose", Some("python"), Some("*a.py"))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
     #[test]
     fn find_call_path_direct_and_two_hops() {
         let storage = Storage::open_in_memory().unwrap();
@@ -4562,13 +7615,21 @@ mod tests {
         seed_calls(&storage, fid, &[("A", "B"), ("B", "C")]);
 
         // Прямое ребро A→B.
-        let direct = storage.find_call_path("A", "B", 3, None).unwrap().path.expect("путь A→B");
+        let direct = storage
+            .find_call_path("A", "B", 3, None)
+            .unwrap()
+            .path
+            .expect("путь A→B");
         assert_eq!(direct.len(), 1);
         assert_eq!(direct[0].caller, "A");
         assert_eq!(direct[0].callee, "B");
 
         // Два прыжка A→B→C.
-        let two = storage.find_call_path("A", "C", 3, None).unwrap().path.expect("путь A→C");
+        let two = storage
+            .find_call_path("A", "C", 3, None)
+            .unwrap()
+            .path
+            .expect("путь A→C");
         assert_eq!(two.len(), 2);
         assert_eq!(two[1].callee, "C");
     }
@@ -4584,7 +7645,10 @@ mod tests {
 
         let shallow = storage.find_call_path("A", "C", 1, None).unwrap();
         assert!(shallow.path.is_none());
-        assert!(shallow.depth_exhausted, "обход остановился на границе глубины");
+        assert!(
+            shallow.depth_exhausted,
+            "обход остановился на границе глубины"
+        );
         assert!(!shallow.nodes_capped);
 
         // Глубины хватило — путь найден, признака нехватки нет.
@@ -4595,7 +7659,10 @@ mod tests {
         // Достижимый подграф исчерпан целиком: цели нет и обход не обрывался.
         let absent = storage.find_call_path("A", "НетТакого", 5, None).unwrap();
         assert!(absent.path.is_none());
-        assert!(!absent.depth_exhausted, "все узлы развёрнуты в пределах глубины");
+        assert!(
+            !absent.depth_exhausted,
+            "все узлы развёрнуты в пределах глубины"
+        );
         assert!(!absent.nodes_capped);
     }
 
@@ -4603,15 +7670,31 @@ mod tests {
     fn find_call_path_none_and_respects_depth() {
         let storage = Storage::open_in_memory().unwrap();
         // Пустая база — пути нет.
-        assert!(storage.find_call_path("A", "B", 5, None).unwrap().path.is_none());
+        assert!(storage
+            .find_call_path("A", "B", 5, None)
+            .unwrap()
+            .path
+            .is_none());
 
         let fid = storage.upsert_file(&make_file("/g.py")).unwrap();
         seed_calls(&storage, fid, &[("A", "B"), ("B", "C"), ("C", "D")]);
 
         // A→D длиной 3: при max_depth=2 не должен найтись.
-        assert!(storage.find_call_path("A", "D", 2, None).unwrap().path.is_none());
+        assert!(storage
+            .find_call_path("A", "D", 2, None)
+            .unwrap()
+            .path
+            .is_none());
         // При max_depth=3 — путь из 3 рёбер.
-        assert_eq!(storage.find_call_path("A", "D", 3, None).unwrap().path.unwrap().len(), 3);
+        assert_eq!(
+            storage
+                .find_call_path("A", "D", 3, None)
+                .unwrap()
+                .path
+                .unwrap()
+                .len(),
+            3
+        );
     }
 
     #[test]
@@ -4627,11 +7710,19 @@ mod tests {
             "A вызывает B, путь A→A — найден и пуст"
         );
         // Вызываемый символ тоже считается известным
-        assert!(storage.find_call_path("B", "B", 5, None).unwrap().path.is_some());
+        assert!(storage
+            .find_call_path("B", "B", 5, None)
+            .unwrap()
+            .path
+            .is_some());
 
         // Выдуманного символа в репозитории нет — пути быть не может
         assert!(
-            storage.find_call_path("НетТакого", "НетТакого", 5, None).unwrap().path.is_none(),
+            storage
+                .find_call_path("НетТакого", "НетТакого", 5, None)
+                .unwrap()
+                .path
+                .is_none(),
             "find_path не должен подтверждать путь для несуществующего символа"
         );
     }
@@ -4642,23 +7733,162 @@ mod tests {
         let py = storage.upsert_file(&make_file("/a.py")).unwrap();
         seed_calls(&storage, py, &[("A", "B")]);
 
-        assert!(storage.find_call_path("A", "A", 5, Some("python")).unwrap().path.is_some());
+        assert!(storage
+            .find_call_path("A", "A", 5, Some("python"))
+            .unwrap()
+            .path
+            .is_some());
         // Того же символа в rust-файлах нет — путь к самому себе не подтверждаем
-        assert!(storage.find_call_path("A", "A", 5, Some("rust")).unwrap().path.is_none());
+        assert!(storage
+            .find_call_path("A", "A", 5, Some("rust"))
+            .unwrap()
+            .path
+            .is_none());
     }
 
     #[test]
     fn find_call_path_language_filter() {
         let storage = Storage::open_in_memory().unwrap();
         let py = storage.upsert_file(&make_file("/a.py")).unwrap();
-        let rs = storage.upsert_file(&make_file_full("/a.rs", "rust", 10)).unwrap();
+        let rs = storage
+            .upsert_file(&make_file_full("/a.rs", "rust", 10))
+            .unwrap();
         seed_calls(&storage, py, &[("A", "B")]);
         seed_calls(&storage, rs, &[("X", "Y")]);
 
         // Python-ребро A→B отфильтровано при language=rust.
-        assert!(storage.find_call_path("A", "B", 3, Some("rust")).unwrap().path.is_none());
-        assert!(storage.find_call_path("A", "B", 3, Some("python")).unwrap().path.is_some());
-        assert!(storage.find_call_path("X", "Y", 3, Some("rust")).unwrap().path.is_some());
+        assert!(storage
+            .find_call_path("A", "B", 3, Some("rust"))
+            .unwrap()
+            .path
+            .is_none());
+        assert!(storage
+            .find_call_path("A", "B", 3, Some("python"))
+            .unwrap()
+            .path
+            .is_some());
+        assert!(storage
+            .find_call_path("X", "Y", 3, Some("rust"))
+            .unwrap()
+            .path
+            .is_some());
+    }
+
+    #[test]
+    fn find_call_path_with_follows_bound_call() {
+        // Вызов `Объект.Б` из `А` граф привязал к процедуре `Б` в другом файле:
+        // без привязки BFS по точному имени такого пути не видит.
+        let storage = Storage::open_in_memory().unwrap();
+        let fa = storage.upsert_file(&make_file("/a.bsl")).unwrap();
+        let fb = storage.upsert_file(&make_file("/b.bsl")).unwrap();
+        seed_calls(&storage, fa, &[("А", "Объект.Б")]);
+        seed_calls(&storage, fb, &[("Б", "В")]);
+        let bind = |_: i64, caller: &str, callee: &str| {
+            (caller == "А" && callee == "Объект.Б").then(|| "Б".to_string())
+        };
+
+        // `Объект.Б` ≠ `Б` — без привязки пути нет.
+        assert!(storage
+            .find_call_path("А", "Б", 3, None)
+            .unwrap()
+            .path
+            .is_none());
+
+        let one = storage
+            .find_call_path_with("А", "Б", 3, None, &bind)
+            .unwrap()
+            .path
+            .expect("путь А→Б по привязке");
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].caller, "А");
+        assert_eq!(one[0].callee, "Объект.Б", "в ответе — вызов как записан");
+
+        // Дальше от привязанного `Б` обход идёт обычным ребром.
+        let two = storage
+            .find_call_path_with("А", "В", 3, None, &bind)
+            .unwrap()
+            .path
+            .expect("путь А→В через привязанного Б");
+        assert_eq!(two.len(), 2);
+        assert_eq!(two[1].caller, "Б");
+        assert_eq!(two[1].callee, "В");
+    }
+
+    #[test]
+    fn call_tree_walk_up_adds_extra_callers() {
+        // Вверх по дереву: к точному `calls.callee = "Б"` добавляются вызовы с
+        // приёмником (`А → Объект.Б`), которые отдаёт extra_callers.
+        let storage = Storage::open_in_memory().unwrap();
+        let fid = storage.upsert_file(&make_file("/t.py")).unwrap();
+        seed_calls(&storage, fid, &[("Г", "Б")]);
+        let extra = |name: &str| -> Vec<CallRecord> {
+            if name == "Б" {
+                // `id` заведомо не совпадает с rowid вставленных вызовов,
+                // иначе запись отсеялась бы как дубль.
+                vec![CallRecord {
+                    id: Some(999),
+                    file_id: fid,
+                    caller: "А".into(),
+                    callee: "Объект.Б".into(),
+                    line: 9,
+                }]
+            } else {
+                Vec::new()
+            }
+        };
+
+        let (edges, trunc) = storage
+            .call_tree_walk("Б", false, 1, 100, &extra, &|_, _, _| None)
+            .unwrap();
+        assert!(!trunc);
+        assert_eq!(edges.len(), 2, "точный вызыватель + вызов с квалификатором");
+        assert!(edges
+            .iter()
+            .any(|e| e.caller == "А" && e.callee == "Б" && e.depth == 1));
+        assert!(edges
+            .iter()
+            .any(|e| e.caller == "Г" && e.callee == "Б" && e.depth == 1));
+        assert!(
+            edges.iter().all(|e| e.callee == "Б"),
+            "узлы дерева — имена процедур"
+        );
+    }
+
+    #[test]
+    fn call_tree_walk_down_uses_bound_name() {
+        // Вниз вызов с приёмником разворачивается процедурой, к которой его
+        // привязал bind; без привязки узел остаётся записью как есть.
+        let storage = Storage::open_in_memory().unwrap();
+        let fa = storage.upsert_file(&make_file("/a.bsl")).unwrap();
+        let fb = storage.upsert_file(&make_file("/b.bsl")).unwrap();
+        seed_calls(&storage, fa, &[("А", "Объект.Б")]);
+        seed_calls(&storage, fb, &[("Б", "В")]);
+        let bind = |_: i64, caller: &str, callee: &str| {
+            (caller == "А" && callee == "Объект.Б").then(|| "Б".to_string())
+        };
+        let no_extra = |_: &str| -> Vec<CallRecord> { Vec::new() };
+
+        let (edges, _) = storage
+            .call_tree_walk("А", true, 2, 100, &no_extra, &bind)
+            .unwrap();
+        assert_eq!(edges.len(), 2);
+        assert!(edges
+            .iter()
+            .any(|e| e.caller == "А" && e.callee == "Б" && e.depth == 1));
+        assert!(edges
+            .iter()
+            .any(|e| e.caller == "Б" && e.callee == "В" && e.depth == 2));
+
+        let (raw, _) = storage
+            .call_tree_walk("А", true, 2, 100, &no_extra, &|_, _, _| None)
+            .unwrap();
+        assert_eq!(
+            raw.len(),
+            1,
+            "без привязки вызов с приёмником не разворачивается"
+        );
+        assert_eq!(raw[0].caller, "А");
+        assert_eq!(raw[0].callee, "Объект.Б");
     }
 
     #[test]
@@ -4671,9 +7901,15 @@ mod tests {
         let (edges, trunc) = storage.get_call_tree("A", true, 3, 100, None).unwrap();
         assert!(!trunc);
         assert_eq!(edges.len(), 3);
-        let ab = edges.iter().find(|e| e.caller == "A" && e.callee == "B").unwrap();
+        let ab = edges
+            .iter()
+            .find(|e| e.caller == "A" && e.callee == "B")
+            .unwrap();
         assert_eq!(ab.depth, 1);
-        let bd = edges.iter().find(|e| e.caller == "B" && e.callee == "D").unwrap();
+        let bd = edges
+            .iter()
+            .find(|e| e.caller == "B" && e.callee == "D")
+            .unwrap();
         assert_eq!(bd.depth, 2);
     }
 
@@ -4685,17 +7921,30 @@ mod tests {
         seed_calls(&storage, fid, &[("A", "B"), ("B", "D")]);
 
         let (edges, _) = storage.get_call_tree("D", false, 3, 100, None).unwrap();
-        assert!(edges.iter().any(|e| e.caller == "B" && e.callee == "D" && e.depth == 1));
-        assert!(edges.iter().any(|e| e.caller == "A" && e.callee == "B" && e.depth == 2));
+        assert!(edges
+            .iter()
+            .any(|e| e.caller == "B" && e.callee == "D" && e.depth == 1));
+        assert!(edges
+            .iter()
+            .any(|e| e.caller == "A" && e.callee == "B" && e.depth == 2));
     }
 
     #[test]
     fn get_call_tree_truncates_at_max_nodes() {
         let storage = Storage::open_in_memory().unwrap();
         let fid = storage.upsert_file(&make_file("/t.py")).unwrap();
-        let edges_in: Vec<(&str, &str)> =
-            vec![("A", "B0"), ("A", "B1"), ("A", "B2"), ("A", "B3"), ("A", "B4"),
-                 ("A", "B5"), ("A", "B6"), ("A", "B7"), ("A", "B8"), ("A", "B9")];
+        let edges_in: Vec<(&str, &str)> = vec![
+            ("A", "B0"),
+            ("A", "B1"),
+            ("A", "B2"),
+            ("A", "B3"),
+            ("A", "B4"),
+            ("A", "B5"),
+            ("A", "B6"),
+            ("A", "B7"),
+            ("A", "B8"),
+            ("A", "B9"),
+        ];
         seed_calls(&storage, fid, &edges_in);
 
         let (edges, trunc) = storage.get_call_tree("A", true, 2, 5, None).unwrap();
@@ -4723,20 +7972,30 @@ mod tests {
         let rs_id = storage.upsert_file(&rs_rec).unwrap();
 
         // Вставляем функции в оба файла
-        storage.insert_functions(&[make_function(py_id, "py_func")]).unwrap();
-        storage.insert_functions(&[make_function(rs_id, "rs_func")]).unwrap();
+        storage
+            .insert_functions(&[make_function(py_id, "py_func")])
+            .unwrap();
+        storage
+            .insert_functions(&[make_function(rs_id, "rs_func")])
+            .unwrap();
 
         // Без фильтра — обе функции
-        let all = storage.search_functions("func", 10, None).expect("поиск без фильтра");
+        let all = storage
+            .search_functions("func", 10, None)
+            .expect("поиск без фильтра");
         assert_eq!(all.len(), 2, "без фильтра должны найтись обе функции");
 
         // Только Python
-        let py_only = storage.search_functions("func", 10, Some("python")).expect("поиск python");
+        let py_only = storage
+            .search_functions("func", 10, Some("python"))
+            .expect("поиск python");
         assert_eq!(py_only.len(), 1, "с фильтром python — только одна функция");
         assert_eq!(py_only[0].name, "py_func");
 
         // Только Rust
-        let rs_only = storage.search_functions("func", 10, Some("rust")).expect("поиск rust");
+        let rs_only = storage
+            .search_functions("func", 10, Some("rust"))
+            .expect("поиск rust");
         assert_eq!(rs_only.len(), 1, "с фильтром rust — только одна функция");
         assert_eq!(rs_only[0].name, "rs_func");
     }
@@ -4764,9 +8023,14 @@ mod tests {
         storage.insert_functions(&[func]).unwrap();
 
         // Поиск с дефисом не должен вернуть ошибку FTS5
-        let results = storage.search_functions("tree-sitter-python", 10, None)
+        let results = storage
+            .search_functions("tree-sitter-python", 10, None)
             .expect("поиск с дефисом не должен падать");
-        assert_eq!(results.len(), 1, "должна найтись функция с дефисом в docstring");
+        assert_eq!(
+            results.len(),
+            1,
+            "должна найтись функция с дефисом в docstring"
+        );
     }
 
     #[test]
@@ -4774,7 +8038,10 @@ mod tests {
         // Один токен — префиксный терм.
         assert_eq!(build_fts_or_query("один"), "\"один\"*");
         // Многословный — OR между префиксными термами.
-        assert_eq!(build_fts_or_query("цены продажи"), "\"цены\"* OR \"продажи\"*");
+        assert_eq!(
+            build_fts_or_query("цены продажи"),
+            "\"цены\"* OR \"продажи\"*"
+        );
         // Разделители (дефис, скобки) → отдельные токены, не ломают FTS.
         assert_eq!(build_fts_or_query("a-b c"), "\"a\"* OR \"b\"* OR \"c\"*");
         // Мусор без алфанумерики → откат на sanitize_fts_query (старое поведение).
@@ -4801,7 +8068,8 @@ mod tests {
                 args: None,
                 return_type: None,
                 docstring: Some("Расчёт цены продажи для реализации товаров".to_string()),
-                body: "// цены продажи\nПроцедура РассчитатьЦенуПродажи() КонецПроцедуры".to_string(),
+                body: "// цены продажи\nПроцедура РассчитатьЦенуПродажи() КонецПроцедуры"
+                    .to_string(),
                 is_async: false,
                 node_hash: "mw1".to_string(),
                 ..Default::default()
@@ -4836,6 +8104,55 @@ mod tests {
         );
         // Релевантная функция всплывает первой (bm25 + совпадения по словам).
         assert_eq!(r[0].name, "РассчитатьЦенуПродажи");
+    }
+
+    /// Схлопывание WAL без ожидания: чужое открытое чтение не должно стоить
+    /// демону секунд простоя. Пока читатель держит снимок, перенос не
+    /// завершается — метод обязан вернуться быстро и сказать об этом busy=1.
+    #[test]
+    fn checkpoint_truncate_nowait_не_ждёт_читателя() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("index.db");
+        let storage = Storage::open_file(&db_path).unwrap();
+        storage.upsert_file(&make_file("/one.py")).unwrap();
+
+        // Второе соединение держит чтение до самого COMMIT.
+        let reader = rusqlite::Connection::open(&db_path).unwrap();
+        reader.execute_batch("BEGIN;").unwrap();
+        let seen: i64 = reader
+            .query_row("SELECT count(*) FROM files", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(seen, 1);
+
+        // Запись новее снимка читателя: в журнале гарантированно есть
+        // страницы, которые перенести нельзя.
+        storage.upsert_file(&make_file("/two.py")).unwrap();
+
+        let before: i64 = storage
+            .conn()
+            .query_row("PRAGMA busy_timeout;", [], |row| row.get(0))
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let (busy, _log, _done) = storage.checkpoint_truncate_nowait().unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "схлопывание ждало читателя {:?}",
+            started.elapsed()
+        );
+        assert_eq!(busy, 1, "чужое чтение должно быть видно как busy=1");
+
+        // Читатель отпустил базу — повтор проходит начисто.
+        reader.execute_batch("COMMIT;").unwrap();
+        let (busy2, _log2, _done2) = storage.checkpoint_truncate_nowait().unwrap();
+        assert_eq!(busy2, 0, "без читателей журнал схлопывается целиком");
+
+        // Прежнее ожидание занятой базы вернулось на место.
+        let after: i64 = storage
+            .conn()
+            .query_row("PRAGMA busy_timeout;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(after, before);
     }
 
     #[test]
@@ -4879,8 +8196,8 @@ mod tests {
             expected_bytes: 0,
         };
 
-        let storage = Storage::open_auto(&db_path, &config)
-            .expect("open_auto должен работать для новой БД");
+        let storage =
+            Storage::open_auto(&db_path, &config).expect("open_auto должен работать для новой БД");
 
         // Проверяем что БД работает — вставляем файл
         storage.upsert_file(&make_file("/hello.py")).unwrap();
@@ -4899,10 +8216,12 @@ mod tests {
             expected_bytes: 0,
         };
 
-        let storage = Storage::open_auto(&db_path, &config)
-            .expect("open_auto disk режим");
+        let storage = Storage::open_auto(&db_path, &config).expect("open_auto disk режим");
         storage.upsert_file(&make_file("/hello.rs")).unwrap();
-        assert!(db_path.exists(), "файл БД должен существовать в disk-режиме");
+        assert!(
+            db_path.exists(),
+            "файл БД должен существовать в disk-режиме"
+        );
     }
 
     #[test]
@@ -4925,7 +8244,10 @@ mod tests {
         };
         let storage = Storage::open_auto(&db_path, &config).unwrap();
         let found = storage.get_file_by_path("/existing.py").unwrap();
-        assert!(found.is_some(), "данные из файла должны быть доступны в in-memory БД");
+        assert!(
+            found.is_some(),
+            "данные из файла должны быть доступны в in-memory БД"
+        );
     }
 
     /// H-1: база от старого бинарника (без таблиц содержимого) при открытии в
@@ -4974,14 +8296,20 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(restored, 2, "миграции v4 и v5 должны примениться при открытии в память");
+        assert_eq!(
+            restored, 2,
+            "миграции v4 и v5 должны примениться при открытии в память"
+        );
 
         // Настройки соединения на этом пути тоже выставляются (H-1).
         let fk: i64 = storage
             .conn
             .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(fk, 1, "внешние ключи включены явно, а не по умолчанию сборки");
+        assert_eq!(
+            fk, 1,
+            "внешние ключи включены явно, а не по умолчанию сборки"
+        );
     }
 
     // ── Phase 1 (v0.7.0) тесты ─────────────────────────────────────────────
@@ -5049,10 +8377,7 @@ mod tests {
         // безразличен, поэтому сравниваем как множество.
         let mut two = expand_doublestar("**/a/**/b.rs");
         two.sort();
-        assert_eq!(
-            two,
-            vec!["*/a/*/b.rs", "*/a/b.rs", "a/*/b.rs", "a/b.rs"]
-        );
+        assert_eq!(two, vec!["*/a/*/b.rs", "*/a/b.rs", "a/*/b.rs", "a/b.rs"]);
     }
 
     /// M-6: полное раскрытие — сначала скобки, затем `**/`; файл в корне
@@ -5085,7 +8410,8 @@ mod tests {
     #[test]
     fn test_slice_with_caps_range() {
         let content = "a\nb\nc\nd\ne";
-        let (body, n, truncated) = slice_with_caps(content, Some(2), Some(4), 100, 1000, 10_000).unwrap();
+        let (body, n, truncated) =
+            slice_with_caps(content, Some(2), Some(4), 100, 1000, 10_000).unwrap();
         assert_eq!(n, 3);
         assert!(!truncated);
         assert_eq!(body, "b\nc\nd");
@@ -5093,7 +8419,10 @@ mod tests {
 
     #[test]
     fn test_slice_with_caps_soft_cap_lines() {
-        let content = (1..=10).map(|i| format!("line{}", i)).collect::<Vec<_>>().join("\n");
+        let content = (1..=10)
+            .map(|i| format!("line{}", i))
+            .collect::<Vec<_>>()
+            .join("\n");
         let (body, n, truncated) = slice_with_caps(&content, None, None, 3, 1000, 10_000).unwrap();
         assert_eq!(n, 3);
         assert!(truncated);
@@ -5129,23 +8458,36 @@ mod tests {
         // Многобайтные символы: обрезка идёт по границе символа, не по байту.
         let wide: String = "я".repeat(2000);
         let (body3, _, _) = slice_with_caps(&wide, None, None, 10_000, 1001, 100_000).unwrap();
-        assert!(body3.chars().all(|c| c == 'я'), "строка не разрезана посреди символа");
-        assert_eq!(body3.len(), 1000, "1001 байт не делится на символы по 2 байта");
+        assert!(
+            body3.chars().all(|c| c == 'я'),
+            "строка не разрезана посреди символа"
+        );
+        assert_eq!(
+            body3.len(),
+            1000,
+            "1001 байт не делится на символы по 2 байта"
+        );
     }
 
     #[test]
     fn test_stat_file_meta_existing_text() {
         let storage = Storage::open_in_memory().unwrap();
-        let id = storage.upsert_file(&make_file_full("/cfg.yaml", "yaml", 50)).unwrap();
+        let id = storage
+            .upsert_file(&make_file_full("/cfg.yaml", "yaml", 50))
+            .unwrap();
         // upsert_file пишет mtime/file_size из FileRecord; здесь дополнительно
         // фиксируем точные значения через update_file_metadata (те же).
-        storage.update_file_metadata("/cfg.yaml", 1714305600, 2500).unwrap();
+        storage
+            .update_file_metadata("/cfg.yaml", 1714305600, 2500)
+            .unwrap();
         // Помечаем как text-файл (есть запись в text_files).
-        storage.insert_text_file(&TextFileRecord {
-            id: None,
-            file_id: id,
-            content: "key: value\n".repeat(50),
-        }).unwrap();
+        storage
+            .insert_text_file(&TextFileRecord {
+                id: None,
+                file_id: id,
+                content: "key: value\n".repeat(50),
+            })
+            .unwrap();
 
         let r = storage.stat_file_meta("/cfg.yaml").unwrap();
         assert!(r.exists);
@@ -5164,14 +8506,24 @@ mod tests {
     fn test_upsert_file_persists_mtime_and_size() {
         let storage = Storage::open_in_memory().unwrap();
         // make_file_full: mtime=Some(1714305600), file_size=Some(50*50)
-        storage.upsert_file(&make_file_full("/new.bsl", "bsl", 50)).unwrap();
+        storage
+            .upsert_file(&make_file_full("/new.bsl", "bsl", 50))
+            .unwrap();
 
         let rec = storage
             .get_file_by_path("/new.bsl")
             .unwrap()
             .expect("файл должен быть в индексе");
-        assert_eq!(rec.mtime, Some(1714305600), "mtime должен записаться через upsert_file");
-        assert_eq!(rec.file_size, Some(2500), "file_size должен записаться через upsert_file");
+        assert_eq!(
+            rec.mtime,
+            Some(1714305600),
+            "mtime должен записаться через upsert_file"
+        );
+        assert_eq!(
+            rec.file_size,
+            Some(2500),
+            "file_size должен записаться через upsert_file"
+        );
 
         // Повторный upsert с None в mtime/file_size не должен затирать уже записанные
         // значения (COALESCE на пути ON CONFLICT DO UPDATE).
@@ -5181,15 +8533,25 @@ mod tests {
         storage.upsert_file(&updated).unwrap();
 
         let rec2 = storage.get_file_by_path("/new.bsl").unwrap().unwrap();
-        assert_eq!(rec2.mtime, Some(1714305600), "None не должен затирать существующий mtime");
-        assert_eq!(rec2.file_size, Some(2500), "None не должен затирать существующий file_size");
+        assert_eq!(
+            rec2.mtime,
+            Some(1714305600),
+            "None не должен затирать существующий mtime"
+        );
+        assert_eq!(
+            rec2.file_size,
+            Some(2500),
+            "None не должен затирать существующий file_size"
+        );
         assert_eq!(rec2.lines_total, 60, "прочие поля при этом обновляются");
     }
 
     #[test]
     fn test_stat_file_meta_existing_code() {
         let storage = Storage::open_in_memory().unwrap();
-        storage.upsert_file(&make_file_full("/lib.py", "python", 30)).unwrap();
+        storage
+            .upsert_file(&make_file_full("/lib.py", "python", 30))
+            .unwrap();
         // Без insert_text_file — это code-файл
         let r = storage.stat_file_meta("/lib.py").unwrap();
         assert!(r.exists);
@@ -5204,18 +8566,193 @@ mod tests {
         assert!(r.language.is_none());
     }
 
+    fn counted_file_storage(
+        expire: bool,
+    ) -> (Storage, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let storage = Storage::open_in_memory().unwrap();
+        for i in 0..4100 {
+            storage
+                .upsert_file(&make_file_full(&format!("/src/{i:05}.rs"), "rust", 1))
+                .unwrap();
+        }
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = count.clone();
+        storage
+            .conn
+            .create_scalar_function(
+                "unicode_nfc",
+                1,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                move |ctx| {
+                    let previous = counter.fetch_add(1, Ordering::SeqCst);
+                    if expire && previous == 0 {
+                        search_support::expire_search_deadline_for_test();
+                    }
+                    let path: String = ctx.get(0)?;
+                    Ok(path.nfc().collect::<String>())
+                },
+            )
+            .unwrap();
+        (storage, count)
+    }
+
+    #[test]
+    fn bounded_file_list_counts_candidates_and_stops_at_limit() {
+        use search_support::{SearchBudget, SearchStop};
+        use std::sync::atomic::Ordering;
+        let (storage, count) = counted_file_storage(false);
+        let result = storage
+            .list_files_filtered_budgeted(Some("*.rs"), None, None, 1, SearchBudget::multi_repo())
+            .unwrap();
+        assert_eq!(result.files.len(), 1);
+        assert_eq!(result.usage.files, 1);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(result.usage.stopped, Some(SearchStop::Matches));
+        assert!(!result.complete);
+        for pattern in ["*.missing", "*04099.rs"] {
+            count.store(0, Ordering::SeqCst);
+            let budget = SearchBudget::new(7, usize::MAX, usize::MAX, usize::MAX);
+            let result = storage
+                .list_files_filtered_budgeted(Some(pattern), None, None, 1, budget)
+                .unwrap();
+            assert!(result.files.is_empty());
+            assert_eq!(result.usage.files, 7);
+            assert_eq!(count.load(Ordering::SeqCst), 7);
+            assert_eq!(result.usage.stopped, Some(SearchStop::Files));
+            assert!(!result.complete);
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_file_list_deadline_limits_sqlite_steps() {
+        use search_support::{search_scope, SearchBudget, SearchStop};
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        let (storage, count) = counted_file_storage(true);
+        let (expired, _) = search_scope(SearchBudget::multi_repo(), Duration::ZERO, 10, async {
+            storage
+                .list_files_filtered_budgeted(
+                    Some("*.rs"),
+                    None,
+                    None,
+                    10,
+                    SearchBudget::multi_repo(),
+                )
+                .unwrap()
+        })
+        .await;
+        assert_eq!(expired.usage.files, 0);
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert_eq!(expired.usage.stopped, Some(SearchStop::Cancelled));
+        let (during, _) = search_scope(
+            SearchBudget::multi_repo(),
+            Duration::from_secs(30),
+            10,
+            async {
+                storage
+                    .list_files_filtered_budgeted(
+                        Some("*.rs"),
+                        None,
+                        None,
+                        10,
+                        SearchBudget::multi_repo(),
+                    )
+                    .unwrap()
+            },
+        )
+        .await;
+        assert_eq!(during.usage.files, 1);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(during.usage.stopped, Some(SearchStop::Cancelled));
+        assert!(!during.complete);
+    }
+
+    #[test]
+    fn bounded_file_list_uses_path_index_without_sorting() {
+        let storage = Storage::open_in_memory().unwrap();
+        let (sql, params) =
+            Storage::bounded_files_query(Some("*.rs"), Some("/src_"), Some("rust"), 7);
+        let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| &**p).collect();
+        let mut stmt = storage
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let plan = stmt
+            .query_map(refs.as_slice(), |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join("\n");
+        assert!(plan.contains("idx_files_path"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
+
+    #[test]
+    fn bounded_file_list_preserves_single_filter_semantics() {
+        use search_support::SearchBudget;
+        let storage = Storage::open_in_memory().unwrap();
+        for (path, lang) in [
+            ("/src_100%/cafe\u{301}.rs", "rust"),
+            ("/src_100%/other.toml", "text"),
+            ("/srcX100z/other.rs", "rust"),
+            ("/src_100%/other.py", "python"),
+        ] {
+            storage.upsert_file(&make_file_full(path, lang, 1)).unwrap();
+        }
+        for (pattern, prefix, language) in [
+            (Some("*.{rs,toml}"), Some("/src_100%/"), None),
+            (Some("*café.rs"), None, Some("rust")),
+            (None, Some("/src_100%/café"), Some("rust")),
+            (Some("*.missing"), None, None),
+            (None, None, None),
+        ] {
+            let single = storage
+                .list_files_filtered(pattern, prefix, language, 20)
+                .unwrap();
+            let bounded = storage
+                .list_files_filtered_budgeted(
+                    pattern,
+                    prefix,
+                    language,
+                    20,
+                    SearchBudget::multi_repo(),
+                )
+                .unwrap();
+            assert!(bounded.complete);
+            assert_eq!(bounded.usage.files, 4);
+            assert_eq!(
+                bounded.files.iter().map(|f| &f.path).collect::<Vec<_>>(),
+                single.iter().map(|f| &f.path).collect::<Vec<_>>(),
+            );
+        }
+    }
+
     #[test]
     fn test_list_files_pattern_glob() {
         let storage = Storage::open_in_memory().unwrap();
-        storage.upsert_file(&make_file_full("/src/auth/login.py", "python", 10)).unwrap();
-        storage.upsert_file(&make_file_full("/src/utils/helpers.py", "python", 20)).unwrap();
-        storage.upsert_file(&make_file_full("/docs/readme.md", "markdown", 30)).unwrap();
+        storage
+            .upsert_file(&make_file_full("/src/auth/login.py", "python", 10))
+            .unwrap();
+        storage
+            .upsert_file(&make_file_full("/src/utils/helpers.py", "python", 20))
+            .unwrap();
+        storage
+            .upsert_file(&make_file_full("/docs/readme.md", "markdown", 30))
+            .unwrap();
 
-        let py = storage.list_files_filtered(Some("**/*.py"), None, None, 100).unwrap();
+        let py = storage
+            .list_files_filtered(Some("**/*.py"), None, None, 100)
+            .unwrap();
         assert_eq!(py.len(), 2);
-        for f in &py { assert!(f.path.ends_with(".py")); }
+        for f in &py {
+            assert!(f.path.ends_with(".py"));
+        }
 
-        let auth = storage.list_files_filtered(Some("/src/auth/*"), None, None, 100).unwrap();
+        let auth = storage
+            .list_files_filtered(Some("/src/auth/*"), None, None, 100)
+            .unwrap();
         assert_eq!(auth.len(), 1);
         assert_eq!(auth[0].path, "/src/auth/login.py");
     }
@@ -5225,35 +8762,75 @@ mod tests {
     #[test]
     fn test_count_files_matches_list_filters() {
         let storage = Storage::open_in_memory().unwrap();
-        storage.upsert_file(&make_file_full("/src/auth/login.py", "python", 10)).unwrap();
-        storage.upsert_file(&make_file_full("/src/utils/helpers.py", "python", 20)).unwrap();
-        storage.upsert_file(&make_file_full("/src/utils/extra.py", "python", 20)).unwrap();
-        storage.upsert_file(&make_file_full("/docs/readme.md", "markdown", 30)).unwrap();
+        storage
+            .upsert_file(&make_file_full("/src/auth/login.py", "python", 10))
+            .unwrap();
+        storage
+            .upsert_file(&make_file_full("/src/utils/helpers.py", "python", 20))
+            .unwrap();
+        storage
+            .upsert_file(&make_file_full("/src/utils/extra.py", "python", 20))
+            .unwrap();
+        storage
+            .upsert_file(&make_file_full("/docs/readme.md", "markdown", 30))
+            .unwrap();
 
         // Потолок выборки урезает список, счётчик — нет.
-        let shown = storage.list_files_filtered(Some("**/*.py"), None, None, 2).unwrap();
+        let shown = storage
+            .list_files_filtered(Some("**/*.py"), None, None, 2)
+            .unwrap();
         assert_eq!(shown.len(), 2, "выборка упёрлась в потолок");
-        assert_eq!(storage.count_files_filtered(Some("**/*.py"), None, None).unwrap(), 3);
+        assert_eq!(
+            storage
+                .count_files_filtered(Some("**/*.py"), None, None)
+                .unwrap(),
+            3
+        );
 
         // Те же фильтры, что у выборки: префикс пути и язык.
-        assert_eq!(storage.count_files_filtered(None, Some("/src/"), None).unwrap(), 3);
-        assert_eq!(storage.count_files_filtered(None, None, Some("markdown")).unwrap(), 1);
+        assert_eq!(
+            storage
+                .count_files_filtered(None, Some("/src/"), None)
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            storage
+                .count_files_filtered(None, None, Some("markdown"))
+                .unwrap(),
+            1
+        );
 
         // Без фильтров — все файлы; ничего не подошло — ноль.
         assert_eq!(storage.count_files_filtered(None, None, None).unwrap(), 4);
-        assert_eq!(storage.count_files_filtered(Some("**/*.rs"), None, None).unwrap(), 0);
+        assert_eq!(
+            storage
+                .count_files_filtered(Some("**/*.rs"), None, None)
+                .unwrap(),
+            0
+        );
     }
 
     #[test]
     fn test_list_files_path_prefix() {
         let storage = Storage::open_in_memory().unwrap();
-        storage.upsert_file(&make_file_full("/src/a.py", "python", 1)).unwrap();
-        storage.upsert_file(&make_file_full("/src/b.py", "python", 1)).unwrap();
-        storage.upsert_file(&make_file_full("/test/c.py", "python", 1)).unwrap();
+        storage
+            .upsert_file(&make_file_full("/src/a.py", "python", 1))
+            .unwrap();
+        storage
+            .upsert_file(&make_file_full("/src/b.py", "python", 1))
+            .unwrap();
+        storage
+            .upsert_file(&make_file_full("/test/c.py", "python", 1))
+            .unwrap();
 
-        let r = storage.list_files_filtered(None, Some("/src/"), None, 100).unwrap();
+        let r = storage
+            .list_files_filtered(None, Some("/src/"), None, 100)
+            .unwrap();
         assert_eq!(r.len(), 2);
-        for f in &r { assert!(f.path.starts_with("/src/")); }
+        for f in &r {
+            assert!(f.path.starts_with("/src/"));
+        }
     }
 
     /// H-5: префикс с подчёркиванием. Спецсимволы LIKE экранируются обратным
@@ -5262,32 +8839,56 @@ mod tests {
     #[test]
     fn test_list_files_path_prefix_with_underscore() {
         let storage = Storage::open_in_memory().unwrap();
-        storage.upsert_file(&make_file_full("/src/daemon_core/worker.rs", "rust", 1)).unwrap();
-        storage.upsert_file(&make_file_full("/src/daemon_core/runner.rs", "rust", 1)).unwrap();
-        storage.upsert_file(&make_file_full("/src/storage/mod.rs", "rust", 1)).unwrap();
+        storage
+            .upsert_file(&make_file_full("/src/daemon_core/worker.rs", "rust", 1))
+            .unwrap();
+        storage
+            .upsert_file(&make_file_full("/src/daemon_core/runner.rs", "rust", 1))
+            .unwrap();
+        storage
+            .upsert_file(&make_file_full("/src/storage/mod.rs", "rust", 1))
+            .unwrap();
 
-        let r = storage.list_files_filtered(None, Some("/src/daemon_core/"), None, 100).unwrap();
+        let r = storage
+            .list_files_filtered(None, Some("/src/daemon_core/"), None, 100)
+            .unwrap();
         assert_eq!(r.len(), 2, "путь с подчёркиванием обязан находиться");
 
         // Подчёркивание — не «любой символ»: соседний каталог не подхватывается.
-        storage.upsert_file(&make_file_full("/src/daemonXcore/other.rs", "rust", 1)).unwrap();
-        let r2 = storage.list_files_filtered(None, Some("/src/daemon_core/"), None, 100).unwrap();
+        storage
+            .upsert_file(&make_file_full("/src/daemonXcore/other.rs", "rust", 1))
+            .unwrap();
+        let r2 = storage
+            .list_files_filtered(None, Some("/src/daemon_core/"), None, 100)
+            .unwrap();
         assert_eq!(r2.len(), 2, "подчёркивание не должно работать как шаблон");
 
         // Процент в имени каталога — тот же класс.
-        storage.upsert_file(&make_file_full("/src/100%done/x.rs", "rust", 1)).unwrap();
-        let r3 = storage.list_files_filtered(None, Some("/src/100%done/"), None, 100).unwrap();
+        storage
+            .upsert_file(&make_file_full("/src/100%done/x.rs", "rust", 1))
+            .unwrap();
+        let r3 = storage
+            .list_files_filtered(None, Some("/src/100%done/"), None, 100)
+            .unwrap();
         assert_eq!(r3.len(), 1, "путь с процентом обязан находиться");
     }
 
     #[test]
     fn test_list_files_language_filter() {
         let storage = Storage::open_in_memory().unwrap();
-        storage.upsert_file(&make_file_full("/a.py", "python", 1)).unwrap();
-        storage.upsert_file(&make_file_full("/b.rs", "rust", 1)).unwrap();
-        storage.upsert_file(&make_file_full("/c.py", "python", 1)).unwrap();
+        storage
+            .upsert_file(&make_file_full("/a.py", "python", 1))
+            .unwrap();
+        storage
+            .upsert_file(&make_file_full("/b.rs", "rust", 1))
+            .unwrap();
+        storage
+            .upsert_file(&make_file_full("/c.py", "python", 1))
+            .unwrap();
 
-        let r = storage.list_files_filtered(None, None, Some("rust"), 100).unwrap();
+        let r = storage
+            .list_files_filtered(None, None, Some("rust"), 100)
+            .unwrap();
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].language, "rust");
     }
@@ -5295,13 +8896,23 @@ mod tests {
     #[test]
     fn test_read_file_text_full() {
         let storage = Storage::open_in_memory().unwrap();
-        let id = storage.upsert_file(&make_file_full("/r.txt", "text", 3)).unwrap();
-        storage.insert_text_file(&TextFileRecord {
-            id: None,
-            file_id: id,
-            content: "alpha\nbeta\ngamma".to_string(),
-        }).unwrap();
-        let r = storage.read_file_text("/r.txt", None, None, 100, 10_000, 100_000, None).unwrap().unwrap();
+        let id = storage
+            .upsert_file(&make_file_full("/r.txt", "text", 3))
+            .unwrap();
+        storage
+            .insert_text_file(&TextFileRecord {
+                id: None,
+                file_id: id,
+                content: "alpha\nbeta\ngamma".to_string(),
+            })
+            .unwrap();
+        let r = storage
+            .read_file_text(
+                "/r.txt",
+                ReadFileOptions::new(None, None, 100, 10_000, 100_000, None),
+            )
+            .unwrap()
+            .unwrap();
         assert_eq!(r.category, "text");
         assert_eq!(r.lines_returned, 3);
         assert_eq!(r.lines_total, 3);
@@ -5312,14 +8923,23 @@ mod tests {
     #[test]
     fn test_read_file_text_range() {
         let storage = Storage::open_in_memory().unwrap();
-        let id = storage.upsert_file(&make_file_full("/r.txt", "text", 5)).unwrap();
-        storage.insert_text_file(&TextFileRecord {
-            id: None,
-            file_id: id,
-            content: "1\n2\n3\n4\n5".to_string(),
-        }).unwrap();
-        let r = storage.read_file_text("/r.txt", Some(2), Some(4), 100, 10_000, 100_000, None)
-            .unwrap().unwrap();
+        let id = storage
+            .upsert_file(&make_file_full("/r.txt", "text", 5))
+            .unwrap();
+        storage
+            .insert_text_file(&TextFileRecord {
+                id: None,
+                file_id: id,
+                content: "1\n2\n3\n4\n5".to_string(),
+            })
+            .unwrap();
+        let r = storage
+            .read_file_text(
+                "/r.txt",
+                ReadFileOptions::new(Some(2), Some(4), 100, 10_000, 100_000, None),
+            )
+            .unwrap()
+            .unwrap();
         assert_eq!(r.lines_returned, 3);
         assert_eq!(r.content, "2\n3\n4");
     }
@@ -5327,9 +8947,17 @@ mod tests {
     #[test]
     fn test_read_file_text_code_returns_empty_category_code() {
         let storage = Storage::open_in_memory().unwrap();
-        storage.upsert_file(&make_file_full("/lib.py", "python", 10)).unwrap();
+        storage
+            .upsert_file(&make_file_full("/lib.py", "python", 10))
+            .unwrap();
         // text_files не заполнен — это code-файл
-        let r = storage.read_file_text("/lib.py", None, None, 100, 10_000, 100_000, None).unwrap().unwrap();
+        let r = storage
+            .read_file_text(
+                "/lib.py",
+                ReadFileOptions::new(None, None, 100, 10_000, 100_000, None),
+            )
+            .unwrap()
+            .unwrap();
         assert_eq!(r.category, "code");
         assert!(r.content.is_empty());
     }
@@ -5337,20 +8965,31 @@ mod tests {
     #[test]
     fn test_read_file_text_missing() {
         let storage = Storage::open_in_memory().unwrap();
-        let r = storage.read_file_text("/nope", None, None, 100, 10_000, 100_000, None).unwrap();
+        let r = storage
+            .read_file_text(
+                "/nope",
+                ReadFileOptions::new(None, None, 100, 10_000, 100_000, None),
+            )
+            .unwrap();
         assert!(r.is_none());
     }
 
     #[test]
     fn test_grep_text_basic_match() {
         let storage = Storage::open_in_memory().unwrap();
-        let id = storage.upsert_file(&make_file_full("/cfg.yaml", "yaml", 5)).unwrap();
-        storage.insert_text_file(&TextFileRecord {
-            id: None,
-            file_id: id,
-            content: "host: 10.0.0.1\nport: 8080\nname: example\n".to_string(),
-        }).unwrap();
-        let (m, truncated, _) = storage.grep_text_filtered(r"port:\s*\d+", None, None, 100, 0, 1_000_000).unwrap();
+        let id = storage
+            .upsert_file(&make_file_full("/cfg.yaml", "yaml", 5))
+            .unwrap();
+        storage
+            .insert_text_file(&TextFileRecord {
+                id: None,
+                file_id: id,
+                content: "host: 10.0.0.1\nport: 8080\nname: example\n".to_string(),
+            })
+            .unwrap();
+        let (m, truncated, _) = storage
+            .grep_text_filtered(r"port:\s*\d+", None, None, 100, 0, 1_000_000)
+            .unwrap();
         assert!(!truncated);
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].path, "/cfg.yaml");
@@ -5365,23 +9004,35 @@ mod tests {
     #[test]
     fn test_grep_text_line_anchor_matches_inner_line() {
         let storage = Storage::open_in_memory().unwrap();
-        let id = storage.upsert_file(&make_file_full("/cfg.yaml", "yaml", 3)).unwrap();
-        storage.insert_text_file(&TextFileRecord {
-            id: None,
-            file_id: id,
-            content: "host: 10.0.0.1\nport: 8080\nname: example\n".to_string(),
-        }).unwrap();
+        let id = storage
+            .upsert_file(&make_file_full("/cfg.yaml", "yaml", 3))
+            .unwrap();
+        storage
+            .insert_text_file(&TextFileRecord {
+                id: None,
+                file_id: id,
+                content: "host: 10.0.0.1\nport: 8080\nname: example\n".to_string(),
+            })
+            .unwrap();
 
         let (m, _, _) = storage
             .grep_text_filtered(r"^port:", None, None, 100, 0, 1_000_000)
             .unwrap();
-        assert_eq!(m.len(), 1, "^ должен совпадать с началом строки, а не файла");
+        assert_eq!(
+            m.len(),
+            1,
+            "^ должен совпадать с началом строки, а не файла"
+        );
         assert_eq!(m[0].line, 2);
 
         let (m_end, _, _) = storage
             .grep_text_filtered(r"8080$", None, None, 100, 0, 1_000_000)
             .unwrap();
-        assert_eq!(m_end.len(), 1, "$ должен совпадать с концом строки, а не файла");
+        assert_eq!(
+            m_end.len(),
+            1,
+            "$ должен совпадать с концом строки, а не файла"
+        );
         assert_eq!(m_end[0].line, 2);
     }
 
@@ -5391,10 +9042,18 @@ mod tests {
     #[test]
     fn test_grep_code_counts_unreadable_files() {
         let storage = Storage::open_in_memory().unwrap();
-        let good = storage.upsert_file(&make_file_full("/good.py", "python", 2)).unwrap();
-        storage.upsert_file_content(good, "def bar():\n    return 1\n", 4096).unwrap();
-        let bad = storage.upsert_file(&make_file_full("/bad.py", "python", 2)).unwrap();
-        storage.upsert_file_content(bad, "def bar():\n    return 2\n", 4096).unwrap();
+        let good = storage
+            .upsert_file(&make_file_full("/good.py", "python", 2))
+            .unwrap();
+        storage
+            .upsert_file_content(good, "def bar():\n    return 1\n", 4096)
+            .unwrap();
+        let bad = storage
+            .upsert_file(&make_file_full("/bad.py", "python", 2))
+            .unwrap();
+        storage
+            .upsert_file_content(bad, "def bar():\n    return 2\n", 4096)
+            .unwrap();
         // Портим содержимое второго файла: распаковка на нём не пройдёт.
         storage
             .conn()
@@ -5422,7 +9081,9 @@ mod tests {
     #[test]
     fn test_grep_code_line_anchor_matches_inner_line() {
         let storage = Storage::open_in_memory().unwrap();
-        let id = storage.upsert_file(&make_file_full("/a.py", "python", 4)).unwrap();
+        let id = storage
+            .upsert_file(&make_file_full("/a.py", "python", 4))
+            .unwrap();
         storage
             .upsert_file_content(id, "import os\n\ndef bar():\n    return 1\n", 4096)
             .unwrap();
@@ -5430,7 +9091,11 @@ mod tests {
         let (m, _, _) = storage
             .grep_code_filtered(r"^def bar", None, None, 100, 0, 1_000_000)
             .unwrap();
-        assert_eq!(m.len(), 1, "^ должен совпадать с началом строки, а не файла");
+        assert_eq!(
+            m.len(),
+            1,
+            "^ должен совпадать с началом строки, а не файла"
+        );
         assert_eq!(m[0].line, 3);
     }
 
@@ -5441,9 +9106,15 @@ mod tests {
     #[test]
     fn test_grep_code_end_anchor_on_crlf_file() {
         let storage = Storage::open_in_memory().unwrap();
-        let id = storage.upsert_file(&make_file_full("/crlf.rs", "rust", 4)).unwrap();
+        let id = storage
+            .upsert_file(&make_file_full("/crlf.rs", "rust", 4))
+            .unwrap();
         storage
-            .upsert_file_content(id, "use std::sync::Arc;\r\n\r\nfn bar() {\r\n    let x = 1;\r\n}\r\n", 4096)
+            .upsert_file_content(
+                id,
+                "use std::sync::Arc;\r\n\r\nfn bar() {\r\n    let x = 1;\r\n}\r\n",
+                4096,
+            )
             .unwrap();
 
         let (m, _, _) = storage
@@ -5460,13 +9131,74 @@ mod tests {
         assert_eq!(m2[0].line, 3);
     }
 
+    /// Метка порядка байтов в начале файла — не часть текста. Модули и XML
+    /// выгрузки 1С начинаются с U+FEFF; пока метка оставалась первым символом
+    /// первой строки, якорь `^` на этой строке не совпадал, а `read_file`
+    /// отдавал её в начале содержимого. Проверяются оба хранилища: код и текст.
+    #[test]
+    fn test_bom_is_not_part_of_grep_and_read_file_text() {
+        let storage = Storage::open_in_memory().unwrap();
+        let code_id = storage
+            .upsert_file(&make_file_full("/Module.bsl", "bsl", 3))
+            .unwrap();
+        storage
+            .upsert_file_content(
+                code_id,
+                "\u{feff}#Если Сервер Тогда\r\nПроцедура А()\r\nКонецПроцедуры\r\n",
+                4096,
+            )
+            .unwrap();
+        let text_id = storage
+            .upsert_file(&make_file_full("/Rights.xml", "xml", 2))
+            .unwrap();
+        storage
+            .insert_text_file(&TextFileRecord {
+                id: None,
+                file_id: text_id,
+                content: "\u{feff}<?xml version=\"1.0\"?>\n<Rights/>\n".to_string(),
+            })
+            .unwrap();
+
+        let (code, _, _) = storage
+            .grep_code_filtered(r"^#Если Сервер", None, None, 100, 1, 1_000_000)
+            .unwrap();
+        assert_eq!(code.len(), 1, "^ обязан совпадать на первой строке с BOM");
+        assert_eq!(code[0].line, 1);
+        assert_eq!(code[0].content, "#Если Сервер Тогда");
+        assert_eq!(code[0].context[0].content, "#Если Сервер Тогда");
+
+        let (text, _, _) = storage
+            .grep_text_filtered(r"^<\?xml", None, None, 100, 0, 1_000_000)
+            .unwrap();
+        assert_eq!(text.len(), 1, "^ обязан совпадать на первой строке с BOM");
+        assert_eq!(text[0].line, 1);
+        assert_eq!(text[0].content, "<?xml version=\"1.0\"?>");
+
+        let read = |path: &str| {
+            storage
+                .read_file_text(
+                    path,
+                    ReadFileOptions::new(None, None, 1000, 1_000_000, 10_000_000, None),
+                )
+                .unwrap()
+                .unwrap()
+                .content
+        };
+        assert!(read("/Module.bsl").starts_with("#Если Сервер Тогда"));
+        assert!(read("/Rights.xml").starts_with("<?xml"));
+    }
+
     /// M-10 для grep_body: тела отсеиваются SQL-условием `body REGEXP`, и оно
     /// тоже обязано понимать якоря построчно — иначе тело не дойдёт до обхода.
     #[test]
     fn test_grep_body_line_anchor_matches_inner_line() {
         let storage = Storage::open_in_memory().unwrap();
-        let file_id = storage.upsert_file(&make_file_full("/m.py", "python", 10)).unwrap();
-        storage.insert_functions(&[make_function(file_id, "foo")]).unwrap();
+        let file_id = storage
+            .upsert_file(&make_file_full("/m.py", "python", 10))
+            .unwrap();
+        storage
+            .insert_functions(&[make_function(file_id, "foo")])
+            .unwrap();
 
         // Тело make_function: "def foo(x, y):\n    return x + y"
         let m = storage
@@ -5481,7 +9213,9 @@ mod tests {
     #[test]
     fn test_grep_body_end_anchor_on_crlf_body() {
         let storage = Storage::open_in_memory().unwrap();
-        let file_id = storage.upsert_file(&make_file_full("/m.py", "python", 10)).unwrap();
+        let file_id = storage
+            .upsert_file(&make_file_full("/m.py", "python", 10))
+            .unwrap();
         let mut f = make_function(file_id, "foo");
         f.body = "def foo(x, y):\r\n    return x + y\r\n".to_string();
         storage.insert_functions(&[f]).unwrap();
@@ -5498,7 +9232,9 @@ mod tests {
     #[test]
     fn test_grep_body_pattern_ignores_cyrillic_case() {
         let storage = Storage::open_in_memory().unwrap();
-        let file_id = storage.upsert_file(&make_file_full("/m.bsl", "bsl", 10)).unwrap();
+        let file_id = storage
+            .upsert_file(&make_file_full("/m.bsl", "bsl", 10))
+            .unwrap();
         let mut f = make_function(file_id, "Проверка");
         f.body = "Процедура Проверка()\n    Если ЗначениеЗаполнено(Ссылка) Тогда\n    КонецЕсли;\nКонецПроцедуры".to_string();
         storage.insert_functions(&[f]).unwrap();
@@ -5520,13 +9256,23 @@ mod tests {
     #[test]
     fn test_grep_body_pattern_is_literal() {
         let storage = Storage::open_in_memory().unwrap();
-        let file_id = storage.upsert_file(&make_file_full("/m.bsl", "bsl", 10)).unwrap();
+        let file_id = storage
+            .upsert_file(&make_file_full("/m.bsl", "bsl", 10))
+            .unwrap();
         let mut f = make_function(file_id, "Расчёт");
-        f.body = "Процедура Расчёт()\n    Если Значение(Итого*2) Тогда\n    КонецЕсли;\nКонецПроцедуры".to_string();
+        f.body =
+            "Процедура Расчёт()\n    Если Значение(Итого*2) Тогда\n    КонецЕсли;\nКонецПроцедуры"
+                .to_string();
         storage.insert_functions(&[f]).unwrap();
 
-        let m = storage.grep_body(Some("Значение("), None, None, 100).unwrap();
-        assert_eq!(m.len(), 1, "незакрытая скобка в подстроке не должна ронять поиск");
+        let m = storage
+            .grep_body(Some("Значение("), None, None, 100)
+            .unwrap();
+        assert_eq!(
+            m.len(),
+            1,
+            "незакрытая скобка в подстроке не должна ронять поиск"
+        );
 
         let m = storage.grep_body(Some("Итого*2"), None, None, 100).unwrap();
         assert_eq!(m.len(), 1, "звёздочка в подстроке — обычный символ");
@@ -5535,13 +9281,19 @@ mod tests {
     #[test]
     fn test_grep_text_with_context() {
         let storage = Storage::open_in_memory().unwrap();
-        let id = storage.upsert_file(&make_file_full("/log.txt", "text", 5)).unwrap();
-        storage.insert_text_file(&TextFileRecord {
-            id: None,
-            file_id: id,
-            content: "a\nb\nFOUND\nd\ne".to_string(),
-        }).unwrap();
-        let (m, _truncated, _) = storage.grep_text_filtered(r"FOUND", None, None, 100, 1, 1_000_000).unwrap();
+        let id = storage
+            .upsert_file(&make_file_full("/log.txt", "text", 5))
+            .unwrap();
+        storage
+            .insert_text_file(&TextFileRecord {
+                id: None,
+                file_id: id,
+                content: "a\nb\nFOUND\nd\ne".to_string(),
+            })
+            .unwrap();
+        let (m, _truncated, _) = storage
+            .grep_text_filtered(r"FOUND", None, None, 100, 1, 1_000_000)
+            .unwrap();
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].context.len(), 3); // строки 2, 3, 4
         assert_eq!(m[0].context[0].line, 2);
@@ -5553,11 +9305,29 @@ mod tests {
     #[test]
     fn test_grep_text_path_glob_filters() {
         let storage = Storage::open_in_memory().unwrap();
-        let id1 = storage.upsert_file(&make_file_full("/a.yaml", "yaml", 1)).unwrap();
-        let id2 = storage.upsert_file(&make_file_full("/b.json", "json", 1)).unwrap();
-        storage.insert_text_file(&TextFileRecord { id: None, file_id: id1, content: "key: 42".into() }).unwrap();
-        storage.insert_text_file(&TextFileRecord { id: None, file_id: id2, content: "{\"key\": 42}".into() }).unwrap();
-        let (m, _truncated, _) = storage.grep_text_filtered(r"42", Some("*.yaml"), None, 100, 0, 1_000_000).unwrap();
+        let id1 = storage
+            .upsert_file(&make_file_full("/a.yaml", "yaml", 1))
+            .unwrap();
+        let id2 = storage
+            .upsert_file(&make_file_full("/b.json", "json", 1))
+            .unwrap();
+        storage
+            .insert_text_file(&TextFileRecord {
+                id: None,
+                file_id: id1,
+                content: "key: 42".into(),
+            })
+            .unwrap();
+        storage
+            .insert_text_file(&TextFileRecord {
+                id: None,
+                file_id: id2,
+                content: "{\"key\": 42}".into(),
+            })
+            .unwrap();
+        let (m, _truncated, _) = storage
+            .grep_text_filtered(r"42", Some("*.yaml"), None, 100, 0, 1_000_000)
+            .unwrap();
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].path, "/a.yaml");
     }
@@ -5565,14 +9335,20 @@ mod tests {
     #[test]
     fn test_grep_text_truncated_flag() {
         let storage = Storage::open_in_memory().unwrap();
-        let id = storage.upsert_file(&make_file_full("/many.txt", "text", 5)).unwrap();
-        storage.insert_text_file(&TextFileRecord {
-            id: None,
-            file_id: id,
-            content: "x\nx\nx\nx\nx".to_string(),
-        }).unwrap();
+        let id = storage
+            .upsert_file(&make_file_full("/many.txt", "text", 5))
+            .unwrap();
+        storage
+            .insert_text_file(&TextFileRecord {
+                id: None,
+                file_id: id,
+                content: "x\nx\nx\nx\nx".to_string(),
+            })
+            .unwrap();
         // limit=2 при 5 совпадениях → результат обрезан, truncated=true
-        let (m, truncated, _) = storage.grep_text_filtered(r"x", None, None, 2, 0, 1_000_000).unwrap();
+        let (m, truncated, _) = storage
+            .grep_text_filtered(r"x", None, None, 2, 0, 1_000_000)
+            .unwrap();
         assert_eq!(m.len(), 2);
         assert!(truncated);
     }
@@ -5580,26 +9356,41 @@ mod tests {
     #[test]
     fn test_grep_body_with_options_context() {
         let storage = Storage::open_in_memory().unwrap();
-        let file_id = storage.upsert_file(&make_file_full("/code.py", "python", 30)).unwrap();
+        let file_id = storage
+            .upsert_file(&make_file_full("/code.py", "python", 30))
+            .unwrap();
         let mut fr = make_function(file_id, "do_thing");
         fr.line_start = 10;
         fr.line_end = 14;
         fr.body = "def do_thing():\n    target = 1\n    other = 2\n    return target".to_string();
         storage.insert_functions(&[fr]).unwrap();
 
-        let (m, _truncated) = storage.grep_body_with_options(
-            Some("target"), None, None, None, 50, 1, 1_000_000,
-        ).unwrap();
+        let (m, _truncated) = storage
+            .grep_body_with_options(GrepBodyOptions {
+                pattern: Some("target"),
+                regex_pattern: None,
+                language: None,
+                path_glob: None,
+                limit: 50,
+                context_lines: 1,
+                max_total_bytes: 1_000_000,
+            })
+            .unwrap();
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].name, "do_thing");
         assert!(!m[0].match_lines.is_empty());
-        assert!(!m[0].context.is_empty(), "context_lines=1 должен дать контекст");
+        assert!(
+            !m[0].context.is_empty(),
+            "context_lines=1 должен дать контекст"
+        );
     }
 
     #[test]
     fn test_get_path_by_file_id() {
         let storage = Storage::open_in_memory().unwrap();
-        let id = storage.upsert_file(&make_file_full("/some/path.py", "python", 1)).unwrap();
+        let id = storage
+            .upsert_file(&make_file_full("/some/path.py", "python", 1))
+            .unwrap();
         let p = storage.get_path_by_file_id(id).unwrap();
         assert_eq!(p, Some("/some/path.py".to_string()));
         let none = storage.get_path_by_file_id(99999).unwrap();
@@ -5615,9 +9406,13 @@ mod tests {
     #[test]
     fn test_upsert_file_content_round_trip() {
         let storage = Storage::open_in_memory().unwrap();
-        let file_id = storage.upsert_file(&make_file_full("/src/app.py", "python", 5)).unwrap();
+        let file_id = storage
+            .upsert_file(&make_file_full("/src/app.py", "python", 5))
+            .unwrap();
 
-        storage.upsert_file_content(file_id, "hello world", 1024).unwrap();
+        storage
+            .upsert_file_content(file_id, "hello world", 1024)
+            .unwrap();
 
         let result = storage.read_file_content(file_id).unwrap();
         assert_eq!(
@@ -5635,11 +9430,15 @@ mod tests {
     #[test]
     fn test_upsert_file_content_oversize() {
         let storage = Storage::open_in_memory().unwrap();
-        let file_id = storage.upsert_file(&make_file_full("/big.py", "python", 1000)).unwrap();
+        let file_id = storage
+            .upsert_file(&make_file_full("/big.py", "python", 1000))
+            .unwrap();
 
         // 100 байт > 50 байт лимита → oversize
         let big_content: String = "x".repeat(100);
-        storage.upsert_file_content(file_id, &big_content, 50).unwrap();
+        storage
+            .upsert_file_content(file_id, &big_content, 50)
+            .unwrap();
 
         let result = storage.read_file_content(file_id).unwrap();
         assert_eq!(
@@ -5658,10 +9457,16 @@ mod tests {
     #[test]
     fn test_upsert_file_content_idempotent_replace() {
         let storage = Storage::open_in_memory().unwrap();
-        let file_id = storage.upsert_file(&make_file_full("/mod.py", "python", 10)).unwrap();
+        let file_id = storage
+            .upsert_file(&make_file_full("/mod.py", "python", 10))
+            .unwrap();
 
-        storage.upsert_file_content(file_id, "first content", 4096).unwrap();
-        storage.upsert_file_content(file_id, "second content", 4096).unwrap();
+        storage
+            .upsert_file_content(file_id, "first content", 4096)
+            .unwrap();
+        storage
+            .upsert_file_content(file_id, "second content", 4096)
+            .unwrap();
 
         let result = storage.read_file_content(file_id).unwrap();
         assert_eq!(
@@ -5676,7 +9481,9 @@ mod tests {
     #[test]
     fn test_read_file_content_missing_returns_none() {
         let storage = Storage::open_in_memory().unwrap();
-        let file_id = storage.upsert_file(&make_file_full("/norecord.py", "python", 5)).unwrap();
+        let file_id = storage
+            .upsert_file(&make_file_full("/norecord.py", "python", 5))
+            .unwrap();
 
         // Запись в files есть, но file_contents — нет
         let result = storage.read_file_content(file_id).unwrap();
@@ -5694,8 +9501,12 @@ mod tests {
     #[test]
     fn test_delete_file_content_removes_entry() {
         let storage = Storage::open_in_memory().unwrap();
-        let file_id = storage.upsert_file(&make_file_full("/del.py", "python", 3)).unwrap();
-        storage.upsert_file_content(file_id, "some code", 4096).unwrap();
+        let file_id = storage
+            .upsert_file(&make_file_full("/del.py", "python", 3))
+            .unwrap();
+        storage
+            .upsert_file_content(file_id, "some code", 4096)
+            .unwrap();
         assert!(storage.has_file_content(file_id).unwrap());
 
         storage.delete_file_content(file_id).unwrap();
@@ -5716,7 +9527,9 @@ mod tests {
     #[test]
     fn test_get_file_id_by_path_found_and_missing() {
         let storage = Storage::open_in_memory().unwrap();
-        let id = storage.upsert_file(&make_file_full("/exists.py", "python", 1)).unwrap();
+        let id = storage
+            .upsert_file(&make_file_full("/exists.py", "python", 1))
+            .unwrap();
 
         let found = storage.get_file_id_by_path("/exists.py").unwrap();
         assert_eq!(found, Some(id), "путь есть — должен вернуть правильный id");
@@ -5731,14 +9544,20 @@ mod tests {
     #[test]
     fn test_has_text_file_true_for_text_files() {
         let storage = Storage::open_in_memory().unwrap();
-        let text_id = storage.upsert_file(&make_file_full("/readme.md", "markdown", 10)).unwrap();
-        let code_id = storage.upsert_file(&make_file_full("/lib.rs", "rust", 20)).unwrap();
+        let text_id = storage
+            .upsert_file(&make_file_full("/readme.md", "markdown", 10))
+            .unwrap();
+        let code_id = storage
+            .upsert_file(&make_file_full("/lib.rs", "rust", 20))
+            .unwrap();
 
-        storage.insert_text_file(&TextFileRecord {
-            id: None,
-            file_id: text_id,
-            content: "# README\n".to_string(),
-        }).unwrap();
+        storage
+            .insert_text_file(&TextFileRecord {
+                id: None,
+                file_id: text_id,
+                content: "# README\n".to_string(),
+            })
+            .unwrap();
 
         assert!(
             storage.has_text_file(text_id).unwrap(),
@@ -5844,7 +9663,10 @@ mod tests {
         storage.upsert_file_content(file_id, source, 4096).unwrap();
 
         let r = storage
-            .read_file_text("/src/utils.py", None, None, 1000, 1_000_000, 10_000_000, None)
+            .read_file_text(
+                "/src/utils.py",
+                ReadFileOptions::new(None, None, 1000, 1_000_000, 10_000_000, None),
+            )
             .unwrap()
             .expect("файл должен существовать");
 
@@ -5863,7 +9685,9 @@ mod tests {
             .upsert_file(&make_file_full("/huge.bsl", "bsl", 500))
             .unwrap();
         // Устанавливаем file_size = 200 через update_file_metadata, чтобы hint мог показать размер
-        storage.update_file_metadata("/huge.bsl", 1714305600, 200).unwrap();
+        storage
+            .update_file_metadata("/huge.bsl", 1714305600, 200)
+            .unwrap();
 
         // content 100 байт > лимит 50
         let big: String = "a".repeat(100);
@@ -5871,7 +9695,10 @@ mod tests {
 
         // С явным size_limit_bytes — hint должен содержать оба числа
         let r = storage
-            .read_file_text("/huge.bsl", None, None, 1000, 1_000_000, 10_000_000, Some(50))
+            .read_file_text(
+                "/huge.bsl",
+                ReadFileOptions::new(None, None, 1000, 1_000_000, 10_000_000, Some(50)),
+            )
             .unwrap()
             .expect("файл должен существовать");
 
@@ -5886,7 +9713,10 @@ mod tests {
 
         // Без size_limit_bytes — hint всё равно Some (общая формулировка)
         let r2 = storage
-            .read_file_text("/huge.bsl", None, None, 1000, 1_000_000, 10_000_000, None)
+            .read_file_text(
+                "/huge.bsl",
+                ReadFileOptions::new(None, None, 1000, 1_000_000, 10_000_000, None),
+            )
             .unwrap()
             .expect("файл должен существовать");
         assert!(r2.oversize);
@@ -5905,7 +9735,10 @@ mod tests {
             .unwrap();
 
         let r = storage
-            .read_file_text("/old.py", None, None, 1000, 1_000_000, 10_000_000, None)
+            .read_file_text(
+                "/old.py",
+                ReadFileOptions::new(None, None, 1000, 1_000_000, 10_000_000, None),
+            )
             .unwrap()
             .expect("файл должен существовать");
 
@@ -5935,7 +9768,11 @@ mod tests {
         let r = storage.stat_file_meta("/heavy.rs").unwrap();
         assert!(r.exists);
         assert_eq!(r.category.as_deref(), Some("code"));
-        assert_eq!(r.oversize, Some(true), "oversize-запись → oversize=Some(true)");
+        assert_eq!(
+            r.oversize,
+            Some(true),
+            "oversize-запись → oversize=Some(true)"
+        );
     }
 
     /// stat_file для обычного code-файла (нормальная запись) → oversize=Some(false).
@@ -5945,12 +9782,18 @@ mod tests {
         let file_id = storage
             .upsert_file(&make_file_full("/small.rs", "rust", 10))
             .unwrap();
-        storage.upsert_file_content(file_id, "fn main() {}", 4096).unwrap();
+        storage
+            .upsert_file_content(file_id, "fn main() {}", 4096)
+            .unwrap();
 
         let r = storage.stat_file_meta("/small.rs").unwrap();
         assert!(r.exists);
         assert_eq!(r.category.as_deref(), Some("code"));
-        assert_eq!(r.oversize, Some(false), "нормальная запись → oversize=Some(false)");
+        assert_eq!(
+            r.oversize,
+            Some(false),
+            "нормальная запись → oversize=Some(false)"
+        );
     }
 
     /// stat_file для text-файла → category="text", oversize=None (поле не заполняется).
@@ -5960,11 +9803,13 @@ mod tests {
         let file_id = storage
             .upsert_file(&make_file_full("/config.yaml", "yaml", 20))
             .unwrap();
-        storage.insert_text_file(&TextFileRecord {
-            id: None,
-            file_id,
-            content: "key: value\n".to_string(),
-        }).unwrap();
+        storage
+            .insert_text_file(&TextFileRecord {
+                id: None,
+                file_id,
+                content: "key: value\n".to_string(),
+            })
+            .unwrap();
 
         let r = storage.stat_file_meta("/config.yaml").unwrap();
         assert!(r.exists);
@@ -6074,7 +9919,11 @@ mod tests {
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].line, 3, "MATCH на строке 3");
         // context_lines=1: строки 2, 3, 4
-        assert_eq!(m[0].context.len(), 3, "должно быть 3 строки контекста (до, матч, после)");
+        assert_eq!(
+            m[0].context.len(),
+            3,
+            "должно быть 3 строки контекста (до, матч, после)"
+        );
         let lines: Vec<usize> = m[0].context.iter().map(|c| c.line).collect();
         assert!(lines.contains(&2), "должна быть строка 2");
         assert!(lines.contains(&3), "должна быть строка 3");
@@ -6100,7 +9949,10 @@ mod tests {
             .grep_code_filtered("COMMON_PATTERN", None, None, 2, 0, 1_000_000)
             .unwrap();
         assert_eq!(m.len(), 2, "limit=2 должен вернуть ровно 2 результата");
-        assert!(truncated, "при достижении лимита truncated должен быть true");
+        assert!(
+            truncated,
+            "при достижении лимита truncated должен быть true"
+        );
     }
 
     // ── migrate_v4 идемпотентность ────────────────────────────────────────────
@@ -6110,27 +9962,28 @@ mod tests {
     #[test]
     fn test_migrate_v4_idempotent() {
         use crate::storage::schema;
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
-
-        // Создаём полную схему (включает migrate_v4 внутри)
-        schema::initialize(&conn).unwrap();
+        let storage = Storage::open_in_memory().unwrap();
+        let conn = storage.conn();
 
         // Повторный вызов не должен ломаться (CREATE TABLE IF NOT EXISTS)
-        schema::migrate_v4(&conn).unwrap();
+        schema::migrate_v4(conn).unwrap();
 
         // Убеждаемся что таблица рабочая после повторного вызова
         conn.execute(
             "INSERT INTO files (path, content_hash, language) VALUES ('/t.py', 'h', 'python')",
             [],
-        ).unwrap();
+        )
+        .unwrap();
         let file_id: i64 = conn
-            .query_row("SELECT id FROM files WHERE path = '/t.py'", [], |r| r.get(0))
+            .query_row("SELECT id FROM files WHERE path = '/t.py'", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         conn.execute(
             "INSERT INTO file_contents (file_id, content_blob, oversize) VALUES (?1, NULL, 1)",
             rusqlite::params![file_id],
-        ).unwrap();
+        )
+        .unwrap();
 
         let oversize: i64 = conn
             .query_row(
@@ -6139,7 +9992,173 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(oversize, 1, "после идемпотентных вызовов таблица должна работать");
+        assert_eq!(
+            oversize, 1,
+            "после идемпотентных вызовов таблица должна работать"
+        );
+    }
+
+    // ── Номер версии данных ──────────────────────────────────────────────────
+
+    /// Свежая база номера не содержит: он читается как 0, и база объявляется
+    /// собранной прежней версией.
+    #[test]
+    fn data_version_на_свежей_базе_ноль_и_устаревшая() {
+        let storage = Storage::open_in_memory().unwrap();
+        assert_eq!(storage.data_version(), 0, "номера в базе ещё нет");
+        let status = storage.data_version_status();
+        assert_eq!(status.built, 0);
+        assert_eq!(status.current, Storage::INDEX_DATA_VERSION);
+        assert!(status.stale, "база без номера собрана прежней версией");
+    }
+
+    /// Записанный номер читается обратно и снимает признак устаревания, а
+    /// повторная запись не плодит строк в `index_state`.
+    #[test]
+    fn data_version_пишется_обратно_и_без_дублей() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .set_data_version(Storage::INDEX_DATA_VERSION)
+            .unwrap();
+        assert_eq!(storage.data_version(), Storage::INDEX_DATA_VERSION);
+        assert!(!storage.data_version_status().stale);
+
+        storage
+            .set_data_version(Storage::INDEX_DATA_VERSION)
+            .unwrap();
+        let rows: i64 = storage
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM index_state WHERE key = ?1",
+                params![Storage::DATA_VERSION_KEY],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1, "повторная запись перезаписывает ту же строку");
+    }
+
+    /// Нечисловое значение в базе читается как «номер не проставлен».
+    #[test]
+    fn data_version_нечисловое_значение_читается_как_ноль() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .conn()
+            .execute(
+                "INSERT OR REPLACE INTO index_state (key, value) VALUES (?1, 'мусор')",
+                params![Storage::DATA_VERSION_KEY],
+            )
+            .unwrap();
+        assert_eq!(storage.data_version(), 0);
+    }
+
+    /// Флаг завершённости надстройки: отсутствие ключа — «завершена» (базы
+    /// прежних версий и репо без надстройки), записанный `0` — «строится»
+    /// (прогрессивная готовность закрывает extension-tools), `1` — снова готово.
+    #[test]
+    fn extras_build_complete_по_умолчанию_истина_и_переключается() {
+        let storage = Storage::open_in_memory().unwrap();
+        assert!(
+            storage.extras_build_complete(),
+            "без ключа слой считается завершённым"
+        );
+
+        storage.set_extras_build_complete(false).unwrap();
+        assert!(!storage.extras_build_complete(), "снятый флаг виден");
+
+        let rows: i64 = storage
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM index_state WHERE key = ?1",
+                params![Storage::EXTRAS_BUILD_COMPLETE_KEY],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1, "флаг не плодит строк");
+
+        storage.set_extras_build_complete(true).unwrap();
+        assert!(storage.extras_build_complete(), "флаг возвращается");
+    }
+
+    /// Накопитель массовой записи: строки больше порога уходят несколькими
+    /// многострочными INSERT, всё читается обратно целиком.
+    #[test]
+    fn write_accum_пишет_и_читает_многострочные_вставки() {
+        let storage = Storage::open_in_memory().unwrap();
+        let file_id = storage
+            .upsert_file(&FileRecord {
+                id: None,
+                path: "m.bsl".to_string(),
+                content_hash: "h".to_string(),
+                language: "bsl".to_string(),
+                lines_total: 1,
+                indexed_at: "now".to_string(),
+                mtime: None,
+                file_size: None,
+            })
+            .unwrap();
+
+        let mut accum = WriteAccum::default();
+        storage.begin_batch().unwrap();
+        for i in 0..600usize {
+            accum
+                .push_call(
+                    &storage,
+                    CallRecord {
+                        id: None,
+                        file_id,
+                        caller: format!("caller{}", i),
+                        callee: format!("callee{}", i),
+                        line: i,
+                    },
+                )
+                .unwrap();
+        }
+        for i in 0..160usize {
+            accum
+                .push_function(
+                    &storage,
+                    FunctionRecord {
+                        id: None,
+                        file_id,
+                        path: None,
+                        name: format!("fn{}", i),
+                        qualified_name: None,
+                        line_start: i,
+                        line_end: i,
+                        args: Some("()".to_string()),
+                        return_type: None,
+                        docstring: None,
+                        body: format!("body{}", i),
+                        is_async: i % 2 == 0,
+                        node_hash: "n".to_string(),
+                        override_type: None,
+                        override_target: None,
+                    },
+                )
+                .unwrap();
+        }
+        accum.flush(&storage).unwrap();
+        storage.commit_batch().unwrap();
+
+        let calls: i64 = storage
+            .conn()
+            .query_row("SELECT COUNT(*) FROM calls", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(calls, 600);
+        let funcs: i64 = storage
+            .conn()
+            .query_row("SELECT COUNT(*) FROM functions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(funcs, 160);
+        let async_flags: i64 = storage
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM functions WHERE is_async = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(async_flags, 80, "флаг is_async не потерялся");
     }
 
     /// Каталог для временных файлов SQLite проверяется записью: именно её делает
@@ -6147,8 +10166,14 @@ mod tests {
     #[test]
     fn временный_каталог_проверяется_записью() {
         let tmp = tempfile::TempDir::new().unwrap();
-        assert!(temp_dir_writable(tmp.path()), "обычный каталог обязан подойти");
+        assert!(
+            temp_dir_writable(tmp.path()),
+            "обычный каталог обязан подойти"
+        );
         let нет = tmp.path().join("нет-такого-каталога");
-        assert!(!temp_dir_writable(&нет), "несуществующий каталог не годится");
+        assert!(
+            !temp_dir_writable(&нет),
+            "несуществующий каталог не годится"
+        );
     }
 }

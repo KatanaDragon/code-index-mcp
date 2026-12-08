@@ -1,14 +1,13 @@
 //! Общие части слоя надстройки: состав разбираемых папок, разбор путей
 //! объектов, корни областей выгрузки, обслуживание статистики планировщика.
 
-use std::path::Path;
+use crate::xml::object_attributes::{
+    parse_object_belonging, parse_object_structure_file, ObjectStructure,
+};
 use anyhow::Result;
 use rusqlite::params;
+use std::path::Path;
 use walkdir::WalkDir;
-use crate::xml::object_attributes::{
-    parse_object_structure_file, ObjectStructure,
-};
-
 
 /// Папки выгрузки → singular meta_type. Объектные XML лежат прямо в этих
 /// папках (`Catalogs/<Имя>.xml`). Перечислены типы со ссылочными
@@ -57,7 +56,6 @@ pub(crate) const OBJECT_FOLDERS: &[(&str, &str)] = &[
 /// upsert-ветке перечня/синонима: она должна покрывать те же типы, что попадают
 /// в `metadata_objects` из Configuration.xml (все `KNOWN_META_TYPES`), а не
 /// только объекты со структурой. Полноту стережёт тест
-
 /// `all_object_folders_cover_known_meta_types`.
 pub(crate) const ALL_OBJECT_FOLDERS: &[(&str, &str)] = &[
     ("Subsystems", "Subsystem"),
@@ -105,7 +103,6 @@ pub(crate) const ALL_OBJECT_FOLDERS: &[(&str, &str)] = &[
     ("Sequences", "Sequence"),
     ("Bots", "Bot"),
     ("ExternalDataSources", "ExternalDataSource"),
-
 ];
 
 /// Repo-key для оффлайн-индексации (через `bsl-indexer index .`).
@@ -113,12 +110,37 @@ pub(crate) const ALL_OBJECT_FOLDERS: &[(&str, &str)] = &[
 /// связки нет на стороне индексер — пишем как «default».
 pub(crate) const REPO_DEFAULT: &str = "default";
 
-
+/// Find the actual on-disk spelling of a file or directory. Do not pick an
+/// arbitrary entry when a filesystem contains multiple canonical equivalents.
+pub(crate) fn equivalent_path(path: &Path) -> Option<std::path::PathBuf> {
+    use unicode_normalization::UnicodeNormalization;
+    if path.exists() {
+        return Some(path.to_path_buf());
+    }
+    let name = path.file_name()?.to_str()?;
+    let wanted: String = name.nfc().collect();
+    let mut found = None;
+    for entry in std::fs::read_dir(path.parent()?).ok()?.flatten() {
+        let entry_name = entry.file_name();
+        let Some(entry_name) = entry_name.to_str() else {
+            continue;
+        };
+        if entry_name.nfc().eq(wanted.chars()) {
+            if found.is_some() {
+                tracing::warn!("ambiguous Unicode-equivalent path: {}", path.display());
+                return None;
+            }
+            found = Some(entry.path());
+        }
+    }
+    found
+}
 
 /// По пути к корневому XML объекта определить `(meta_type, full_name)`.
 /// Возвращает `None`, если файл не лежит прямо в одной из `OBJECT_FOLDERS`
 /// (т.е. это не корневой XML объекта со ссылочными реквизитами/структурой).
 pub(crate) fn object_full_name_from_path(xml_path: &Path) -> Option<(&'static str, String)> {
+    use unicode_normalization::UnicodeNormalization;
     if xml_path.extension().and_then(|e| e.to_str()) != Some("xml") {
         return None;
     }
@@ -126,18 +148,21 @@ pub(crate) fn object_full_name_from_path(xml_path: &Path) -> Option<(&'static st
     let parent_name = xml_path.parent()?.file_name()?.to_str()?;
     for (folder, meta_type) in OBJECT_FOLDERS {
         if *folder == parent_name {
-            return Some((meta_type, format!("{}.{}", meta_type, stem)));
+            return Some((
+                meta_type,
+                format!("{}.{}", meta_type, stem.nfc().collect::<String>()),
+            ));
         }
     }
     None
 }
-
 
 /// Как [`object_full_name_from_path`], но для ВСЕХ типов верхнего уровня
 /// (`ALL_OBJECT_FOLDERS`), а не только объектов со ссылочной структурой.
 /// Используется upsert-веткой перечня/синонима, которая должна вести те же
 /// типы, что попадают в `metadata_objects` из Configuration.xml.
 pub(crate) fn object_full_name_any(xml_path: &Path) -> Option<(&'static str, String)> {
+    use unicode_normalization::UnicodeNormalization;
     if xml_path.extension().and_then(|e| e.to_str()) != Some("xml") {
         return None;
     }
@@ -145,12 +170,14 @@ pub(crate) fn object_full_name_any(xml_path: &Path) -> Option<(&'static str, Str
     let parent_name = xml_path.parent()?.file_name()?.to_str()?;
     for (folder, meta_type) in ALL_OBJECT_FOLDERS {
         if *folder == parent_name {
-            return Some((meta_type, format!("{}.{}", meta_type, stem)));
+            return Some((
+                meta_type,
+                format!("{}.{}", meta_type, stem.nfc().collect::<String>()),
+            ));
         }
     }
     None
 }
-
 
 /// Множественная папка выгрузки по singular meta_type (обратный поиск в
 /// `ALL_OBJECT_FOLDERS`): `Document` → `Documents`, `Report` → `Reports`.
@@ -164,14 +191,24 @@ pub(crate) fn plural_folder(meta_type: &str) -> Option<&'static str> {
         .map(|(folder, _mt)| *folder)
 }
 
+/// Обратное к [`plural_folder`]: singular meta_type по имени папки выгрузки,
+/// `CommonModules` → `CommonModule`. Имя папки приходит от пользователя
+/// инструмента, поэтому регистр латиницы не учитывается.
+pub(crate) fn meta_type_by_folder(folder: &str) -> Option<&'static str> {
+    ALL_OBJECT_FOLDERS
+        .iter()
+        .find(|(f, _mt)| f.eq_ignore_ascii_case(folder))
+        .map(|(_f, mt)| *mt)
+}
 
 /// Экранировать спецсимволы LIKE (`\`, `%`, `_`) для поиска по префиксу имени —
 /// в именах 1С встречается `_` (например `ent_ВводНачислений`), без экранирования
 /// он схлопнулся бы в «любой символ».
 pub(crate) fn like_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+    s.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }
-
 
 /// Заполняет `data_links.to_object_key = lower(to_object)` для строк с пустым
 /// ключом. SQLite `lower()` кириллицу не берёт — считаем в Rust. Идемпотентно и
@@ -195,7 +232,6 @@ pub(crate) fn backfill_data_link_keys(conn: &rusqlite::Connection) -> rusqlite::
     Ok(())
 }
 
-
 /// Заполняет `role_rights.object_name_key = lower(object_name)` для строк с
 /// пустым ключом (см. backfill_data_link_keys — та же мотивация по кириллице).
 pub(crate) fn backfill_role_right_keys(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
@@ -216,6 +252,73 @@ pub(crate) fn backfill_role_right_keys(conn: &rusqlite::Connection) -> rusqlite:
     Ok(())
 }
 
+/// Удалить сведения о правах одной роли или всей конфигурации в транзакции вызывающего.
+pub(crate) fn clear_role_rights(
+    conn: &rusqlite::Connection,
+    role: Option<&str>,
+) -> rusqlite::Result<()> {
+    for table in ["role_rights", "role_rights_flags", "role_rights_details"] {
+        if let Some(role) = role {
+            conn.execute(
+                &format!("DELETE FROM {table} WHERE repo = ?1 AND role_name = ?2"),
+                params![REPO_DEFAULT, role],
+            )?;
+        } else {
+            conn.execute(
+                &format!("DELETE FROM {table} WHERE repo = ?1"),
+                [REPO_DEFAULT],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Записать явные разрешения в прежнюю таблицу, а флаги, RLS и запреты — отдельно.
+pub(crate) fn insert_role_access(
+    conn: &rusqlite::Connection,
+    role: &str,
+    access: crate::xml::metadata_refs::RoleAccess,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "INSERT INTO role_rights_flags VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (repo, role_name) DO UPDATE SET
+           set_for_new_objects = max(role_rights_flags.set_for_new_objects, excluded.set_for_new_objects),
+           set_for_attributes_by_default = max(role_rights_flags.set_for_attributes_by_default, excluded.set_for_attributes_by_default),
+           independent_rights_of_child_objects = max(role_rights_flags.independent_rights_of_child_objects, excluded.independent_rights_of_child_objects)",
+        params![REPO_DEFAULT, role, access.set_for_new_objects,
+            access.set_for_attributes_by_default, access.independent_rights_of_child_objects],
+    )?;
+    let mut granted = conn.prepare_cached(
+        "INSERT OR IGNORE INTO role_rights (repo, role_name, object_name, right_name) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    let mut detail = conn.prepare_cached(
+        "INSERT OR IGNORE INTO role_rights_details
+         (repo, role_name, object_name, right_name, granted, object_name_key)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    let mut count = 0;
+    for right in access.rights {
+        if right.granted {
+            count += granted.execute(params![
+                REPO_DEFAULT,
+                role,
+                right.object_name,
+                right.right_name
+            ])?;
+        }
+        if right.restricted || !right.granted {
+            detail.execute(params![
+                REPO_DEFAULT,
+                role,
+                right.object_name,
+                right.right_name,
+                right.granted,
+                right.object_name.to_lowercase()
+            ])?;
+        }
+    }
+    Ok(count)
+}
 
 /// Путь модуля относительно корня репо в формате `files.path`
 /// (forward slash). Совпадает с конвенцией direct_edge_files/code_path.
@@ -226,6 +329,51 @@ pub(crate) fn rel_path(repo_root: &Path, abs: &Path) -> String {
         .replace('\\', "/")
 }
 
+/// Фильтр каталогов при обходе репозитория — то же правило, что у файлового
+/// индекса ядра: встроенный список + `exclude_dirs` из `config.json` каталога
+/// индекса (`.code-index/` в корне либо `index_dir` записи `daemon.toml`).
+#[derive(Clone)]
+pub(crate) struct DirFilter {
+    config: code_index_core::indexer::config::IndexConfig,
+}
+
+impl DirFilter {
+    /// Загрузить исключения из `config.json` каталога индекса репозитория — того
+    /// же, что читает воркер демона (`index_location`): при `index_dir` вне
+    /// исходников `.code-index/` в корне нет, и прежнее чтение оттуда молча
+    /// теряло пользовательские исключения. Ошибка чтения или разбора
+    /// фильтрацию не отменяет: встроенный список исключений действует и на
+    /// конфиге по умолчанию.
+    pub(crate) fn load(repo_root: &Path) -> Self {
+        let index_dir = code_index_core::index_location::directory_for_path(repo_root, None)
+            .unwrap_or_else(|_| repo_root.join(".code-index"));
+        match code_index_core::indexer::config::IndexConfig::load_from_dir(&index_dir) {
+            Ok(config) => Self { config },
+            Err(e) => {
+                tracing::warn!(
+                    "{}: не читается config.json каталога индекса ({}), беру встроенный список исключений",
+                    index_dir.display(),
+                    e
+                );
+                Self {
+                    config: code_index_core::indexer::config::IndexConfig::default(),
+                }
+            }
+        }
+    }
+
+    /// Оставлять ли запись при обходе. Начальный каталог (depth 0) не
+    /// отбрасывается никогда, файлы фильтр не трогает.
+    pub(crate) fn allows(&self, entry: &walkdir::DirEntry) -> bool {
+        if entry.depth() == 0 || !entry.file_type().is_dir() {
+            return true;
+        }
+        match entry.file_name().to_str() {
+            Some(name) => !self.config.is_excluded_dir(name),
+            None => true,
+        }
+    }
+}
 
 /// Корни sub-config'ов репо: каталоги, содержащие `Configuration.xml` на
 /// глубине ≤ 3 (base/ + extensions/<name>/). base-роуты идут ПЕРВЫМИ — их
@@ -233,10 +381,14 @@ pub(crate) fn rel_path(repo_root: &Path, abs: &Path) -> String {
 /// `ObjectStructure::merge_from`).
 pub(crate) fn sub_config_roots(repo_root: &Path) -> Vec<std::path::PathBuf> {
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    for entry in WalkDir::new(repo_root).max_depth(3).into_iter().filter_map(|e| e.ok()) {
-        if entry.file_type().is_file()
-            && entry.file_name().to_str() == Some("Configuration.xml")
-        {
+    let filter = DirFilter::load(repo_root);
+    for entry in WalkDir::new(repo_root)
+        .max_depth(3)
+        .into_iter()
+        .filter_entry(|e| filter.allows(e))
+        .filter_map(|e| e.ok())
+    {
+        if entry.file_type().is_file() && entry.file_name().to_str() == Some("Configuration.xml") {
             if let Some(parent) = entry.path().parent() {
                 roots.push(parent.to_path_buf());
             }
@@ -247,7 +399,6 @@ pub(crate) fn sub_config_roots(repo_root: &Path) -> Vec<std::path::PathBuf> {
     roots.sort_by_key(|p| u8::from(p.components().any(|c| c.as_os_str() == "extensions")));
     roots
 }
-
 
 /// Структура объекта, слитая по всем его копиям в sub-config'ах (base +
 /// расширения). Роуты должны быть отсортированы base-first (см.
@@ -262,6 +413,9 @@ pub(crate) fn merged_object_structure(
     let mut acc: Option<ObjectStructure> = None;
     for root in roots {
         let path = root.join(folder).join(format!("{}.xml", stem));
+        let Some(path) = equivalent_path(&path) else {
+            continue;
+        };
         match parse_object_structure_file(&path) {
             Ok(Some(s)) if !s.is_empty() => match acc.as_mut() {
                 Some(a) => a.merge_from(&s),
@@ -273,42 +427,55 @@ pub(crate) fn merged_object_structure(
     acc.filter(|s| !s.is_empty())
 }
 
-
 /// Извлечь (`owner_full_name`, `form_name`) из пути к Form.xml.
 /// Возвращает None, если структура каталогов не похожа на выгрузку 1С.
 pub(crate) fn decode_form_path(repo_root: &Path, form_xml_path: &Path) -> Option<(String, String)> {
-    // Берём отрезок пути относительно корня репо и разбираем сегменты.
-    let rel = form_xml_path.strip_prefix(repo_root).ok()?;
-    let segments: Vec<&str> = rel
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(s) => s.to_str(),
-            _ => None,
-        })
-        .collect();
-
-    // Общая форма — самостоятельный объект (`CommonForms/<Имя>/Ext/Form.xml`),
-    // каталога `Forms` у неё нет вовсе. Под общий разбор пути такой файл не
-    // подходил, и ни одна общая форма в индекс не попадала — 428 форм типовой
-    // бухгалтерии (E-3). Владелец — сама форма, ключом берём папку выгрузки
-    // `CommonForms.<Имя>`: под ней же лежит её модуль в перечне модулей.
-    if let Some(idx) = segments.iter().position(|s| *s == "CommonForms") {
-        let name = segments.get(idx + 1)?;
-        return Some((format!("CommonForms.{}", name), name.to_string()));
-    }
-    // Ищем индекс "Forms" — он точно есть в правильной структуре.
-    let forms_idx = segments.iter().position(|s| *s == "Forms")?;
-    if forms_idx < 2 {
-        // Должно быть как минимум `<MetaType>/<OwnerName>/Forms/...`.
-        return None;
-    }
-    let meta_type = segments[forms_idx - 2];
-    let owner_name = segments[forms_idx - 1];
-    let form_name = segments.get(forms_idx + 1)?;
-    let owner_full = format!("{}.{}", meta_type, owner_name);
-    Some((owner_full, form_name.to_string()))
+    use unicode_normalization::UnicodeNormalization;
+    let dir = form_xml_path.strip_prefix(repo_root).ok()?.parent()?;
+    let ext_form = (dir.file_name()?.to_str()? == "Ext")
+        .then(|| dir.parent().and_then(form_owner_from_dir))
+        .flatten();
+    let flat_form = form_owner_from_dir(dir);
+    let (owner, name) = match (ext_form, flat_form) {
+        (Some(nested), Some(flat)) => {
+            // `Ext` может быть именем формы. Обе трактовки совпадают по
+            // хвосту в редких случаях, поэтому сверяемся с корнем выгрузки.
+            let root = sub_root_for_path(repo_root, form_xml_path);
+            let within = form_xml_path
+                .strip_prefix(root.as_deref().unwrap_or(repo_root))
+                .ok()?;
+            let flat_depth = if dir.parent()?.file_name()?.to_str()? == "CommonForms" {
+                3
+            } else {
+                5
+            };
+            if within.components().count() == flat_depth {
+                flat
+            } else {
+                nested
+            }
+        }
+        (nested, flat) => nested.or(flat)?,
+    };
+    Some((owner.nfc().collect(), name.nfc().collect()))
 }
 
+/// Владелец и имя по самой папке формы, без поиска совпадений выше по пути.
+pub(crate) fn form_owner_from_dir(dir: &Path) -> Option<(String, &str)> {
+    let name = dir.file_name()?.to_str()?;
+    let container = dir.parent()?;
+    let owner = match container.file_name()?.to_str()? {
+        "CommonForms" => format!("CommonForms.{name}"),
+        "Forms" => {
+            let object = container.parent()?;
+            let folder = object.parent()?.file_name()?.to_str()?;
+            let object = object.file_name()?.to_str()?;
+            format!("{folder}.{object}")
+        }
+        _ => return None,
+    };
+    Some((owner, name))
+}
 
 /// Владелец формы в КАНОНИЧЕСКОМ виде (`Document.X`, как в `data_links` и
 /// `metadata_objects`) и имя формы. `decode_form_path` отдаёт владельца в
@@ -316,7 +483,10 @@ pub(crate) fn decode_form_path(repo_root: &Path, form_xml_path: &Path) -> Option
 /// рёбрам графа данных нужен тип в единственном числе, иначе реверс-поиск по
 /// `from_object` не совпадёт с остальными рёбрами объекта. Общая форма —
 /// `CommonForm.<Имя>`, имя формы равно имени объекта.
-pub(crate) fn form_owner_canonical(repo_root: &Path, form_xml_path: &Path) -> Option<(String, String)> {
+pub(crate) fn form_owner_canonical(
+    repo_root: &Path,
+    form_xml_path: &Path,
+) -> Option<(String, String)> {
     let (owner_plural, form_name) = decode_form_path(repo_root, form_xml_path)?;
     let (folder, name) = owner_plural.split_once('.')?;
     let meta_type = ALL_OBJECT_FOLDERS
@@ -325,7 +495,6 @@ pub(crate) fn form_owner_canonical(repo_root: &Path, form_xml_path: &Path) -> Op
         .map(|(_, t)| *t)?;
     Some((format!("{}.{}", meta_type, name), form_name))
 }
-
 
 /// Ближайший предок пути (в пределах `repo_root`), содержащий `Configuration.xml`
 /// — sub-config, которому принадлежит файл. Нужен точечным веткам, чтобы взять
@@ -344,7 +513,6 @@ pub(crate) fn sub_root_for_path(repo_root: &Path, path: &Path) -> Option<std::pa
     }
     None
 }
-
 
 /// `extension_name` для записи в `metadata_modules` — относительный путь
 /// от корня репо до sub-config. Пустая строка для случая когда
@@ -367,21 +535,76 @@ pub(crate) fn compute_extension_name(repo_root: &Path, sub_root: &Path) -> Strin
     s
 }
 
+/// Владелец объекта (`metadata_objects.sub_config`) по фактическим копиям
+/// объекта во ВСЕХ sub-config'ах (base-first). Тем же правилом, что пофайловый
+/// `upsert_metadata_object`: копия в базовой области, копия с
+/// `ObjectBelonging=Adopted` либо без тега → владелец база (`''`); собственный
+/// (`Native`) объект расширения → путь области-расширения. Нужен полному
+/// проходу (`index_metadata_objects`), который иначе писал бы `sub_config=''`
+/// всем подряд (расхождение с инкрементом).
+///
+/// `folder` — папка выгрузки объекта (`Catalogs`), `stem` — имя файла без
+/// `.xml`. Отсутствие копий на диске → `''` (строка перечня без владельца).
+pub(crate) fn object_sub_config(
+    repo_root: &Path,
+    roots: &[std::path::PathBuf],
+    folder: &str,
+    stem: &str,
+) -> String {
+    let mut owner = String::new();
+    let mut owner_is_base = false;
+    for sub_root in roots {
+        if owner_is_base {
+            break;
+        }
+        let Some(cand) = equivalent_path(&sub_root.join(folder).join(format!("{}.xml", stem)))
+        else {
+            continue;
+        };
+        if !cand.is_file() {
+            continue;
+        }
+        let content = match std::fs::read_to_string(&cand) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        let ext_name = compute_extension_name(repo_root, sub_root);
+        let belonging = parse_object_belonging(&content);
+        if ext_name.is_empty() || belonging.as_deref() != Some("Native") {
+            // base-root, либо Adopted, либо тега нет → владелец база.
+            owner = String::new();
+            owner_is_base = true;
+        } else {
+            // Native в расширении.
+            owner = ext_name;
+        }
+    }
+    owner
+}
 
 /// Число строк в таблице, записанное в `sqlite_stat1` на момент последнего
 /// `ANALYZE` (первый токен колонки `stat`). `None` — статистики нет (таблицу
 /// ни разу не анализировали, либо самой `sqlite_stat1` ещё нет).
+///
+/// Берём максимум по всем строкам таблицы, а не первую попавшуюся: в
+/// `sqlite_stat1` лежит по строке на КАЖДЫЙ индекс, и первое число в `stat` —
+/// это число записей в конкретном индексе. У частичного индекса оно меньше
+/// числа строк таблицы: `idx_pcg_callee_key` хранит только рёбра с известным
+/// адресом цели (~⅔ строк), `idx_pcg_call_type_nd` — только НЕ-direct рёбра.
+/// `LIMIT 1` отдавал такое заниженное число, и `stats_drifted` находил дрейф
+/// ≥1.5× на неизменных данных — полный `ANALYZE` запускался после каждой правки
+/// `.bsl` и ничем не помогал (частичный индекс и после него остаётся меньше
+/// таблицы). Полный индекс (или автоиндекс) содержит все строки таблицы,
+/// поэтому максимум равен `count(*)`.
 pub(crate) fn analyzed_row_count(conn: &rusqlite::Connection, table: &str) -> Option<i64> {
-    let stat: Option<String> = conn
-        .query_row(
-            "SELECT stat FROM sqlite_stat1 WHERE tbl = ?1 LIMIT 1",
-            params![table],
-            |r| r.get(0),
-        )
-        .ok();
-    stat.and_then(|s| s.split_whitespace().next().and_then(|t| t.parse::<i64>().ok()))
+    conn.query_row(
+        "SELECT max(CAST(stat AS INTEGER)) FROM sqlite_stat1 WHERE tbl = ?1",
+        params![table],
+        |r| r.get::<_, Option<i64>>(0),
+    )
+    .ok()
+    .flatten()
 }
-
 
 /// Разошлась ли реальная величина таблицы со статистикой настолько, что пора
 /// пересчитать `ANALYZE`. Планировщик SQLite меняет план (seek по индексу ↔
@@ -403,29 +626,36 @@ pub(crate) fn stats_drifted(current: i64, recorded: Option<i64>) -> bool {
     }
 }
 
-
 /// Пересчитать `ANALYZE`, если величина графовых таблиц (`data_links`,
 /// `proc_call_graph`) разошлась со статистикой в ≥1.5× — иначе рекурсивные
 /// обходы `find_data_path` / `find_path_bsl` деградируют (планировщик без свежей
-/// `sqlite_stat1` перебирает все рёбра вместо seek). Полный `ANALYZE` дёшев
-/// (~0.6 с) относительно этой деградации (сек→минуты), но зовём его лишь при
-/// реальном дрейфе, а не на каждый батч. `ANALYZE` идёт по всей БД (не только
-/// по этим двум таблицам) — это штатно и дёшево.
+/// `sqlite_stat1` перебирает все рёбра вместо seek). Зовём его лишь при реальном
+/// дрейфе, а не на каждый батч, и анализируем только те таблицы, по которым
+/// дрейф найден: полный `ANALYZE` по всей БД на базе 5.7 ГБ идёт ~5 с на
+/// свободной машине и до минуты под нагрузкой, тогда как две графовые таблицы —
+/// ~1.4 с. Остальные таблицы получают свежую статистику от полного `ANALYZE` в
+/// конце полной переиндексации (`run_index_extras`).
 pub(crate) fn maybe_analyze_graph_tables(conn: &rusqlite::Connection) -> Result<()> {
-    let mut need = false;
+    let mut drifted: Vec<&str> = Vec::new();
     for table in ["data_links", "proc_call_graph"] {
         let current: i64 = conn
             .query_row(&format!("SELECT count(*) FROM {}", table), [], |r| r.get(0))
             .unwrap_or(0);
         if stats_drifted(current, analyzed_row_count(conn, table)) {
-            need = true;
-            break;
+            drifted.push(table);
         }
     }
-    if need {
-        let _ = conn.execute("ROLLBACK", []); // ANALYZE не может идти внутри транзакции
-        conn.execute("ANALYZE", [])?;
-        tracing::info!("ANALYZE: статистика графовых таблиц пересчитана (дрейф ≥1.5×)");
+    if drifted.is_empty() {
+        return Ok(());
     }
+    let _ = conn.execute("ROLLBACK", []); // ANALYZE не может идти внутри транзакции
+    for table in &drifted {
+        // Имя таблицы — константа из списка выше, а не пользовательский ввод.
+        conn.execute(&format!("ANALYZE {}", table), [])?;
+    }
+    tracing::info!(
+        tables = ?drifted,
+        "ANALYZE: статистика графовых таблиц пересчитана (дрейф ≥1.5×)"
+    );
     Ok(())
 }

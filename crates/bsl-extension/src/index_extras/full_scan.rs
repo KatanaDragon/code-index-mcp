@@ -1,32 +1,28 @@
 //! Полный сбор слоя метаданных: перечень объектов, связи данных, права
 //! ролей, формы, подписки, обращения в коде, механические термы.
 
-use std::path::Path;
-use anyhow::Result;
-use rusqlite::params;
-use walkdir::WalkDir;
-use crate::xml::config_dump_info::{
-    parse_config_dump_info_id_map, parse_config_dump_info_rows,
-};
+use crate::code_usages::extract_code_usages_for_index;
+use crate::xml::config_dump_info::{parse_config_dump_info_id_map, parse_config_dump_info_rows};
 use crate::xml::configuration::parse_configuration_file;
+use crate::xml::edt_mdo::MdoTemplate;
 use crate::xml::event_subscriptions::parse_event_subscription_file;
-use crate::xml::dcs::{is_dcs_template, parse_dcs_queries};
 use crate::xml::forms::{parse_form_file, parse_form_refs_file, FormRefs};
-use crate::code_usages::{extract_code_usages, extract_query_usages};
 use crate::xml::metadata_refs::{
-    parse_common_attribute_content_file, COMMON_ATTRIBUTE_AUTO_PATH,
-    COMMON_ATTRIBUTE_AUTO_TARGET,
-    parse_defined_type_targets_file, parse_exchange_plan_content_file,
-    parse_functional_option_content_file, parse_functional_option_location_file,
-    parse_role_rights_file, parse_subsystem_content_file,
+    parse_common_attribute_content_file, parse_defined_type_targets_file,
+    parse_exchange_plan_content_file, parse_functional_option_content_file,
+    parse_functional_option_location_file, parse_role_access_file, parse_subsystem_content_file,
+    COMMON_ATTRIBUTE_AUTO_PATH, COMMON_ATTRIBUTE_AUTO_TARGET,
 };
 use crate::xml::object_attributes::{
-    parse_object_attributes_file, parse_object_header_xml,
-    parse_object_structure_file, parse_template_type, ObjectStructure,
+    parse_object_belonging, parse_object_header_xml, parse_template_type, ObjectStructure,
 };
+use anyhow::Result;
+use rusqlite::params;
+use std::path::Path;
+use unicode_normalization::UnicodeNormalization;
+use walkdir::WalkDir;
 
 use super::*;
-
 
 /// Наполнить реестр `config_manifest` строками ConfigDumpInfo.xml всех
 /// областей выгрузки (base + каждое расширение). Полный DELETE repo +
@@ -35,8 +31,8 @@ use super::*;
 /// `metadata_objects.sub_config` (дом объекта), поэтому Фаза 2 отличит
 /// пропажу строки у дома (реальное удаление) от пропажи у заимствователя.
 /// Дёшево: читает только текст описей, объектные XML не трогает.
-pub(crate) fn index_config_manifest(repo_root: &Path, conn: &rusqlite::Connection) -> Result<()> {
-    let roots = sub_config_roots(repo_root); // base-first
+pub(crate) fn index_config_manifest(scan: &RepoScan, conn: &rusqlite::Connection) -> Result<()> {
+    let roots = &scan.sub_roots; // base-first
 
     // Защита от cascade-ошибки (см. index_metadata_objects): закрыть
     // возможную открытую транзакцию предыдущей фазы перед своей.
@@ -51,8 +47,8 @@ pub(crate) fn index_config_manifest(repo_root: &Path, conn: &rusqlite::Connectio
          VALUES (?, ?, ?, ?)",
     )?;
     let mut total = 0usize;
-    for sub_root in &roots {
-        let area = compute_extension_name(repo_root, sub_root);
+    for sub_root in roots {
+        let area = compute_extension_name(&scan.repo_root, sub_root);
         let rows = match parse_config_dump_info_rows(sub_root) {
             Ok(r) => r,
             Err(e) => {
@@ -80,12 +76,13 @@ pub(crate) fn index_config_manifest(repo_root: &Path, conn: &rusqlite::Connectio
     Ok(())
 }
 
-
 /// Общая карта «идентификатор объекта → полное имя» по описям всех областей.
 /// Заимствованный объект в составе подсистемы расширения указан идентификатором,
 /// а сам объект живёт в базовой конфигурации — поэтому карта общая, а не по
 /// одной области. Нечитаемая опись области пропускается с записью в журнал.
-pub(crate) fn build_id_map(roots: &[std::path::PathBuf]) -> std::collections::HashMap<String, String> {
+pub(crate) fn build_id_map(
+    roots: &[std::path::PathBuf],
+) -> std::collections::HashMap<String, String> {
     let mut out: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for root in roots {
         match parse_config_dump_info_id_map(root) {
@@ -100,25 +97,12 @@ pub(crate) fn build_id_map(roots: &[std::path::PathBuf]) -> std::collections::Ha
     out
 }
 
-
-pub(crate) fn index_metadata_objects(repo_root: &Path, conn: &rusqlite::Connection) -> Result<()> {
-    // Сначала собираем все Configuration.xml в репо (multi-config layout):
-    //   * <root>/Configuration.xml — классическая выгрузка одной конфигурации;
-    //   * <root>/<sub>/Configuration.xml — типичный git-репо с base/ + extensions/<EF_X>/;
-    //   * глубина ограничена 3 уровнями (см. processor::detects()).
-    //
-    // Для каждого Configuration.xml парсим объекты и пишем в общий
-    // `metadata_objects` (UNIQUE по `(repo, full_name)`, INSERT OR IGNORE
-    // — заимствованные в расширениях объекты с тем же full_name просто
-    // пропускаются, в выдаче остаётся base-версия).
-    let mut config_paths: Vec<std::path::PathBuf> = Vec::new();
-    for entry in WalkDir::new(repo_root).max_depth(3).into_iter().filter_map(|e| e.ok()) {
-        if entry.file_type().is_file()
-            && entry.file_name().to_str() == Some("Configuration.xml")
-        {
-            config_paths.push(entry.path().to_path_buf());
-        }
-    }
+pub(crate) fn index_metadata_objects(scan: &RepoScan, conn: &rusqlite::Connection) -> Result<()> {
+    // Список Configuration.xml уже собран единым обходом (`scan.rs`) с той же
+    // глубиной и в том же порядке, что у прежнего отдельного обхода. Собираем
+    // объекты для реестра: base-first порядок гарантирует, что заимствованный
+    // объект не перетрёт базовый (INSERT OR IGNORE — первая запись побеждает).
+    let config_paths = &scan.config_paths;
 
     if config_paths.is_empty() {
         return Ok(());
@@ -138,12 +122,12 @@ pub(crate) fn index_metadata_objects(repo_root: &Path, conn: &rusqlite::Connecti
         params![REPO_DEFAULT],
     )?;
     let mut stmt = conn.prepare(
-        "INSERT OR IGNORE INTO metadata_objects (repo, full_name, meta_type, name) \
-         VALUES (?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO metadata_objects (repo, full_name, meta_type, name, sub_config) \
+         VALUES (?, ?, ?, ?, ?)",
     )?;
     let mut total = 0usize;
     let mut sources: Vec<(String, usize)> = Vec::with_capacity(config_paths.len());
-    for cfg_path in &config_paths {
+    for cfg_path in config_paths {
         let objects = match parse_configuration_file(cfg_path) {
             Ok(o) => o,
             Err(e) => {
@@ -151,13 +135,32 @@ pub(crate) fn index_metadata_objects(repo_root: &Path, conn: &rusqlite::Connecti
                 continue;
             }
         };
+        // Владелец объекта: '' для базовой области, путь расширения — для
+        // собственного (Native) объекта. Объекты базовой области не читаем
+        // повторно (владелец заведомо ''), поэтому лишние чтения XML — только
+        // у расширений (десятки объектов, не тысячи).
+        let cfg_ext_name = cfg_path
+            .parent()
+            .map(|sub_root| compute_extension_name(&scan.repo_root, sub_root))
+            .unwrap_or_default();
         let count_before = total;
         for obj in &objects {
+            let sub_config = if cfg_ext_name.is_empty() {
+                String::new()
+            } else {
+                match plural_folder(&obj.meta_type) {
+                    Some(folder) => {
+                        object_sub_config(&scan.repo_root, &scan.sub_roots, folder, &obj.name)
+                    }
+                    None => String::new(),
+                }
+            };
             stmt.execute(params![
                 REPO_DEFAULT,
-                &obj.full_name,
+                obj.full_name.nfc().collect::<String>(),
                 &obj.meta_type,
-                &obj.name,
+                obj.name.nfc().collect::<String>(),
+                &sub_config,
             ])?;
             total += 1;
         }
@@ -169,7 +172,7 @@ pub(crate) fn index_metadata_objects(repo_root: &Path, conn: &rusqlite::Connecti
     // и раньше в реестр не попадали: состав их разбирался, рёбра писались, а
     // сам объект найти было нельзя (get_object_structure отвечал «не найден»).
     let mut nested_subsystems = 0usize;
-    for cfg_path in &config_paths {
+    for cfg_path in config_paths {
         let root = match cfg_path.parent() {
             Some(p) => p,
             None => continue,
@@ -178,30 +181,40 @@ pub(crate) fn index_metadata_objects(repo_root: &Path, conn: &rusqlite::Connecti
         if !sub_dir.is_dir() {
             continue;
         }
-        for entry in WalkDir::new(&sub_dir).into_iter().filter_map(|e| e.ok()) {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("xml") {
-                continue;
-            }
-            // Только файлы-определения подсистем (Ext/Forms и прочее — мимо).
-            if path.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str())
-                != Some("Subsystems")
-            {
-                continue;
-            }
+        // Файлы подсистем уже отобраны обходом (родитель — каталог
+        // `Subsystems`); остаётся взять те, что принадлежат ЭТОЙ области.
+        for path in scan
+            .nested_subsystems
+            .iter()
+            .filter(|p| p.starts_with(&sub_dir))
+        {
             let stem = match path.file_stem().and_then(|s| s.to_str()) {
                 Some(s) => s,
                 None => continue,
             };
             // Верхнеуровневые уже вставлены из Configuration.xml — IGNORE вернёт 0.
+            // Владелец — как у прочих объектов: собственный (Native) узел
+            // расширения получает путь области, база/заимствованный — ''.
+            let sub_config = match scan.sub_root_of(path) {
+                Some(root) => {
+                    let ext = compute_extension_name(&scan.repo_root, root);
+                    if ext.is_empty() {
+                        String::new()
+                    } else {
+                        match std::fs::read_to_string(path) {
+                            Ok(c) if parse_object_belonging(&c).as_deref() == Some("Native") => ext,
+                            _ => String::new(),
+                        }
+                    }
+                }
+                None => String::new(),
+            };
             nested_subsystems += stmt.execute(params![
                 REPO_DEFAULT,
-                &format!("Subsystem.{}", stem),
+                &format!("Subsystem.{}", stem.nfc().collect::<String>()),
                 "Subsystem",
-                stem,
+                stem.nfc().collect::<String>(),
+                &sub_config,
             ])?;
         }
     }
@@ -229,7 +242,6 @@ pub(crate) fn index_metadata_objects(repo_root: &Path, conn: &rusqlite::Connecti
     Ok(())
 }
 
-
 /// Заполнить `data_links` — граф связей данных конфигурации.
 ///
 /// Для каждой sub-config обходит папки объектов со ссылочными реквизитами
@@ -240,25 +252,23 @@ pub(crate) fn index_metadata_objects(repo_root: &Path, conn: &rusqlite::Connecti
 /// Полный пересбор (DELETE+INSERT всего репо) — идемпотентно, как остальной
 /// `index_extras`. Объём IO невелик (для УТ ~1900 XML / ~68 МБ, ~1-3 сек),
 /// поэтому инкрементальность здесь не нужна.
-pub(crate) fn index_data_links(repo_root: &Path, conn: &rusqlite::Connection) -> Result<()> {
-    // Корни sub-config — родители найденных Configuration.xml.
-    let mut sub_roots: Vec<std::path::PathBuf> = Vec::new();
-    for entry in WalkDir::new(repo_root).max_depth(3).into_iter().filter_map(|e| e.ok()) {
-        if entry.file_type().is_file()
-            && entry.file_name().to_str() == Some("Configuration.xml")
-        {
-            if let Some(parent) = entry.path().parent() {
-                sub_roots.push(parent.to_path_buf());
-            }
-        }
-    }
+pub(crate) fn index_data_links(
+    scan: &RepoScan,
+    harvest: &XmlHarvest,
+    conn: &rusqlite::Connection,
+) -> Result<()> {
+    // Корни sub-config уже найдены единым обходом, base-first.
+    let sub_roots = &scan.sub_roots;
     if sub_roots.is_empty() {
         return Ok(());
     }
 
     let _ = conn.execute("ROLLBACK", []); // защита от cascade-ошибки
     conn.execute("BEGIN", [])?;
-    conn.execute("DELETE FROM data_links WHERE repo = ?", params![REPO_DEFAULT])?;
+    conn.execute(
+        "DELETE FROM data_links WHERE repo = ?",
+        params![REPO_DEFAULT],
+    )?;
     let mut stmt = conn.prepare(
         "INSERT OR IGNORE INTO data_links \
          (repo, from_object, from_path, to_object, link_kind, is_composite, is_universal) \
@@ -267,45 +277,28 @@ pub(crate) fn index_data_links(repo_root: &Path, conn: &rusqlite::Connection) ->
 
     let mut total: usize = 0;
     let mut objects: usize = 0;
-    for sub_root in &sub_roots {
+    for sub_root in sub_roots {
         for (folder, meta_type) in OBJECT_FOLDERS {
             let dir = sub_root.join(folder);
             if !dir.is_dir() {
                 continue;
             }
-            // Только файлы верхнего уровня (Catalogs/<Имя>.xml), не подпапки
-            // (Catalogs/<Имя>/Forms/... — это формы, не структура объекта).
-            let read = match std::fs::read_dir(&dir) {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!("data_links: read_dir({}): {}", dir.display(), e);
+            // Рёбра уже разобраны единым чтением корневых XML (`harvest.rs`);
+            // берём объекты этой папки этой области в порядке обхода.
+            for obj in harvest.objects.iter().filter(|o| {
+                o.structured && o.folder == *folder && o.path.parent() == Some(dir.as_path())
+            }) {
+                if obj.stem.is_empty() {
                     continue;
                 }
-            };
-            for entry in read.filter_map(|e| e.ok()) {
-                let path = entry.path();
-                if !path.is_file() || path.extension().and_then(|x| x.to_str()) != Some("xml") {
-                    continue;
-                }
-                let stem = match path.file_stem().and_then(|s| s.to_str()) {
-                    Some(s) => s,
-                    None => continue,
-                };
-                let owner_full = format!("{}.{}", meta_type, stem);
-                let edges = match parse_object_attributes_file(&path, &owner_full) {
-                    Ok(e) => e,
-                    Err(e) => {
-                        tracing::warn!("data_links: {}: {}", path.display(), e);
-                        continue;
-                    }
-                };
+                let owner_full = format!("{}.{}", meta_type, obj.stem);
                 objects += 1;
-                for edge in edges {
+                for edge in &obj.edges {
                     stmt.execute(params![
                         REPO_DEFAULT,
                         &owner_full,
                         &edge.from_path,
-                        &edge.to_object,
+                        edge.to_object.nfc().collect::<String>(),
                         edge.link_kind,
                         edge.is_composite as i64,
                         edge.is_universal as i64,
@@ -334,7 +327,6 @@ pub(crate) fn index_data_links(repo_root: &Path, conn: &rusqlite::Connection) ->
     Ok(())
 }
 
-
 /// `link_kind` рёбер конфигурационного уровня — SQL-список для `IN`. Их ведёт
 /// только `index_metadata_refs`; пофайловая пересборка объекта
 /// (`update_data_links_for_object`) их не трогает: у плана обмена и общего
@@ -353,8 +345,8 @@ pub(crate) const CONFIG_LINK_KINDS_SQL: &str = "('subsystem_content','exchange_p
 /// ВАЖНО: вызывать ПОСЛЕ `index_data_links` — она wipe-ит все рёбра repo и
 /// пишет объектные. Эта функция сносит только СВОИ `link_kind` (идемпотентность
 /// + корректность инкрементального пути, где `index_data_links` не вызывается).
-pub(crate) fn index_metadata_refs(repo_root: &Path, conn: &rusqlite::Connection) -> Result<()> {
-    let roots = sub_config_roots(repo_root);
+pub(crate) fn index_metadata_refs(scan: &RepoScan, conn: &rusqlite::Connection) -> Result<()> {
+    let roots = &scan.sub_roots;
     if roots.is_empty() {
         return Ok(());
     }
@@ -379,30 +371,22 @@ pub(crate) fn index_metadata_refs(repo_root: &Path, conn: &rusqlite::Connection)
     // нужна только если в составе подсистемы встретился идентификатор вместо
     // имени, а это бывает лишь в выгрузках расширений.
     let mut id_map: Option<std::collections::HashMap<String, String>> = None;
-    for root in &roots {
+    for root in roots {
         // ── Подсистемы: Subsystems/**.xml ──────────────────────────────────
         // Файл-определение подсистемы лежит прямо в папке "Subsystems"
         // (вложенные — в <Parent>/Subsystems/<Child>.xml). Ext/Forms — пропуск.
         let sub_dir = root.join("Subsystems");
         if sub_dir.is_dir() {
-            for entry in WalkDir::new(&sub_dir).into_iter().filter_map(|e| e.ok()) {
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("xml") {
-                    continue;
-                }
-                if path.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str())
-                    != Some("Subsystems")
-                {
-                    continue;
-                }
+            for path in scan
+                .nested_subsystems
+                .iter()
+                .filter(|p| p.starts_with(&sub_dir))
+            {
                 let stem = match path.file_stem().and_then(|s| s.to_str()) {
                     Some(s) => s,
                     None => continue,
                 };
-                let from_object = format!("Subsystem.{}", stem);
+                let from_object = format!("Subsystem.{}", stem.nfc().collect::<String>());
                 match parse_subsystem_content_file(path) {
                     Ok(items) => {
                         for to_object in items {
@@ -413,7 +397,7 @@ pub(crate) fn index_metadata_refs(repo_root: &Path, conn: &rusqlite::Connection)
                             let to_object = if to_object.contains('.') {
                                 to_object
                             } else {
-                                let map = id_map.get_or_insert_with(|| build_id_map(&roots));
+                                let map = id_map.get_or_insert_with(|| build_id_map(roots));
                                 match map.get(&to_object) {
                                     Some(name) => name.clone(),
                                     None => {
@@ -446,13 +430,11 @@ pub(crate) fn index_metadata_refs(repo_root: &Path, conn: &rusqlite::Connection)
         // ── Планы обмена: ExchangePlans/<Имя>/Ext/Content.xml ───────────────
         let ep_dir = root.join("ExchangePlans");
         if ep_dir.is_dir() {
-            for entry in WalkDir::new(&ep_dir).into_iter().filter_map(|e| e.ok()) {
-                if !entry.file_type().is_file()
-                    || entry.file_name().to_str() != Some("Content.xml")
-                {
-                    continue;
-                }
-                let path = entry.path();
+            for path in scan
+                .exchange_content
+                .iter()
+                .filter(|p| p.starts_with(&ep_dir))
+            {
                 // <Имя> = папка на два уровня выше (…/<Имя>/Ext/Content.xml).
                 let name = path
                     .parent()
@@ -463,7 +445,7 @@ pub(crate) fn index_metadata_refs(repo_root: &Path, conn: &rusqlite::Connection)
                     Some(n) => n,
                     None => continue,
                 };
-                let from_object = format!("ExchangePlan.{}", name);
+                let from_object = format!("ExchangePlan.{}", name.nfc().collect::<String>());
                 match parse_exchange_plan_content_file(path) {
                     Ok(items) => {
                         for to_object in items {
@@ -487,37 +469,33 @@ pub(crate) fn index_metadata_refs(repo_root: &Path, conn: &rusqlite::Connection)
         // ── Определяемые типы: DefinedTypes/<Имя>.xml ───────────────────────
         let dt_dir = root.join("DefinedTypes");
         if dt_dir.is_dir() {
-            if let Ok(read) = std::fs::read_dir(&dt_dir) {
-                for entry in read.filter_map(|e| e.ok()) {
-                    let path = entry.path();
-                    if !path.is_file()
-                        || path.extension().and_then(|e| e.to_str()) != Some("xml")
-                    {
-                        continue;
-                    }
-                    let stem = match path.file_stem().and_then(|s| s.to_str()) {
-                        Some(s) => s,
-                        None => continue,
-                    };
-                    let from_object = format!("DefinedType.{}", stem);
-                    match parse_defined_type_targets_file(&path) {
-                        Ok(targets) => {
-                            let is_composite = targets.len() > 1;
-                            for (to_object, is_universal) in targets {
-                                stmt.execute(params![
-                                    REPO_DEFAULT,
-                                    &from_object,
-                                    "",
-                                    &to_object,
-                                    "defined_type_content",
-                                    is_composite as i64,
-                                    is_universal as i64
-                                ])?;
-                                total += 1;
-                            }
+            for path in scan
+                .defined_types
+                .iter()
+                .filter(|p| p.parent() == Some(dt_dir.as_path()))
+            {
+                let stem = match path.file_stem().and_then(|s| s.to_str()) {
+                    Some(s) => s,
+                    None => continue,
+                };
+                let from_object = format!("DefinedType.{}", stem.nfc().collect::<String>());
+                match parse_defined_type_targets_file(path) {
+                    Ok(targets) => {
+                        let is_composite = targets.len() > 1;
+                        for (to_object, is_universal) in targets {
+                            stmt.execute(params![
+                                REPO_DEFAULT,
+                                &from_object,
+                                "",
+                                &to_object,
+                                "defined_type_content",
+                                is_composite as i64,
+                                is_universal as i64
+                            ])?;
+                            total += 1;
                         }
-                        Err(e) => tracing::warn!("defined_type_content {}: {}", path.display(), e),
                     }
+                    Err(e) => tracing::warn!("defined_type_content {}: {}", path.display(), e),
                 }
             }
         }
@@ -525,57 +503,53 @@ pub(crate) fn index_metadata_refs(repo_root: &Path, conn: &rusqlite::Connection)
         // ── Функциональные опции: FunctionalOptions/<Имя>.xml (<Location>) ──
         let fo_dir = root.join("FunctionalOptions");
         if fo_dir.is_dir() {
-            if let Ok(read) = std::fs::read_dir(&fo_dir) {
-                for entry in read.filter_map(|e| e.ok()) {
-                    let path = entry.path();
-                    if !path.is_file()
-                        || path.extension().and_then(|e| e.to_str()) != Some("xml")
-                    {
-                        continue;
+            for path in scan
+                .functional_options
+                .iter()
+                .filter(|p| p.parent() == Some(fo_dir.as_path()))
+            {
+                let stem = match path.file_stem().and_then(|s| s.to_str()) {
+                    Some(s) => s,
+                    None => continue,
+                };
+                let from_object = format!("FunctionalOption.{}", stem.nfc().collect::<String>());
+                match parse_functional_option_location_file(path) {
+                    Ok(Some((to_object, raw_location))) => {
+                        stmt.execute(params![
+                            REPO_DEFAULT,
+                            &from_object,
+                            &raw_location,
+                            &to_object,
+                            "functional_option_location",
+                            0_i64,
+                            0_i64
+                        ])?;
+                        total += 1;
                     }
-                    let stem = match path.file_stem().and_then(|s| s.to_str()) {
-                        Some(s) => s,
-                        None => continue,
-                    };
-                    let from_object = format!("FunctionalOption.{}", stem);
-                    match parse_functional_option_location_file(&path) {
-                        Ok(Some((to_object, raw_location))) => {
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!("functional_option_location {}: {}", path.display(), e)
+                    }
+                }
+                // W1: состав опции (<Content>) → рёбра functional_option_content
+                // (ФО → включаемый объект/реквизит).
+                match parse_functional_option_content_file(path) {
+                    Ok(items) => {
+                        for to_object in items {
                             stmt.execute(params![
                                 REPO_DEFAULT,
                                 &from_object,
-                                &raw_location,
+                                "",
                                 &to_object,
-                                "functional_option_location",
+                                "functional_option_content",
                                 0_i64,
                                 0_i64
                             ])?;
                             total += 1;
                         }
-                        Ok(None) => {}
-                        Err(e) => {
-                            tracing::warn!("functional_option_location {}: {}", path.display(), e)
-                        }
                     }
-                    // W1: состав опции (<Content>) → рёбра functional_option_content
-                    // (ФО → включаемый объект/реквизит).
-                    match parse_functional_option_content_file(&path) {
-                        Ok(items) => {
-                            for to_object in items {
-                                stmt.execute(params![
-                                    REPO_DEFAULT,
-                                    &from_object,
-                                    "",
-                                    &to_object,
-                                    "functional_option_content",
-                                    0_i64,
-                                    0_i64
-                                ])?;
-                                total += 1;
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!("functional_option_content {}: {}", path.display(), e)
-                        }
+                    Err(e) => {
+                        tracing::warn!("functional_option_content {}: {}", path.display(), e)
                     }
                 }
             }
@@ -590,9 +564,7 @@ pub(crate) fn index_metadata_refs(repo_root: &Path, conn: &rusqlite::Connection)
             if let Ok(read) = std::fs::read_dir(&ca_dir) {
                 for entry in read.filter_map(|e| e.ok()) {
                     let path = entry.path();
-                    if !path.is_file()
-                        || path.extension().and_then(|e| e.to_str()) != Some("xml")
-                    {
+                    if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("xml") {
                         continue;
                     }
                     let stem = match path.file_stem().and_then(|s| s.to_str()) {
@@ -653,36 +625,32 @@ pub(crate) fn index_metadata_refs(repo_root: &Path, conn: &rusqlite::Connection)
     Ok(())
 }
 
-
 /// Заполнить `role_rights` из `Roles/<Имя>/Ext/Rights.xml` по всем sub-config.
 /// Полный wipe+rebuild одной таблицы — идемпотентно. Хранятся только granted-
 /// права (`<value>true</value>`). Имя роли = папка на два уровня выше Rights.xml.
-pub(crate) fn index_role_rights(repo_root: &Path, conn: &rusqlite::Connection) -> Result<()> {
-    let roots = sub_config_roots(repo_root);
+pub(crate) fn index_role_rights(scan: &RepoScan, conn: &rusqlite::Connection) -> Result<()> {
+    let roots = &scan.sub_roots;
     if roots.is_empty() {
         return Ok(());
     }
 
     let _ = conn.execute("ROLLBACK", []);
     conn.execute("BEGIN", [])?;
-    conn.execute("DELETE FROM role_rights WHERE repo = ?", params![REPO_DEFAULT])?;
-    let mut stmt = conn.prepare(
-        "INSERT OR IGNORE INTO role_rights (repo, role_name, object_name, right_name) \
-         VALUES (?, ?, ?, ?)",
-    )?;
+    clear_role_rights(conn, None)?;
 
     let mut total: usize = 0;
     let mut roles: usize = 0;
-    for root in &roots {
+    for root in roots {
         let roles_dir = root.join("Roles");
         if !roles_dir.is_dir() {
             continue;
         }
-        for entry in WalkDir::new(&roles_dir).into_iter().filter_map(|e| e.ok()) {
-            if !entry.file_type().is_file() || entry.file_name().to_str() != Some("Rights.xml") {
-                continue;
-            }
-            let path = entry.path();
+        // Файлы `Rights.xml` отобраны обходом; берём принадлежащие этой области.
+        for path in scan
+            .rights_files
+            .iter()
+            .filter(|p| p.starts_with(&roles_dir))
+        {
             let role_name = path
                 .parent()
                 .and_then(|ext| ext.parent())
@@ -692,24 +660,16 @@ pub(crate) fn index_role_rights(repo_root: &Path, conn: &rusqlite::Connection) -
                 Some(n) => n,
                 None => continue,
             };
-            match parse_role_rights_file(path) {
-                Ok(rights) => {
+            match parse_role_access_file(path) {
+                Ok(Some(access)) => {
                     roles += 1;
-                    for r in rights {
-                        stmt.execute(params![
-                            REPO_DEFAULT,
-                            role_name,
-                            &r.object_name,
-                            &r.right_name
-                        ])?;
-                        total += 1;
-                    }
+                    total += insert_role_access(conn, role_name, access)?;
                 }
+                Ok(None) => {}
                 Err(e) => tracing::warn!("role_rights {}: {}", path.display(), e),
             }
         }
     }
-    drop(stmt);
     backfill_role_right_keys(conn)?;
     conn.execute("COMMIT", [])?;
 
@@ -728,20 +688,21 @@ pub(crate) fn index_role_rights(repo_root: &Path, conn: &rusqlite::Connection) -
     Ok(())
 }
 
-
 /// Заполнить `metadata_code_usages` (этап 3.2): обратный индекс использований
 /// объектов МД в коде. Проходит ВСЕ `.bsl` репо, извлекает обращения лёгким
 /// regex-слоем (`extract_code_usages`). Полный пересбор (DELETE по repo +
 /// INSERT) — идемпотентно. Чтение .bsl с диска (как core-индексатор); файлы не
 /// в UTF-8 пропускаются.
-pub(crate) fn index_metadata_code_usages(repo_root: &Path, conn: &rusqlite::Connection) -> Result<()> {
+pub(crate) fn index_metadata_code_usages(
+    repo_root: &Path,
+    conn: &rusqlite::Connection,
+) -> Result<()> {
     let _ = conn.execute("ROLLBACK", []);
     conn.execute("BEGIN", [])?;
-    // Только виды из `.bsl`: обращения из макетов СКД (`dcs_query`) и форм
-    // (`form_query`) ведут свои фазы XML-слоя и сносят свои строки сами.
+    // Обращения из ручных запросов динамических списков (`form_query`) ведёт
+    // своя фаза XML-слоя («связи форм») и сносит свои строки сама.
     conn.execute(
-        "DELETE FROM metadata_code_usages WHERE repo = ? \
-         AND usage_kind IN ('manager', 'ref_type', 'query')",
+        "DELETE FROM metadata_code_usages WHERE repo = ? AND usage_kind <> 'form_query'",
         params![REPO_DEFAULT],
     )?;
     let mut stmt = conn.prepare(
@@ -750,30 +711,44 @@ pub(crate) fn index_metadata_code_usages(repo_root: &Path, conn: &rusqlite::Conn
          VALUES (?, ?, ?, ?, ?, ?, ?)",
     )?;
 
+    // Файлы независимы: чтение и regex-разбор (CPU) — параллельно, вставка —
+    // серийно. На 13 тыс. модулей это убирает десятки секунд с пути
+    // восстановления после обрыва (когда parse-collector уже не поможет).
+    use rayon::prelude::*;
+    let filter = DirFilter::load(repo_root);
+    let bsl_paths: Vec<std::path::PathBuf> = WalkDir::new(repo_root)
+        .into_iter()
+        .filter_entry(|e| filter.allows(e))
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_type().is_file()
+                && e.path()
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .map(|x| x.eq_ignore_ascii_case("bsl"))
+                    == Some(true)
+        })
+        .map(|e| e.path().to_path_buf())
+        .collect();
+
+    let parsed: Vec<(String, Vec<crate::code_usages::CodeUsage>)> = bsl_paths
+        .par_iter()
+        .filter_map(|path| {
+            let content = std::fs::read_to_string(path).ok()?; // не UTF-8 — пропуск
+            let rel = rel_path(repo_root, path);
+            let owner_ref = crate::code_usages::owner_ref_from_path(&rel);
+            let usages = extract_code_usages_for_index(&content, owner_ref.as_deref());
+            if usages.is_empty() {
+                None
+            } else {
+                Some((rel, usages))
+            }
+        })
+        .collect();
+
     let mut total: usize = 0;
     let mut files: usize = 0;
-    for entry in WalkDir::new(repo_root).into_iter().filter_map(|e| e.ok()) {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        let is_bsl = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("bsl"))
-            == Some(true);
-        if !is_bsl {
-            continue;
-        }
-        let content = match std::fs::read_to_string(path) {
-            Ok(c) => c,
-            Err(_) => continue, // не UTF-8 / нечитаемый — пропуск
-        };
-        let usages = extract_code_usages(&content);
-        if usages.is_empty() {
-            continue;
-        }
-        let rel = rel_path(repo_root, path);
+    for (rel, usages) in &parsed {
         files += 1;
         for u in usages {
             stmt.execute(params![
@@ -782,7 +757,7 @@ pub(crate) fn index_metadata_code_usages(repo_root: &Path, conn: &rusqlite::Conn
                 &u.object_ref_key,
                 &u.member_path,
                 u.usage_kind,
-                &rel,
+                rel,
                 u.line as i64,
             ])?;
             total += 1;
@@ -805,6 +780,133 @@ pub(crate) fn index_metadata_code_usages(repo_root: &Path, conn: &rusqlite::Conn
     Ok(())
 }
 
+/// Собрать обращения к объектам МД из XML-выгрузки (формы, схемы, стили,
+/// объектные XML): формы `CommonPicture.X` и `style:X`. Возвращает пары
+/// (путь относительно корня репо, обращения файла). Разбор независимых файлов
+/// — параллельно; `ConfigDumpInfo.xml` (опись состава, перечень ИМЁН объектов)
+/// пропускается — иначе каждый объект-картинка «нашёлся» бы сам на себя.
+///
+/// Файлы НЕ предфильтруются по имени каталога (F6): сканируются ВСЕ `.xml`
+/// выгрузки, потому что ссылки `style:X`/`CommonPicture.X` лежат не только в
+/// формах, а предфильтр молча теряет часть ссылок и превращает используемые
+/// объекты в ложных «мёртвых».
+///
+/// РАЗМЕР ВЫБОРКИ ЗАМЕРА (prod3): ≈20 549 файлов `.xml`, из них ≈11 174 строки
+/// со ссылками `common_picture`/`style_item` — это база сравнения для чисел
+/// потерь ниже (потери считаны на ней же).
+///
+/// Полный список рассмотренных предфильтров с потерями (числа — строки со
+/// ссылками, которые предфильтр исключил бы; замер инвариантщика):
+///
+///   * `Ext + верхнеуровневые объектные XML` — 766 строк;
+///   * `Forms|Ext|Templates` — 957 строк в 136 файлах;
+///   * `Forms|Templates` — 1 553 строки;
+///   * только `Forms` — 3 936 строк.
+///
+/// Даже «самый полный» вариант (`Ext` + объектные XML верхнего уровня) терял
+/// 766 строк, поэтому цена сканирования всех `.xml` (несколько тысяч файлов,
+/// разбор построчный) принята меньшей, чем цена молчаливой потери ссылок.
+/// КРИТЕРИЙ ПЕРЕСМОТРА решения: предфильтр можно вводить только при
+/// одновременном выполнении двух условий — (1) потери на замеренной выгрузке
+/// падают ниже порога (например < 100 строк при ≈11 174 строках со ссылками) и
+/// (2) покрытие подтверждено СРАВНЕНИЕМ МНОЖЕСТВ (какие именно пары
+/// «файл → ссылка» теряются, а не только их счёт), — иначе остаётся полный
+/// обход всех `.xml`.
+/// Пересчёт потерь (воспроизведение замера): внешним проходом по файлам
+/// выгрузки вызвать [`crate::code_usages::extract_xml_usages`] на каждом `.xml`,
+/// попавшем и не попавшем под фильтр, и сравнить число полученных обращений
+/// `common_picture`/`style_item`.
+pub(crate) fn collect_xml_usages(
+    repo_root: &Path,
+) -> Vec<(String, Vec<crate::code_usages::CodeUsage>)> {
+    use rayon::prelude::*;
+    let filter = DirFilter::load(repo_root);
+    let xml_paths: Vec<std::path::PathBuf> = WalkDir::new(repo_root)
+        .into_iter()
+        .filter_entry(|e| filter.allows(e))
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_type().is_file()
+                && e.file_name().to_str() != Some("ConfigDumpInfo.xml")
+                && e.path()
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .map(|x| x.eq_ignore_ascii_case("xml"))
+                    == Some(true)
+        })
+        .map(|e| e.path().to_path_buf())
+        .collect();
+
+    xml_paths
+        .par_iter()
+        .filter_map(|path| {
+            let content = std::fs::read_to_string(path).ok()?; // не UTF-8 — пропуск
+            let usages = crate::code_usages::extract_xml_usages(&content);
+            if usages.is_empty() {
+                None
+            } else {
+                Some((rel_path(repo_root, path), usages))
+            }
+        })
+        .collect()
+}
+
+/// Наполнить `metadata_code_usages` обращениями из XML-выгрузки. Идемпотентно:
+/// сносит прежние XML-строки репо (`file_path LIKE '%.xml'`) и пишет заново.
+/// .bsl-строки НЕ трогает: их наполняет либо `index_metadata_code_usages`, либо
+/// parse-collector (полный путь bsl-indexer) — оба идут ДО этой фазы.
+pub(crate) fn index_metadata_xml_usages(
+    repo_root: &Path,
+    conn: &rusqlite::Connection,
+) -> Result<()> {
+    let parsed = collect_xml_usages(repo_root);
+
+    let _ = conn.execute("ROLLBACK", []);
+    conn.execute("BEGIN", [])?;
+    // lower() в SQLite кириллицу не берёт, но расширение `.xml` — ASCII,
+    // поэтому суффикс сворачивается корректно (путь целиком не портится).
+    conn.execute(
+        "DELETE FROM metadata_code_usages WHERE repo = ?1 AND lower(file_path) LIKE '%.xml'          AND usage_kind <> 'form_query'",
+        params![REPO_DEFAULT],
+    )?;
+    let mut stmt = conn.prepare(
+        "INSERT INTO metadata_code_usages \
+         (repo, object_ref, object_ref_key, member_path, usage_kind, file_path, line) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )?;
+    let mut total = 0usize;
+    let mut files = 0usize;
+    for (rel, usages) in &parsed {
+        files += 1;
+        for u in usages {
+            stmt.execute(params![
+                REPO_DEFAULT,
+                &u.object_ref,
+                &u.object_ref_key,
+                &u.member_path,
+                u.usage_kind,
+                rel,
+                u.line as i64,
+            ])?;
+            total += 1;
+        }
+    }
+    drop(stmt);
+    conn.execute("COMMIT", [])?;
+
+    code_index_core::logging::stage_detail(code_index_core::logging::plural(
+        total as u64,
+        "обращение",
+        "обращения",
+        "обращений",
+    ));
+    tracing::info!(
+        "metadata_code_usages (XML): {} обращений из {} .xml",
+        total,
+        files
+    );
+    Ok(())
+}
 
 /// Заполнить `metadata_objects.attributes_json` полной структурой объектов.
 ///
@@ -815,54 +917,42 @@ pub(crate) fn index_metadata_code_usages(repo_root: &Path, conn: &rusqlite::Conn
 /// расширения). Затем UPDATE строки `metadata_objects` по `full_name` (строки
 /// уже созданы `index_metadata_objects`). Объекты без структуры остаются с
 /// `attributes_json = NULL`.
-pub(crate) fn index_object_attributes(repo_root: &Path, conn: &rusqlite::Connection) -> Result<()> {
-    let sub_roots = sub_config_roots(repo_root);
+pub(crate) fn index_object_attributes(
+    scan: &RepoScan,
+    harvest: &XmlHarvest,
+    conn: &rusqlite::Connection,
+) -> Result<()> {
+    let sub_roots = &scan.sub_roots;
     if sub_roots.is_empty() {
         return Ok(());
     }
 
-    // Аккумулируем структуру каждого объекта по всем sub-config'ам. Каждый XML
-    // парсится один раз; merge_from добавляет только новые поля расширений.
+    // Аккумулируем структуру каждого объекта по всем sub-config'ам. Структуры
+    // уже разобраны единым чтением корневых XML (`harvest.rs`);
+    // merge_from добавляет только новые поля расширений.
     let mut acc: std::collections::HashMap<String, ObjectStructure> =
         std::collections::HashMap::new();
-    for sub_root in &sub_roots {
+    for sub_root in sub_roots {
         for (folder, meta_type) in OBJECT_FOLDERS {
             let dir = sub_root.join(folder);
             if !dir.is_dir() {
                 continue;
             }
-            let read = match std::fs::read_dir(&dir) {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!("object_attributes: read_dir({}): {}", dir.display(), e);
+            for obj in harvest.objects.iter().filter(|o| {
+                o.structured && o.folder == *folder && o.path.parent() == Some(dir.as_path())
+            }) {
+                if obj.stem.is_empty() {
                     continue;
                 }
-            };
-            for entry in read.filter_map(|e| e.ok()) {
-                let path = entry.path();
-                if !path.is_file() || path.extension().and_then(|x| x.to_str()) != Some("xml") {
-                    continue;
-                }
-                let stem = match path.file_stem().and_then(|s| s.to_str()) {
-                    Some(s) => s,
-                    None => continue,
+                let structure = match &obj.structure {
+                    Some(s) if !s.is_empty() => s,
+                    _ => continue,
                 };
-                let structure = match parse_object_structure_file(&path) {
-                    Ok(Some(s)) => s,
-                    Ok(None) => continue,
-                    Err(e) => {
-                        tracing::warn!("object_attributes: {}: {}", path.display(), e);
-                        continue;
-                    }
-                };
-                if structure.is_empty() {
-                    continue;
-                }
-                let full_name = format!("{}.{}", meta_type, stem);
+                let full_name = format!("{}.{}", meta_type, obj.stem);
                 match acc.get_mut(&full_name) {
-                    Some(existing) => existing.merge_from(&structure),
+                    Some(existing) => existing.merge_from(structure),
                     None => {
-                        acc.insert(full_name, structure);
+                        acc.insert(full_name, structure.clone());
                     }
                 }
             }
@@ -875,19 +965,31 @@ pub(crate) fn index_object_attributes(repo_root: &Path, conn: &rusqlite::Connect
         "UPDATE metadata_objects SET attributes_json = ? WHERE repo = ? AND full_name = ?",
     )?;
     let mut filled: usize = 0;
+    let mut missing = Vec::new();
     for (full_name, structure) in &acc {
         if structure.is_empty() {
             continue;
         }
-        stmt.execute(params![
+        let changed = stmt.execute(params![
             structure.to_json().to_string(),
             REPO_DEFAULT,
             full_name,
         ])?;
-        filled += 1;
+        if changed == 0 {
+            missing.push(full_name.clone());
+        } else {
+            filled += changed;
+        }
     }
     drop(stmt);
     conn.execute("COMMIT", [])?;
+    if !missing.is_empty() {
+        tracing::warn!(
+            "object_attributes: {} объектов отсутствуют в реестре, примеры: {:?}",
+            missing.len(),
+            missing.iter().take(5).collect::<Vec<_>>()
+        );
+    }
 
     code_index_core::logging::stage_detail(code_index_core::logging::plural(
         filled as u64,
@@ -903,7 +1005,6 @@ pub(crate) fn index_object_attributes(repo_root: &Path, conn: &rusqlite::Connect
     Ok(())
 }
 
-
 /// Заполнить `metadata_objects.synonym` для ВСЕХ объектов (вариант B): отдельный
 /// лёгкий проход по корневым XML всех папок типов в каждой sub-config. В отличие
 /// от `index_object_attributes` (только OBJECT_FOLDERS — объекты со структурой),
@@ -912,38 +1013,29 @@ pub(crate) fn index_object_attributes(repo_root: &Path, conn: &rusqlite::Connect
 /// `<ChildObjects>`, поэтому дёшев. UPDATE по full_name: записи уже созданы
 /// `index_metadata_objects`; для отсутствующих UPDATE — no-op. base-приоритет
 /// (sub_roots: base первым → его synonym не перетирается расширением).
-pub(crate) fn index_object_synonyms(repo_root: &Path, conn: &rusqlite::Connection) -> Result<()> {
-    let sub_roots = sub_config_roots(repo_root);
+pub(crate) fn index_object_synonyms(
+    scan: &RepoScan,
+    harvest: &XmlHarvest,
+    conn: &rusqlite::Connection,
+) -> Result<()> {
+    let sub_roots = &scan.sub_roots;
     if sub_roots.is_empty() {
         return Ok(());
     }
     let mut syn: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for sub_root in &sub_roots {
-        let type_dirs = match std::fs::read_dir(sub_root) {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
-        for td in type_dirs.filter_map(|e| e.ok()) {
-            let tdir = td.path();
-            if !tdir.is_dir() {
-                continue;
-            }
-            let files = match std::fs::read_dir(&tdir) {
-                Ok(r) => r,
-                Err(_) => continue,
-            };
-            for f in files.filter_map(|e| e.ok()) {
-                let p = f.path();
-                if !p.is_file() || p.extension().and_then(|x| x.to_str()) != Some("xml") {
-                    continue;
-                }
-                let content = match std::fs::read_to_string(&p) {
-                    Ok(c) => c,
-                    Err(_) => continue,
-                };
-                if let Some((mt, nm, Some(s))) = parse_object_header_xml(&content) {
+    for sub_root in sub_roots {
+        // Шапки корневых XML всех папок типов области уже разобраны единым
+        // чтением (`harvest.rs`) — берём готовые (meta_type, name, synonym).
+        for obj in harvest
+            .objects
+            .iter()
+            .filter(|o| scan.sub_root_of(&o.path) == Some(sub_root.as_path()))
+        {
+            if let Some((mt, nm)) = &obj.header {
+                if let Some(s) = &obj.synonym {
                     if !s.is_empty() {
-                        syn.entry(format!("{}.{}", mt, nm)).or_insert(s);
+                        syn.entry(format!("{}.{}", mt, nm))
+                            .or_insert_with(|| s.clone());
                     }
                 }
             }
@@ -956,20 +1048,11 @@ pub(crate) fn index_object_synonyms(repo_root: &Path, conn: &rusqlite::Connectio
         // объектов. Верхнеуровневые повторно не перетираются: `or_insert`.
         let subsystems_dir = sub_root.join("Subsystems");
         if subsystems_dir.is_dir() {
-            for entry in WalkDir::new(&subsystems_dir).into_iter().filter_map(|e| e.ok()) {
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-                let p = entry.path();
-                if p.extension().and_then(|x| x.to_str()) != Some("xml") {
-                    continue;
-                }
-                // Только файлы-определения подсистем (Ext/Forms и прочее — мимо).
-                if p.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str())
-                    != Some("Subsystems")
-                {
-                    continue;
-                }
+            for p in scan
+                .nested_subsystems
+                .iter()
+                .filter(|p| p.starts_with(&subsystems_dir))
+            {
                 let content = match std::fs::read_to_string(p) {
                     Ok(c) => c,
                     Err(_) => continue,
@@ -985,9 +1068,8 @@ pub(crate) fn index_object_synonyms(repo_root: &Path, conn: &rusqlite::Connectio
 
     let _ = conn.execute("ROLLBACK", []); // защита от cascade-ошибки
     conn.execute("BEGIN", [])?;
-    let mut stmt = conn.prepare(
-        "UPDATE metadata_objects SET synonym = ? WHERE repo = ? AND full_name = ?",
-    )?;
+    let mut stmt =
+        conn.prepare("UPDATE metadata_objects SET synonym = ? WHERE repo = ? AND full_name = ?")?;
     let mut filled = 0usize;
     for (full_name, synonym) in &syn {
         filled += stmt.execute(params![synonym, REPO_DEFAULT, full_name])?;
@@ -1004,7 +1086,6 @@ pub(crate) fn index_object_synonyms(repo_root: &Path, conn: &rusqlite::Connectio
     tracing::info!("object_synonyms: заполнен synonym у {} объектов", filled);
     Ok(())
 }
-
 
 /// Полный проход механического обогащения термов (без LLM): по каждому `.bsl`
 /// репо разобрать шапку модуля и описания процедур, записать шапку в
@@ -1028,7 +1109,6 @@ pub(crate) fn index_procedure_terms(repo_root: &Path, conn: &rusqlite::Connectio
     tracing::info!("procedure_terms: механически обогащено {} процедур", filled);
     Ok(())
 }
-
 
 /// Тот же терм-проход, но текст модулей берётся не с диска, а из сохранённого
 /// в базе содержимого файлов (`file_contents`, zstd). Нужен миграции
@@ -1059,7 +1139,6 @@ pub(crate) fn rebuild_procedure_terms_from_db(conn: &rusqlite::Connection) -> Re
     Ok(filled)
 }
 
-
 /// Разжать текст `.bsl` из `file_contents` по repo-relative пути.
 /// `None` — записи нет, файл oversize или blob повреждён.
 fn read_module_lines_from_db(conn: &rusqlite::Connection, rel: &str) -> Option<Vec<String>> {
@@ -1083,7 +1162,10 @@ fn read_module_lines_from_db(conn: &rusqlite::Connection, rel: &str) -> Option<V
         .flatten()?;
     let mut decoder = zstd::stream::read::Decoder::new(&blob[..]).ok()?;
     let mut out = Vec::new();
-    let read = (&mut decoder).take(MAX_DECOMPRESSED + 1).read_to_end(&mut out).ok()?;
+    let read = (&mut decoder)
+        .take(MAX_DECOMPRESSED + 1)
+        .read_to_end(&mut out)
+        .ok()?;
     if read as u64 > MAX_DECOMPRESSED {
         return None;
     }
@@ -1091,16 +1173,12 @@ fn read_module_lines_from_db(conn: &rusqlite::Connection, rel: &str) -> Option<V
     Some(text.lines().map(String::from).collect())
 }
 
-
 /// Массовая вставка термов со снятыми FTS-триггерами: триграммный токенайзер
 /// срабатывал бы построчно на сотнях тысяч строк (доминирующая стоимость
 /// слоя), а один `rebuild` перестраивает индекс целиком за проход. Триггеры
 /// возвращаются ВСЕГДА, даже если тело упало, — иначе инкрементальный путь
 /// после сброса на диск потеряет синхронизацию FTS.
-fn with_fts_bulk<T>(
-    conn: &rusqlite::Connection,
-    body: impl FnOnce() -> Result<T>,
-) -> Result<T> {
+fn with_fts_bulk<T>(conn: &rusqlite::Connection, body: impl FnOnce() -> Result<T>) -> Result<T> {
     conn.execute_batch(crate::schema::PE_FTS_TRIGGERS_DROP)?;
     let result = body();
     if result.is_err() {
@@ -1110,7 +1188,9 @@ fn with_fts_bulk<T>(
         let _ = conn.execute("ROLLBACK", []);
     }
     let rebuilt = conn
-        .execute_batch("INSERT INTO fts_procedure_enrichment(fts_procedure_enrichment) VALUES('rebuild');")
+        .execute_batch(
+            "INSERT INTO fts_procedure_enrichment(fts_procedure_enrichment) VALUES('rebuild');",
+        )
         .map_err(anyhow::Error::from);
     let recreated = conn
         .execute_batch(crate::schema::PE_FTS_TRIGGERS_DDL)
@@ -1118,7 +1198,6 @@ fn with_fts_bulk<T>(
     // Ошибка тела важнее ошибок восстановления, поэтому она идёт первой.
     result.and_then(|v| rebuilt.and(recreated).map(|_| v))
 }
-
 
 /// Общий проход сборки механических термов: пройти все `.bsl` репо, разобрать
 /// шапку модуля и описания процедур, переписать `module_enrichment` и свои
@@ -1160,10 +1239,17 @@ where
              WHERE fl.path LIKE '%.bsl' ORDER BY fl.path, f.line_start",
         )?;
         let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
         })?;
         for (path, name, line_start) in rows.flatten() {
-            procs_by_path.entry(path).or_default().push((name, line_start));
+            procs_by_path
+                .entry(path)
+                .or_default()
+                .push((name, line_start));
         }
     }
 
@@ -1188,7 +1274,10 @@ where
         )?;
         // Шапки модулей заполняет только механика — своей подписи для
         // выборочного удаления не требуется.
-        conn.execute("DELETE FROM module_enrichment WHERE repo = ?1", params![REPO_DEFAULT])?;
+        conn.execute(
+            "DELETE FROM module_enrichment WHERE repo = ?1",
+            params![REPO_DEFAULT],
+        )?;
         let mut filled = 0usize;
         {
             let mut ins_proc = conn.prepare(
@@ -1259,7 +1348,6 @@ where
     })
 }
 
-
 /// Сборка механических термов из staging (`_proc_terms_staging` и
 /// `_module_header_staging`, наполнены parse-collector'ом в фазе параллельного
 /// парсинга) — БЕЗ повторного чтения .bsl с диска. Синоним объекта
@@ -1283,9 +1371,8 @@ pub(crate) fn build_procedure_terms_from_staging(conn: &rusqlite::Connection) ->
         // Шапки модулей: путь → (проза, теги, зависимости). Теги отсюда идут
         // в термы процедур этого же файла.
         let headers: Vec<(String, String, String, String)> = {
-            let mut stmt = conn.prepare(
-                "SELECT path, header, tags, depends FROM _module_header_staging",
-            )?;
+            let mut stmt =
+                conn.prepare("SELECT path, header, tags, depends FROM _module_header_staging")?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -1308,7 +1395,19 @@ pub(crate) fn build_procedure_terms_from_staging(conn: &rusqlite::Connection) ->
             })
             .collect();
 
-        let staged: Vec<(String, String, Option<String>, Option<String>, String, String, String, i64)> = {
+        // (proc_key, proc_name, object_meta_type, object_name, comment_prose,
+        //  comment_head, comment_tags, comment_len)
+        type StagedProcedureTerms = (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+            String,
+            i64,
+        );
+        let staged: Vec<StagedProcedureTerms> = {
             let mut stmt = conn.prepare("SELECT proc_key, proc_name, object_meta_type, object_name, comment_prose, comment_head, comment_tags, comment_len FROM _proc_terms_staging")?;
             let rows = stmt.query_map([], |r| {
                 Ok((
@@ -1332,8 +1431,14 @@ pub(crate) fn build_procedure_terms_from_staging(conn: &rusqlite::Connection) ->
 
         let _ = conn.execute("ROLLBACK", []); // защита от cascade-ошибки
         conn.execute("BEGIN", [])?;
-        conn.execute("DELETE FROM procedure_enrichment WHERE repo = ?1 AND signature LIKE 'mech:%'", params![REPO_DEFAULT])?;
-        conn.execute("DELETE FROM module_enrichment WHERE repo = ?1", params![REPO_DEFAULT])?;
+        conn.execute(
+            "DELETE FROM procedure_enrichment WHERE repo = ?1 AND signature LIKE 'mech:%'",
+            params![REPO_DEFAULT],
+        )?;
+        conn.execute(
+            "DELETE FROM module_enrichment WHERE repo = ?1",
+            params![REPO_DEFAULT],
+        )?;
         let mut filled = 0usize;
         {
             let mut ins_mod = conn.prepare(
@@ -1344,7 +1449,13 @@ pub(crate) fn build_procedure_terms_from_staging(conn: &rusqlite::Connection) ->
             )?;
             for (path, header, tags, depends) in &headers {
                 ins_mod.execute(params![
-                    REPO_DEFAULT, path, header, tags, depends, MECH_SIGNATURE, now
+                    REPO_DEFAULT,
+                    path,
+                    header,
+                    tags,
+                    depends,
+                    MECH_SIGNATURE,
+                    now
                 ])?;
             }
         }
@@ -1354,8 +1465,16 @@ pub(crate) fn build_procedure_terms_from_staging(conn: &rusqlite::Connection) ->
                  (repo, proc_key, terms, tags, comment_head, comment_len, signature, updated_at) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(repo, proc_key) DO NOTHING",
             )?;
-            for (proc_key, proc_name, object_meta_type, object_name, prose, head, tags, len_chars)
-                in &staged
+            for (
+                proc_key,
+                proc_name,
+                object_meta_type,
+                object_name,
+                prose,
+                head,
+                tags,
+                len_chars,
+            ) in &staged
             {
                 let synonym = match (object_meta_type, object_name) {
                     (Some(mt), Some(nm)) => syn.get(&format!("{}.{}", mt, nm)).map(String::as_str),
@@ -1421,11 +1540,38 @@ pub(crate) fn build_procedure_terms_from_staging(conn: &rusqlite::Connection) ->
     })
 }
 
-
-pub(crate) fn index_metadata_forms(repo_root: &Path, conn: &rusqlite::Connection) -> Result<()> {
+pub(crate) fn index_metadata_forms(scan: &RepoScan, conn: &rusqlite::Connection) -> Result<()> {
     // Ищем `Form.xml` в любом дочернем `Forms/<Name>/[Ext/]Form.xml`.
     // Имя владельца восстанавливается из пути: ищем сегмент под
     // `Forms/`, значит путь выглядит как `<...>/<MetaType>/<OwnerName>/Forms/<FormName>/...Form.xml`.
+    // Список файлов уже собран единым обходом (`scan.rs`). Разбор независимых
+    // файлов — параллельно, запись — серийно.
+    let repo_root = &scan.repo_root;
+    use rayon::prelude::*;
+    let entries: Vec<(String, String, String)> = scan
+        .form_xmls
+        .par_iter()
+        .filter_map(|path| {
+            // Path: .../<MetaType>/<OwnerName>/Forms/<FormName>/[Ext/]Form.xml
+            let (owner_full, form_name) = decode_form_path(repo_root, path)?;
+            let handlers = match parse_form_file(path) {
+                Ok(h) => h,
+                Err(e) => {
+                    tracing::warn!("parse_form_file({}): {}", path.display(), e);
+                    return None;
+                }
+            };
+            let handlers_json = match crate::xml::forms::handlers_to_json(&handlers) {
+                Ok(j) => j,
+                Err(e) => {
+                    tracing::warn!("handlers_to_json({}): {}", path.display(), e);
+                    return None;
+                }
+            };
+            Some((owner_full, form_name, handlers_json))
+        })
+        .collect();
+
     let mut count = 0usize;
     let _ = conn.execute("ROLLBACK", []); // защита от cascade-ошибки
     conn.execute("BEGIN", [])?;
@@ -1442,32 +1588,7 @@ pub(crate) fn index_metadata_forms(repo_root: &Path, conn: &rusqlite::Connection
          VALUES (?, ?, ?, ?)",
     )?;
 
-    for entry in WalkDir::new(repo_root)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-    {
-        let path = entry.path();
-        let file_name = match path.file_name().and_then(|n| n.to_str()) {
-            Some(n) => n,
-            None => continue,
-        };
-        if file_name != "Form.xml" {
-            continue;
-        }
-        // Path: .../<MetaType>/<OwnerName>/Forms/<FormName>/[Ext/]Form.xml
-        let (owner_full, form_name) = match decode_form_path(repo_root, path) {
-            Some(t) => t,
-            None => continue,
-        };
-        let handlers = match parse_form_file(path) {
-            Ok(h) => h,
-            Err(e) => {
-                tracing::warn!("parse_form_file({}): {}", path.display(), e);
-                continue;
-            }
-        };
-        let handlers_json = crate::xml::forms::handlers_to_json(&handlers)?;
+    for (owner_full, form_name, handlers_json) in entries {
         stmt.execute(params![
             REPO_DEFAULT,
             &owner_full,
@@ -1489,7 +1610,6 @@ pub(crate) fn index_metadata_forms(repo_root: &Path, conn: &rusqlite::Connection
     Ok(())
 }
 
-
 /// Макеты, принадлежащие объектам (`<Вид>/<Объект>/Templates/<Имя>.xml`), —
 /// в перечень объектов отдельными строками `<Вид>.<Объект>.Template.<Имя>`.
 /// Общие макеты (папка `CommonTemplates`) сюда не попадают: они объекты
@@ -1505,27 +1625,19 @@ pub(crate) fn index_metadata_forms(repo_root: &Path, conn: &rusqlite::Connection
 ///
 /// Идемпотентно: DELETE своих строк репо + INSERT. Обязана идти ПОСЛЕ
 /// `index_metadata_objects` — та чистит весь перечень репо целиком.
-pub(crate) fn index_object_templates(repo_root: &Path, conn: &rusqlite::Connection) -> Result<()> {
-    let mut rows: Vec<TemplateRow> = Vec::new();
-    for entry in WalkDir::new(repo_root)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-    {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("xml") {
-            continue;
-        }
-        // Описание макета лежит ПРЯМО в папке `Templates` объекта:
-        // `<...>/<ПапкаВида>/<Объект>/Templates/<Имя>.xml`. Всё остальное
-        // внутри (`<Имя>/Ext/Template.xml` — само содержимое) пропускаем.
-        if path.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()) != Some("Templates") {
-            continue;
-        }
-        if let Some(row) = template_row_from_path(repo_root, path) {
-            rows.push(row);
-        }
-    }
+pub(crate) fn index_object_templates(scan: &RepoScan, conn: &rusqlite::Connection) -> Result<()> {
+    let repo_root = &scan.repo_root;
+    // Список описаний макетов уже собран единым обходом: это XML, лежащий
+    // ПРЯМО в папке `Templates` (`<...>/<ПапкаВида>/<Объект>/Templates/<Имя>.xml`).
+    // Всё остальное внутри (`<Имя>/Ext/Template.xml` — само содержимое) обход
+    // в эту категорию не относит. Файлы независимы — разбираем параллельно,
+    // пишем серийно (SQLite — один писатель).
+    use rayon::prelude::*;
+    let rows: Vec<TemplateRow> = scan
+        .template_descriptors
+        .par_iter()
+        .filter_map(|path| template_row_from_path(repo_root, path))
+        .collect();
 
     let _ = conn.execute("ROLLBACK", []); // защита от cascade-ошибки
     conn.execute("BEGIN", [])?;
@@ -1569,29 +1681,47 @@ pub(crate) struct TemplateRow {
     content_size: Option<u64>,
 }
 
-/// Двоичное ли содержимое макета — по расширению файла. Такие в текстовый
-/// индекс не попадают в принципе, и списывать это на предел размера неверно.
-fn is_binary_template_content(rel: &str) -> bool {
-    let ext = rel.rsplit('.').next().unwrap_or_default().to_lowercase();
-    !matches!(ext.as_str(), "xml" | "txt" | "html" | "htm" | "json" | "css" | "js")
+/// Как содержимое макета относится к текстовому индексу — по расширению файла.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TemplateContentKind {
+    /// Текст (XML схемы компоновки, `txt` и прочее) — индексируется общими
+    /// правилами, вплоть до предела размера.
+    Text,
+    /// Табличный документ (`.mxlx` в 1C:EDT, `.mxl`): разметка ячеек, искать
+    /// по ней нечего, а печатные формы доходят до 79 МБ.
+    Spreadsheet,
+    /// Двоичные данные и внешние компоненты — в индекс не попадают в принципе.
+    Binary,
 }
 
-/// Файл с содержимым макета: `Templates/<Имя>/Ext/Template.<чем-то>`.
+fn template_content_kind(rel: &str) -> TemplateContentKind {
+    let ext = rel.rsplit('.').next().unwrap_or_default().to_lowercase();
+    match ext.as_str() {
+        "xml" | "txt" | "html" | "htm" | "json" | "css" | "js" | "dcs" => TemplateContentKind::Text,
+        "mxlx" | "mxl" => TemplateContentKind::Spreadsheet,
+        _ => TemplateContentKind::Binary,
+    }
+}
+
+/// Файл с содержимым макета, лежащий в папке `dir`: первый файл с именем
+/// `Template.<что угодно>`.
 ///
 /// Расширение зависит от вида макета и по имени не угадывается: табличный
-/// документ и схема компоновки лежат в `.xml`, текстовый документ — в `.txt`,
-/// двоичные данные и внешние компоненты — в своих форматах. Поэтому смотрим,
-/// что реально лежит в папке, а не подставляем `.xml` всем подряд.
-fn template_content_path(descriptor: &Path) -> Option<std::path::PathBuf> {
-    let ext_dir = descriptor.with_extension("").join("Ext");
-    let entries = std::fs::read_dir(&ext_dir).ok()?;
+/// документ и схема компоновки лежат в `.xml`, в выгрузке 1C:EDT — в `.mxlx`
+/// и `.dcs`, текстовый документ — в `.txt`, двоичные данные и внешние
+/// компоненты — в своих форматах. Поэтому смотрим, что реально лежит в папке.
+pub(crate) fn template_content_in_dir(dir: &Path) -> Option<std::path::PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
     entries
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .find(|p| {
-            p.is_file()
-                && p.file_stem().and_then(|s| s.to_str()) == Some("Template")
-        })
+        .find(|p| p.is_file() && p.file_stem().and_then(|s| s.to_str()) == Some("Template"))
+}
+
+/// Файл с содержимым макета формата Конфигуратора:
+/// `Templates/<Имя>/Ext/Template.<чем-то>`.
+fn template_content_path(descriptor: &Path) -> Option<std::path::PathBuf> {
+    template_content_in_dir(&descriptor.with_extension("").join("Ext"))
 }
 
 /// Собрать паспорт макета по пути его описания. `None` — файл не читается,
@@ -1621,6 +1751,34 @@ pub(crate) fn template_row_from_path(repo_root: &Path, path: &Path) -> Option<Te
     })
 }
 
+/// Собрать паспорт макета по данным EDT: описание макета лежит не отдельным
+/// файлом `Templates/<Имя>.xml`, а элементом `<templates>` в `.mdo` объекта-
+/// владельца, содержимое — в `Templates/<Имя>/Template.<расширение>`
+/// (расширение зависит от вида: `.dcs` у схемы компоновки, `.mxlx` у
+/// табличного документа).
+pub(crate) fn template_row_from_edt(
+    repo_root: &Path,
+    owner_full_name: &str,
+    obj_dir: &Path,
+    t: &MdoTemplate,
+) -> TemplateRow {
+    let content_path = template_content_in_dir(&obj_dir.join("Templates").join(&t.name));
+    let content_size = content_path
+        .as_ref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len());
+    let content_rel = content_path.as_ref().map(|p| rel_path(repo_root, p));
+    TemplateRow {
+        full_name: format!("{}.Template.{}", owner_full_name, t.name),
+        name: t.name.clone(),
+        synonym: t.synonym.clone(),
+        owner_full_name: owner_full_name.to_string(),
+        template_type: Some(t.template_type.clone()),
+        content_rel,
+        content_size,
+    }
+}
+
 /// Записать паспорт макета в перечень. Возвращает (сколько строк добавлено,
 /// проиндексировано ли содержимое). Транзакцию ведёт вызывающий.
 ///
@@ -1632,7 +1790,9 @@ pub(crate) fn insert_template_row(
 ) -> Result<(usize, bool)> {
     let content_indexed = match &row.content_rel {
         Some(rel) => conn
-            .query_row("SELECT 1 FROM files WHERE path = ?1", params![rel], |_| Ok(()))
+            .query_row("SELECT 1 FROM files WHERE path = ?1", params![rel], |_| {
+                Ok(())
+            })
             .is_ok(),
         None => false,
     };
@@ -1655,7 +1815,11 @@ pub(crate) fn insert_template_row(
         // разные ответы на вопрос «а что с этим делать».
         passport["content_note"] = serde_json::json!(match &row.content_rel {
             None => "у макета нет файла содержимого в выгрузке — есть только его описание",
-            Some(rel) if is_binary_template_content(rel) =>
+            Some(rel) if template_content_kind(rel) == TemplateContentKind::Spreadsheet =>
+                "табличный документ (.mxlx / .mxl) в индекс не берётся: \
+                 печатные формы доходят до 79 МБ, искать по разметке ячеек нечего; \
+                 сам макет существует",
+            Some(rel) if template_content_kind(rel) == TemplateContentKind::Binary =>
                 "содержимое макета двоичное (внешняя компонента, двоичные данные) — \
                  в индекс не берётся; сам макет существует",
             Some(_) =>
@@ -1692,15 +1856,21 @@ pub(crate) fn template_owner_from_path(path: &Path) -> Option<String> {
         .iter()
         .find(|(plural, _)| *plural == folder)
         .map(|(_, singular)| *singular)?;
-    Some(format!("{}.{}", meta_type, object))
+    Some(format!(
+        "{}.{}",
+        meta_type,
+        object.nfc().collect::<String>()
+    ))
 }
 
-
-pub(crate) fn index_event_subscriptions(repo_root: &Path, conn: &rusqlite::Connection) -> Result<()> {
+pub(crate) fn index_event_subscriptions(
+    scan: &RepoScan,
+    conn: &rusqlite::Connection,
+) -> Result<()> {
+    index_subscription_defined_types(scan, conn)?;
     // Подписки на события могут быть в нескольких sub-config'ах
     // (base/EventSubscriptions/, extensions/<EF_X>/EventSubscriptions/...).
-    // Обходим всё дерево рекурсивно (max_depth защищает от случайных
-    // глубоко вложенных fixture-файлов, как и в index_metadata_objects).
+    // Список файлов уже собран единым обходом с проверкой корня области.
     let mut count = 0usize;
     let _ = conn.execute("ROLLBACK", []); // защита от cascade-ошибки
     conn.execute("BEGIN", [])?;
@@ -1708,50 +1878,16 @@ pub(crate) fn index_event_subscriptions(repo_root: &Path, conn: &rusqlite::Conne
         "DELETE FROM event_subscriptions WHERE repo = ?",
         params![REPO_DEFAULT],
     )?;
-    let mut stmt = conn.prepare(
-        "INSERT OR IGNORE INTO event_subscriptions (repo, name, event, handler_module, handler_proc, sources_json) \
-         VALUES (?, ?, ?, ?, ?, ?)",
-    )?;
-
-    for entry in WalkDir::new(repo_root)
-        .max_depth(4) // root/<sub>/EventSubscriptions/<file>.xml = depth 3, +запас
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
-        let path = entry.path();
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        if path.extension().and_then(|e| e.to_str()) != Some("xml") {
-            continue;
-        }
-        // Должен лежать внутри директории `EventSubscriptions/`.
-        let in_event_subs_dir = path
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            == Some("EventSubscriptions");
-        if !in_event_subs_dir {
-            continue;
-        }
+    for path in &scan.event_sub_xmls {
         match parse_event_subscription_file(path) {
             Ok(Some(sub)) => {
-                let sources_json = serde_json::to_string(&sub.sources)?;
-                stmt.execute(params![
-                    REPO_DEFAULT,
-                    &sub.name,
-                    &sub.event,
-                    &sub.handler_module,
-                    &sub.handler_proc,
-                    &sources_json,
-                ])?;
+                insert_event_subscription(&scan.repo_root, conn, path, &sub)?;
                 count += 1;
             }
             Ok(None) => {}
             Err(e) => tracing::warn!("parse_event_subscription_file({}): {}", path.display(), e),
         }
     }
-    drop(stmt);
     conn.execute("COMMIT", [])?;
 
     code_index_core::logging::stage_detail(code_index_core::logging::plural(
@@ -1764,13 +1900,13 @@ pub(crate) fn index_event_subscriptions(repo_root: &Path, conn: &rusqlite::Conne
     Ok(())
 }
 
-
 /// Ссылки форм на объекты (XML-слой): рёбра `data_links` видов `form_*` от
 /// канонического владельца формы и обращения `form_query` из ручных запросов
 /// динамических списков → `metadata_code_usages`. Полный пересбор своих строк
 /// (DELETE по видам + INSERT) — идемпотентно. Строго ПОСЛЕ `index_data_links`:
 /// та сносит все рёбра репо и пишет объектные.
-pub(crate) fn index_form_refs(repo_root: &Path, conn: &rusqlite::Connection) -> Result<()> {
+pub(crate) fn index_form_refs(scan: &RepoScan, conn: &rusqlite::Connection) -> Result<()> {
+    let repo_root = &scan.repo_root;
     let _ = conn.execute("ROLLBACK", []);
     conn.execute("BEGIN", [])?;
     delete_form_refs_all(conn)?;
@@ -1778,15 +1914,10 @@ pub(crate) fn index_form_refs(repo_root: &Path, conn: &rusqlite::Connection) -> 
     let mut forms = 0usize;
     let mut edges = 0usize;
     let mut usages = 0usize;
-    for entry in WalkDir::new(repo_root)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-    {
-        let path = entry.path();
-        if path.file_name().and_then(|n| n.to_str()) != Some("Form.xml") {
-            continue;
-        }
+    // Список `Form.xml` уже собран единым обходом (`scan.rs`) — с теми же
+    // исключениями каталогов, что и у остальных фаз XML-слоя.
+    for path in &scan.form_xmls {
+        let path = path.as_path();
         let (owner_full, form_name) = match form_owner_canonical(repo_root, path) {
             Some(t) => t,
             None => continue,
@@ -1879,7 +2010,7 @@ pub(crate) fn insert_form_refs(
              VALUES (?, ?, ?, ?, ?, ?, ?)",
         )?;
         for (line, text) in &refs.queries {
-            for u in extract_query_usages(text, *line, "form_query") {
+            for u in crate::code_usages::extract_query_text_usages(text, *line, "form_query") {
                 stmt.execute(params![
                     REPO_DEFAULT,
                     &u.object_ref,
@@ -1894,114 +2025,4 @@ pub(crate) fn insert_form_refs(
         }
     }
     Ok((edges, usages))
-}
-
-
-/// Запросы схем компоновки данных (XML-слой) → обращения `dcs_query` в
-/// `metadata_code_usages`. Содержимое макета лежит в
-/// `Templates/<Имя>/Ext/Template.xml` (у общих макетов — `CommonTemplates/`);
-/// какого оно рода, видно по корневому тегу, поэтому сначала читаются первые
-/// байты, и целиком читаются только схемы компоновки: макеты печатных форм
-/// бывают по десятки мегабайт. Полный пересбор своих строк — идемпотентно.
-pub(crate) fn index_dcs_query_usages(repo_root: &Path, conn: &rusqlite::Connection) -> Result<()> {
-    let _ = conn.execute("ROLLBACK", []);
-    conn.execute("BEGIN", [])?;
-    conn.execute(
-        "DELETE FROM metadata_code_usages WHERE repo = ?1 AND usage_kind = 'dcs_query'",
-        params![REPO_DEFAULT],
-    )?;
-
-    let mut schemas = 0usize;
-    let mut total = 0usize;
-    for entry in WalkDir::new(repo_root)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-    {
-        let path = entry.path();
-        if !is_template_content_path(path) {
-            continue;
-        }
-        let content = match read_dcs_content(path) {
-            Some(c) => c,
-            None => continue,
-        };
-        let queries = match parse_dcs_queries(&content) {
-            Ok(q) => q,
-            Err(e) => {
-                tracing::warn!("parse_dcs_queries({}): {}", path.display(), e);
-                continue;
-            }
-        };
-        if queries.is_empty() {
-            continue;
-        }
-        schemas += 1;
-        total += insert_dcs_usages(conn, &rel_path(repo_root, path), &queries)?;
-    }
-    conn.execute("COMMIT", [])?;
-
-    code_index_core::logging::stage_detail(code_index_core::logging::plural(
-        total as u64,
-        "обращение",
-        "обращения",
-        "обращений",
-    ));
-    tracing::info!(
-        "dcs_query_usages: {} обращений из {} схем компоновки",
-        total,
-        schemas
-    );
-    Ok(())
-}
-
-/// Содержимое макета — `Template.xml` внутри `Ext/` (описание макета лежит
-/// уровнем выше, в `Templates/<Имя>.xml`, и разбирается отдельно).
-pub(crate) fn is_template_content_path(path: &Path) -> bool {
-    path.file_name().and_then(|n| n.to_str()) == Some("Template.xml")
-        && path.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()) == Some("Ext")
-}
-
-/// Прочитать содержимое макета, если это схема компоновки; иначе `None`.
-/// Решение принимается по первым байтам, чтобы не читать целиком макеты
-/// табличных документов.
-pub(crate) fn read_dcs_content(path: &Path) -> Option<String> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(path).ok()?;
-    let mut head = vec![0u8; 2048];
-    let n = f.read(&mut head).ok()?;
-    if !is_dcs_template(&String::from_utf8_lossy(&head[..n])) {
-        return None;
-    }
-    std::fs::read_to_string(path).ok()
-}
-
-/// Записать обращения из запросов одной схемы компоновки. Возвращает число
-/// строк. Транзакцию ведёт вызывающий.
-pub(crate) fn insert_dcs_usages(
-    conn: &rusqlite::Connection,
-    rel: &str,
-    queries: &[(usize, String)],
-) -> Result<usize> {
-    let mut stmt = conn.prepare(
-        "INSERT INTO metadata_code_usages \
-         (repo, object_ref, object_ref_key, member_path, usage_kind, file_path, line) \
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
-    )?;
-    let mut n = 0usize;
-    for (line, text) in queries {
-        for u in extract_query_usages(text, *line, "dcs_query") {
-            stmt.execute(params![
-                REPO_DEFAULT,
-                &u.object_ref,
-                &u.object_ref_key,
-                &u.member_path,
-                u.usage_kind,
-                rel,
-                u.line as i64,
-            ])?;
-            n += 1;
-        }
-    }
-    Ok(n)
 }

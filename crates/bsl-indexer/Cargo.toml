@@ -16,18 +16,18 @@ path = "src/main.rs"
 # Cargo features. Прокидываются в bsl-extension. Базовая сборка без
 # features валидна — `bsl-indexer enrich` тогда возвращает понятную
 # ошибку «фича не собрана». CI (этап 7-8) собирает релизный артефакт
-# с `--features enrichment[,embeddings]`.
+# с `--features enrichment`.
 [features]
 default = []
 enrichment = ["bsl-extension/enrichment"]
 
 [dependencies]
 # Ядро code-index — даёт CLI-конструкцию, реестры и MCP-сервер.
-code-index-core = { path = "../code-index-core" }
+code-index-core = { path = "../code-index-core", version = "=1.19.12" }
 
 # Расширение для 1С — регистрируется в `main()` и активируется
 # conditional registration'ом при наличии `language = "bsl"` в TOML.
-bsl-extension = { path = "../bsl-extension" }
+bsl-extension = { path = "../bsl-extension", version = "=1.19.12" }
 
 # Те же runtime-зависимости, что у публичного code-index.
 clap = { workspace = true }
@@ -40,3 +40,6 @@ axum = { workspace = true }
 [dev-dependencies]
 # Временный CODE_INDEX_HOME для тестов запуска бинарника (tests/).
 tempfile = { workspace = true }
+
+[build-dependencies]
+winresource = { version = "0.1.31", default-features = false }

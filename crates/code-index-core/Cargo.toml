@@ -41,7 +41,7 @@ tree-sitter-swift = { workspace = true }
 # Единый слой разбора BSL (нормализация под дефекты грамматики tree-sitter-bsl).
 # Вендоренная копия крейта из репозитория Bsl-context — code-index собирается
 # самодостаточно, без завязки на соседний каталог на диске.
-bsl-parse = { path = "../bsl-parse" }
+bsl-parse = { path = "../bsl-parse", version = "0.8.0" }
 
 # XML-парсинг (для выгрузок 1С — пока в core, на этапе 2 переедет в bsl-extension)
 quick-xml = { workspace = true }
@@ -51,6 +51,7 @@ rusqlite = { workspace = true }
 
 # Сжатие content code-файлов (Phase 2: file_contents)
 zstd = { workspace = true }
+unicode-normalization = { workspace = true }
 
 # Сериализация
 serde = { workspace = true }
@@ -85,7 +86,7 @@ sysinfo = { workspace = true }
 
 # Утилиты
 hex = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 
 # HTTP
 axum = { workspace = true }

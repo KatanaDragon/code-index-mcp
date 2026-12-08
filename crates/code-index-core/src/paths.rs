@@ -41,8 +41,8 @@ pub fn simplify(path: &Path) -> PathBuf {
     if let Some(rest) = s.strip_prefix(r"\\?\") {
         // Обычная форма — только `X:\…`, где `X` — буква диска.
         let mut chars = rest.chars();
-        let looks_like_disk = matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
-            && chars.next() == Some(':');
+        let looks_like_disk =
+            matches!(chars.next(), Some(c) if c.is_ascii_alphabetic()) && chars.next() == Some(':');
         if looks_like_disk {
             return PathBuf::from(rest);
         }
@@ -62,7 +62,9 @@ pub fn canonicalize(path: &Path) -> PathBuf {
     // через этот хелпер — иначе verbatim-путь просочится в ФС или SQLite.
     #[allow(clippy::disallowed_methods)]
     let resolved = std::fs::canonicalize(path);
-    resolved.map(|p| simplify(&p)).unwrap_or_else(|_| simplify(path))
+    resolved
+        .map(|p| simplify(&p))
+        .unwrap_or_else(|_| simplify(path))
 }
 
 /// Путь записан в verbatim-форме (`\\?\`)?
@@ -94,7 +96,10 @@ mod tests {
 
     #[test]
     fn strips_verbatim_disk_prefix() {
-        assert_eq!(simplify(Path::new(r"\\?\C:\Repo\src")), PathBuf::from(r"C:\Repo\src"));
+        assert_eq!(
+            simplify(Path::new(r"\\?\C:\Repo\src")),
+            PathBuf::from(r"C:\Repo\src")
+        );
     }
 
     #[test]
@@ -109,7 +114,10 @@ mod tests {
     #[test]
     fn leaves_plain_and_unc_paths_untouched() {
         assert_eq!(simplify(Path::new(r"C:\Repo")), PathBuf::from(r"C:\Repo"));
-        assert_eq!(simplify(Path::new(r"\\srv\share\x")), PathBuf::from(r"\\srv\share\x"));
+        assert_eq!(
+            simplify(Path::new(r"\\srv\share\x")),
+            PathBuf::from(r"\\srv\share\x")
+        );
         assert_eq!(simplify(Path::new("/usr/src")), PathBuf::from("/usr/src"));
     }
 
@@ -124,7 +132,11 @@ mod tests {
     fn canonicalize_of_existing_path_has_no_prefix() {
         let dir = std::env::temp_dir();
         let canon = canonicalize(&dir);
-        assert!(!is_verbatim(&canon), "канонический путь не должен быть verbatim: {}", canon.display());
+        assert!(
+            !is_verbatim(&canon),
+            "канонический путь не должен быть verbatim: {}",
+            canon.display()
+        );
         assert!(!canon.as_os_str().is_empty());
     }
 

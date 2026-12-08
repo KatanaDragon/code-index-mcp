@@ -80,6 +80,9 @@ pub enum PathStatus {
     Ready,
     /// Watcher обрабатывает батч изменений файлов.
     ReindexingBatch,
+    /// Ядро пачки зафиксировано и видно читателям, досчитывается надстройка
+    /// языка (граф вызовов, связи с метаданными).
+    ReindexingExtras,
     /// Ошибка — детали в поле `error`.
     Error,
 }
@@ -140,6 +143,14 @@ pub struct ReloadResponse {
     pub changed: Vec<PathBuf>,
     /// Пути, которые остались без изменений.
     pub unchanged: Vec<PathBuf>,
+    /// Что нужно сделать снаружи, чтобы правка заработала. Пусто — ничего.
+    ///
+    /// `[[paths]]` демон применяет сам, но `serve` держит СВОЙ снимок
+    /// "алиас → база", снятый при старте: в режиме `--path` путь, добавленный
+    /// в daemon.toml, инструментам не виден, и они отвечают `unknown_repo`
+    /// (issue #23). Честный ответ важнее молчания.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restart_required: Vec<String>,
     /// Сообщение об ошибке чтения конфига, если reload провалился.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -162,10 +173,7 @@ pub struct StopResponse {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ToolUnavailable {
     /// Первичная или массовая переиндексация в процессе.
-    Indexing {
-        progress: Progress,
-        message: String,
-    },
+    Indexing { progress: Progress, message: String },
     /// Запрошенная папка не в конфиге демона.
     NotStarted { message: String },
     /// Алиаса репозитория не существует — опечатка в имени.
@@ -210,14 +218,30 @@ mod tests {
         })
         .unwrap();
 
-        assert!(unknown.contains("\"status\":\"unknown_repo\""), "{}", unknown);
-        assert!(not_started.contains("\"status\":\"not_started\""), "{}", not_started);
+        assert!(
+            unknown.contains("\"status\":\"unknown_repo\""),
+            "{}",
+            unknown
+        );
+        assert!(
+            not_started.contains("\"status\":\"not_started\""),
+            "{}",
+            not_started
+        );
     }
 
     #[test]
     fn path_status_serializes_as_snake_case() {
         let s = serde_json::to_string(&PathStatus::InitialIndexing).unwrap();
         assert_eq!(s, "\"initial_indexing\"");
+    }
+
+    #[test]
+    fn path_status_reindexing_extras_serializes_as_snake_case() {
+        let s = serde_json::to_string(&PathStatus::ReindexingExtras).unwrap();
+        assert_eq!(s, "\"reindexing_extras\"");
+        let back: PathStatus = serde_json::from_str("\"reindexing_extras\"").unwrap();
+        assert_eq!(back, PathStatus::ReindexingExtras);
     }
 
     #[test]

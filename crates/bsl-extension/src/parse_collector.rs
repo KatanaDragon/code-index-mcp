@@ -15,8 +15,8 @@
 // `index_extras` делает полный disk-rebuild как раньше. Watcher-инкремент
 // (`index_extras_for_files`) сборщик не использует.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use anyhow::Result;
 use rusqlite::params;
@@ -24,7 +24,7 @@ use rusqlite::params;
 use code_index_core::extension::{ParseExtrasCollector, ParsedFileCtx};
 use code_index_core::storage::Storage;
 
-use crate::code_usages::{extract_code_usages, CodeUsage};
+use crate::code_usages::{extract_code_usages_for_index, owner_ref_from_path, CodeUsage};
 
 /// repo-ключ в специфичных таблицах: в каждой БД ровно один репо = "default".
 const REPO_DEFAULT: &str = "default";
@@ -97,7 +97,10 @@ impl ParseExtrasCollector for BslParseCollector {
         }
 
         // Слой 1: обращения к объектам МД → metadata_code_usages.
-        let usages = extract_code_usages(ctx.content);
+        let usages = extract_code_usages_for_index(
+            ctx.content,
+            owner_ref_from_path(ctx.rel_path).as_deref(),
+        );
         if !usages.is_empty() {
             self.code_usages
                 .lock()
@@ -132,7 +135,10 @@ impl ParseExtrasCollector for BslParseCollector {
                         proc_name: f.name.clone(),
                         object_meta_type: object.as_ref().map(|(mt, _)| *mt),
                         object_name: object.as_ref().map(|(_, nm)| nm.clone()),
-                        comment_prose: comment.as_ref().map(|c| c.prose.clone()).unwrap_or_default(),
+                        comment_prose: comment
+                            .as_ref()
+                            .map(|c| c.prose.clone())
+                            .unwrap_or_default(),
                         comment_head: comment.as_ref().map(|c| c.head.clone()).unwrap_or_default(),
                         comment_tags: comment.as_ref().map(|c| c.tags_line()).unwrap_or_default(),
                         comment_len: comment.as_ref().map(|c| c.len_chars as i64).unwrap_or(0),
@@ -155,7 +161,7 @@ impl ParseExtrasCollector for BslParseCollector {
         // следующая порция стирала бы предыдущие.
         let _ = conn.execute("ROLLBACK", []); // защита от cascade-ошибки
         conn.execute(
-            "DELETE FROM metadata_code_usages WHERE repo = ?",
+            "DELETE FROM metadata_code_usages WHERE repo = ? AND usage_kind <> 'form_query'",
             params![REPO_DEFAULT],
         )?;
         conn.execute_batch(
@@ -248,10 +254,12 @@ impl ParseExtrasCollector for BslParseCollector {
         }
         conn.execute("COMMIT", [])?;
 
-        self.written_usages.fetch_add(usages_written, Ordering::Relaxed);
+        self.written_usages
+            .fetch_add(usages_written, Ordering::Relaxed);
         self.written_files.fetch_add(files.len(), Ordering::Relaxed);
         self.written_terms.fetch_add(terms.len(), Ordering::Relaxed);
-        self.written_headers.fetch_add(headers.len(), Ordering::Relaxed);
+        self.written_headers
+            .fetch_add(headers.len(), Ordering::Relaxed);
         Ok(())
     }
 

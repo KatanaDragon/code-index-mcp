@@ -9,10 +9,14 @@
 // Если папка не `Ready` — возвращается `ToolUnavailable` JSON, и реальный запрос
 // к БД не выполняется.
 
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
 use super::{CodeIndexServer, RepoEntry};
 use crate::daemon_core::client;
 use crate::daemon_core::ipc::{PathStatus, ToolUnavailable};
-use crate::storage::models::{ClassRecord, FunctionRecord};
+use crate::storage::models::{CallRecord, ClassRecord, FileRecord, FunctionRecord};
 
 /// Soft-cap: число строк в одном `read_file` (по умолчанию).
 pub(crate) const READ_FILE_SOFT_CAP_LINES: usize = 5_000;
@@ -21,7 +25,7 @@ pub(crate) const READ_FILE_SOFT_CAP_BYTES: usize = 500 * 1024;
 /// Hard-cap: абсолютный максимум для `read_file`, даже с line_start/line_end.
 pub(crate) const READ_FILE_HARD_CAP_BYTES: usize = 2 * 1024 * 1024;
 /// Hard-cap: суммарный размер ответа grep_text/grep_body.
-pub(crate) const GREP_TOTAL_BYTES_CAP: usize = 1 * 1024 * 1024;
+pub(crate) const GREP_TOTAL_BYTES_CAP: usize = 1024 * 1024;
 /// Default-limit grep_text если path_glob и language не заданы.
 pub(crate) const GREP_TEXT_FULL_SCAN_DEFAULT_LIMIT: usize = 30;
 /// Default-limit grep_code по числу совпадений, если `limit` не передан.
@@ -104,12 +108,24 @@ pub(crate) fn qualified_missing_hint(
 
 /// Подсказка пустого графа вызовов для имени `name`: общая часть плюс
 /// добавка о квалифицированном имени без определения.
-pub(crate) fn call_graph_empty_hint(storage: &crate::storage::Storage, name: &str) -> String {
+pub(crate) fn call_graph_empty_hint(
+    storage: &crate::storage::Storage,
+    name: &str,
+    base: &str,
+) -> String {
     match qualified_missing_hint(storage, name) {
-        Some(extra) => format!("{} {}", HINT_CALL_GRAPH_EMPTY, extra),
-        None => HINT_CALL_GRAPH_EMPTY.to_string(),
+        Some(extra) => format!("{} {}", base, extra),
+        None => base.to_string(),
     }
 }
+/// get_callers / get_callees вернул 0 рёбер при заданном фильтре по пути.
+///
+/// Отдельно от [`HINT_CALL_GRAPH_EMPTY`]: там пустота объясняется именем или
+/// отсутствием вызовов, а здесь её мог дать сам фильтр — и подсказка обязана
+/// назвать именно его, иначе отправляет искать ошибку в имени (issue #22).
+pub(crate) const HINT_CALL_GRAPH_EMPTY_WITH_GLOB: &str = "0 рёбер при заданном path_glob= — \
+фильтр по пути файла-ИСТОЧНИКА вызова мог убрать все записи: снимите его или расширьте образец. \
+Имя тоже проверьте — оно должно быть ТОЧНЫМ (без скобок и имени модуля-владельца): get_function/find_symbol.";
 
 /// get_callers вернул декларативные привязки — записи с полем `kind`.
 pub(crate) const HINT_DECLARATIVE_CALLERS: &str = "Часть записей — декларативные привязки \
@@ -148,7 +164,13 @@ pub(crate) const LOCATION_CAP: usize = 50;
 pub(crate) const HINT_FIND_SYMBOL_EMPTY: &str = "Символ не найден среди функций/классов/переменных/импортов (точное имя, регистр игнорируется). \
 Для нечёткого поиска по словам — search_function/search_class; по коду — grep_code(regex=…).";
 /// grep_code вернул 0 совпадений.
-pub(crate) const HINT_GREP_CODE_EMPTY: &str = "0 совпадений. Параметр называется regex= (синтаксис crate regex), не query=. \
+///
+/// Про ключ поиска здесь сказано ФАКТОМ (какие ключи принимаются), а не
+/// упрёком «ты назвал параметр неверно»: раньше подсказка печаталась и на
+/// вызове с правильно заданным `pattern=`, и на верном `regex=` — читалось как
+/// ошибка вызывающего там, где её нет (issue #22).
+pub(crate) const HINT_GREP_CODE_EMPTY: &str = "0 совпадений. Ключ поиска — regex= (синтаксис crate regex) \
+либо pattern= (буквальная подстрока, регистр не важен); query= — синоним regex=. \
 Поиск по ВСЕМУ коду файла. Только по телам функций/классов — grep_body; по Configuration.xml/Form.xml/Rights.xml/md/yaml/json — grep_text. \
 Объектные XML 1С (Catalogs/X.xml, документы, регистры, подсистемы) — это КОД с language=\"xml_1c\"; \
 все категории одним вызовом — scope=\"all\". Проверьте language=/path_glob= (oversize-файлы пропускаются).";
@@ -161,11 +183,12 @@ pub(crate) const HINT_GREP_BODY_EMPTY: &str = "0 совпадений в тел�
 regex с гибким пробелом, напр. Объект\\s*\\.\\s*Поле. Тексты запросов внутри строк — это тоже тело, \
 ищите по одному слову, не по всей цепочке.";
 /// grep_text вернул 0 совпадений.
-pub(crate) const HINT_GREP_TEXT_EMPTY: &str = "0 совпадений в text-файлах (md/yaml/json/toml и прочий текст). \
+pub(crate) const HINT_GREP_TEXT_EMPTY: &str =
+    "0 совпадений в text-файлах (md/yaml/json/toml и прочий текст). \
 Для кода .bsl/.py/.rs и т.п. — grep_code(regex=…) или grep_body. Проверьте path_glob=/language=. \
-▸ XML ОБЪЕКТОВ 1С (справочники, документы, регистры, роли, определяемые типы, формы) с 0.51.0 \
-разбирается как КОД — по ним ищет grep_code(regex=…). Здесь же остаются оглавление конфигурации \
-(Configuration.xml) и прочие XML без объекта метаданных. Все категории одним вызовом — scope=\"all\".";
+▸ XML-дескрипторы объектов 1С (например, Catalogs/Имя.xml и Forms/Имя.xml) ищет grep_code. \
+Разметку формы (Ext/Form.xml), Configuration.xml и другие текстовые XML ищет grep_text. \
+Все категории одним вызовом — scope=\"all\".";
 /// grep_* со scope=all вернул 0 совпадений в обеих категориях.
 pub(crate) const HINT_GREP_ALL_EMPTY: &str = "0 совпадений при scope=all: ни в code-файлах (включая объектные XML 1С, language=xml_1c), ни в text-файлах. \
 Параметры: pattern= (подстрока без учёта регистра) или regex=. Проверьте path_glob=; language= сужает только код. \
@@ -173,7 +196,8 @@ ConfigDumpInfo.xml и макеты Template.xml не индексируются 
 /// Что не входит в индекс выгрузки 1С — напоминание рядом с ответом scope=all без сужения по пути.
 pub(crate) const NOTE_GREP_ALL_EXCLUDED_1C: &str = "ConfigDumpInfo.xml (опись выгрузки) и Template.xml (макеты) не индексируются — при необходимости искать по ним внешним grep.";
 /// search_text вернул 0 совпадений.
-pub(crate) const HINT_SEARCH_TEXT_EMPTY: &str = "0 совпадений в text-файлах. Это нечёткий FTS-поиск по словам. \
+pub(crate) const HINT_SEARCH_TEXT_EMPTY: &str =
+    "0 совпадений в text-файлах. Это нечёткий FTS-поиск по словам. \
 Для regex по тексту — grep_text(regex=…); для кода — grep_code(regex=…)/grep_body.";
 
 // ── BSL-варианты пустых hint'ов поиска процедур (бенч 11.06) ────────────────
@@ -184,7 +208,8 @@ pub(crate) const HINT_SEARCH_TEXT_EMPTY: &str = "0 совпадений в text-
 // серию слепых grep'ов (наблюдение test03: ходы 17/20/21 ушли вслепую, т.к.
 // пустой grep_body не звал в search_terms). std::concat! требует литералы —
 // поэтому хвост выписан в каждой константе целиком (без внешних крейтов).
-pub(crate) const HINT_GREP_CODE_EMPTY_BSL: &str = "0 совпадений. Параметр называется regex= (синтаксис crate regex), не query=. \
+pub(crate) const HINT_GREP_CODE_EMPTY_BSL: &str = "0 совпадений. Ключ поиска — regex= (синтаксис crate regex) \
+либо pattern= (буквальная подстрока, регистр не важен); query= — синоним regex=. \
 Поиск по ВСЕМУ коду файла. Только по телам функций/классов — grep_body; по Configuration.xml/Form.xml/Rights.xml/md/yaml/json — grep_text. \
 Объектные XML 1С (Catalogs/X.xml, документы, регистры, подсистемы) — это КОД с language=\"xml_1c\"; \
 все категории одним вызовом — scope=\"all\". Проверьте language=/path_glob= (oversize-файлы пропускаются). \
@@ -209,41 +234,180 @@ search_terms(query=…) идёт по ДРУГОМУ, триграммному F
 
 /// Выбор hint'а пустого grep_code по языку репо.
 pub(crate) fn grep_code_empty_hint(language: Option<&str>) -> &'static str {
-    if language == Some("bsl") { HINT_GREP_CODE_EMPTY_BSL } else { HINT_GREP_CODE_EMPTY }
+    if language == Some("bsl") {
+        HINT_GREP_CODE_EMPTY_BSL
+    } else {
+        HINT_GREP_CODE_EMPTY
+    }
 }
 /// Выбор hint'а пустого grep_body по языку репо.
 pub(crate) fn grep_body_empty_hint(language: Option<&str>) -> &'static str {
-    if language == Some("bsl") { HINT_GREP_BODY_EMPTY_BSL } else { HINT_GREP_BODY_EMPTY }
+    if language == Some("bsl") {
+        HINT_GREP_BODY_EMPTY_BSL
+    } else {
+        HINT_GREP_BODY_EMPTY
+    }
 }
 /// Выбор hint'а пустого find_symbol по языку репо.
 pub(crate) fn find_symbol_empty_hint(language: Option<&str>) -> &'static str {
-    if language == Some("bsl") { HINT_FIND_SYMBOL_EMPTY_BSL } else { HINT_FIND_SYMBOL_EMPTY }
+    if language == Some("bsl") {
+        HINT_FIND_SYMBOL_EMPTY_BSL
+    } else {
+        HINT_FIND_SYMBOL_EMPTY
+    }
 }
 
 /// Сериализовать `ToolUnavailable` в JSON-строку.
 pub fn format_unavailable(value: ToolUnavailable) -> String {
     match serde_json::to_string(&value) {
         Ok(s) => s,
-        Err(e) => format!("{{\"status\":\"error\",\"message\":\"Сериализация: {}\"}}", e),
+        Err(e) => format!(
+            "{{\"status\":\"error\",\"message\":\"Сериализация: {}\"}}",
+            e
+        ),
     }
 }
 
-/// Проверить у демона статус папки репо. `None` — папка Ready, можно продолжать.
+/// Тяжёлый слой надстройки репо ещё строится? Тогда extension-tools отдают
+/// структурированное «слой в работе» вместо неполных метаданных/термов/графа.
+///
+/// Нужен из-за прогрессивной готовности: демон объявляет папку `Ready` сразу
+/// после базовой индексации, пока надстройка досчитывается минутами. Флаг
+/// `extras_build_complete` лежит в самой базе репо; отсутствие ключа — «слой
+/// завершён» (база прежней версии или репозиторий без надстройки).
+pub async fn extras_building_response(
+    storage: &std::sync::Arc<crate::storage::StoragePool>,
+) -> Option<serde_json::Value> {
+    let state = storage
+        .read_state(|s| s.extras_build_complete_state())
+        .await
+        .ok()?;
+    let building = match state {
+        Ok(Some(false)) => true,
+        Ok(_) => false,
+        Err(e) => {
+            // Не знаем состояние слоя — считаем, что он ещё строится: отдать
+            // неполные метаданные хуже, чем попросить повторить вызов.
+            tracing::warn!("отметка завершённости надстройки не прочитана: {}", e);
+            true
+        }
+    };
+    if !building {
+        return None;
+    }
+    Some(serde_json::json!({
+        "status": "indexing",
+        "layer": "extras",
+        "message": "Досчитывается слой надстройки (метаданные/термы/граф). \
+            Инструменты ядра (search_function, get_function, grep_code и др.) \
+            уже доступны; этот инструмент заработает после завершения слоя — \
+            повторите вызов через минуту или проверьте health.",
+    }))
+}
+
+// ── Ожидание двух ступеней готовности папки ──────────────────────────────────
+//
+// Текстовым инструментам хватает зафиксированного ядра (`ReindexingExtras`),
+// инструментам графа и расширений нужна полная готовность (`Ready`). Serve ждёт
+// нужной ступени до `[mcp].batch_wait_ms`, опрашивая статус демона. Первичную
+// индексацию не ждём.
+//
+// `check_path_status` вызывается ДО взятия соединения из пула, поэтому ожидание
+// соединение не держит.
+
+/// Предел ожидания окончания пачки изменений в миллисекундах, выставляется при
+/// старте serve из `[mcp].batch_wait_ms`. 0 — ожидание выключено. До
+/// инициализации действует дефолт.
+static BATCH_WAIT_MS: AtomicU64 = AtomicU64::new(5000);
+
+/// Шаг опроса статуса демона при ожидании пачки, мс.
+const BATCH_WAIT_POLL_MS: u64 = 25;
+
+/// Выставить предел ожидания (serve-init по `[mcp].batch_wait_ms`).
+/// 0 — ожидание выключено: один запрос статуса, как раньше.
+pub fn set_batch_wait_ms(ms: u64) {
+    BATCH_WAIT_MS.store(ms, Ordering::Relaxed);
+    if ms == 0 {
+        tracing::info!("serve не ждёт окончания пачки изменений (batch_wait_ms = 0)");
+    } else {
+        tracing::info!("serve ждёт окончания пачки изменений до {} мс", ms);
+    }
+}
+
+/// Текущий предел ожидания в миллисекундах (0 — выключено).
+fn batch_wait_ms() -> u64 {
+    BATCH_WAIT_MS.load(Ordering::Relaxed)
+}
+
+/// Ждать ли полной готовности: пачка или надстройка ещё работают, а предел не вышел.
+fn should_wait_for_batch(status: &PathStatus, waited: Duration, limit: Duration) -> bool {
+    matches!(
+        status,
+        PathStatus::ReindexingBatch | PathStatus::ReindexingExtras
+    ) && waited < limit
+}
+
+fn should_wait_for_text(status: &PathStatus, waited: Duration, limit: Duration) -> bool {
+    *status == PathStatus::ReindexingBatch && waited < limit
+}
+
+/// `Text` — хватает зафиксированного ядра; `Full` — нужна и надстройка. По умолчанию `Full`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadyStage {
+    Text,
+    #[default]
+    Full,
+}
+
+fn stage_admits(status: &PathStatus, stage: ReadyStage) -> bool {
+    matches!(status, PathStatus::Ready)
+        || (*status == PathStatus::ReindexingExtras && stage == ReadyStage::Text)
+}
+
+/// Проверить у демона статус папки репо для нужной ступени. `None` — можно продолжать.
 /// `Some(json)` — нужно отдать клиенту этот ToolUnavailable-ответ вместо данных.
-pub async fn check_path_status(entry: &RepoEntry) -> Option<String> {
+///
+/// Нужную ступень ждём до `[mcp].batch_wait_ms`, опрашивая
+/// статус с шагом `BATCH_WAIT_POLL_MS`. Предел 0 → ровно один запрос.
+pub async fn check_path_status_for(entry: &RepoEntry, stage: ReadyStage) -> Option<String> {
     let root = entry.local_root();
-    match client::path_status_async(root).await {
+    let limit = Duration::from_millis(batch_wait_ms());
+    let started = Instant::now();
+    let mut resp = client::path_status_async(root).await;
+    loop {
+        let keep_waiting = match &resp {
+            Ok(attempt) => match stage {
+                ReadyStage::Full => {
+                    should_wait_for_batch(&attempt.status, started.elapsed(), limit)
+                }
+                ReadyStage::Text => should_wait_for_text(&attempt.status, started.elapsed(), limit),
+            },
+            Err(_) => false,
+        };
+        if !keep_waiting {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(BATCH_WAIT_POLL_MS)).await;
+        resp = client::path_status_async(root).await;
+    }
+    match resp {
+        Ok(resp) if stage_admits(&resp.status, stage) => None,
         Ok(resp) => match resp.status {
             PathStatus::Ready => None,
-            PathStatus::InitialIndexing | PathStatus::ReindexingBatch => Some(format_unavailable(
-                ToolUnavailable::Indexing {
+            PathStatus::ReindexingExtras => Some(format_unavailable(ToolUnavailable::Indexing {
+                progress: resp.progress.unwrap_or_default(),
+                message: "Досчитываются граф вызовов и метаданные после правки — повторите запрос"
+                    .into(),
+            })),
+            PathStatus::InitialIndexing | PathStatus::ReindexingBatch => {
+                Some(format_unavailable(ToolUnavailable::Indexing {
                     progress: resp.progress.unwrap_or_default(),
                     message: match resp.status {
                         PathStatus::InitialIndexing => "Первичная индексация в процессе".into(),
                         _ => "Применяется батч изменений".into(),
                     },
-                },
-            )),
+                }))
+            }
             PathStatus::NotStarted => Some(format_unavailable(ToolUnavailable::NotStarted {
                 message: format!(
                     "Путь {} не отслеживается демоном. Добавьте его в daemon.toml и вызовите `{}`.",
@@ -263,6 +427,16 @@ pub async fn check_path_status(entry: &RepoEntry) -> Option<String> {
     }
 }
 
+/// Проверка полной готовности (ступень по умолчанию): ждёт и пачку, и надстройку.
+pub async fn check_path_status(entry: &RepoEntry) -> Option<String> {
+    check_path_status_for(entry, ReadyStage::default()).await
+}
+
+/// Проверка ступени «текст»: хватает зафиксированного ядра, надстройку не ждёт.
+pub async fn check_path_status_text(entry: &RepoEntry) -> Option<String> {
+    check_path_status_for(entry, ReadyStage::Text).await
+}
+
 /// Макрос-хелпер: если папка не Ready — вернуть unavailable JSON немедленно.
 macro_rules! bail_if_not_ready {
     ($entry:expr) => {{
@@ -272,16 +446,66 @@ macro_rules! bail_if_not_ready {
     }};
 }
 
+/// Только для инструментов, читающих данные ядра; новый инструмент ставит `bail_if_not_ready!`.
+macro_rules! bail_if_text_not_ready {
+    ($entry:expr) => {{
+        if let Some(json) = crate::mcp::tools::check_path_status_text($entry).await {
+            return json;
+        }
+    }};
+}
+
+/// Макрос-хелпер: полнотекст ещё собирается (отложенная сборка демона) —
+/// `search_*` закрыты, остальные инструменты работают. `$storage` — уже взятое
+/// соединение из пула, чтобы не проверять флаг лишним checkout'ом.
+macro_rules! bail_if_fts_building {
+    ($storage:expr) => {{
+        if $storage.fts_build_pending() {
+            return serde_json::json!({
+                "status": "indexing",
+                "layer": "fts",
+                "message": "Полнотекстовый поиск ещё собирается после первичной индексации. \
+                    Остальные инструменты (get_*, grep_*, read_file, list_files) уже работают; \
+                    повторите вызов через минуту или проверьте health.",
+            })
+            .to_string();
+        }
+    }};
+}
+
 /// Макрос-хелпер: взять read-only соединение из пула репо. При ошибке открытия
 /// (битый/недоступный файл индекса) — немедленно вернуть error-JSON. Заменяет
 /// прежний `entry.local_storage().lock().await` (один мьютекс → пул соединений).
 macro_rules! acquire_storage {
     ($entry:expr) => {
-        match $entry.storage_pool().get().await {
+        acquire_storage!(@result $entry.storage_pool().get().await)
+    };
+    ($entry:expr, $path_glob:expr) => {
+        acquire_storage!(@result acquire_scan_storage($entry, $path_glob).await)
+    };
+    (@result $result:expr) => {
+        match $result {
             Ok(s) => s,
             Err(e) => return format!("{{\"error\": \"storage pool: {}\"}}", e),
         }
     };
+}
+
+async fn acquire_scan_storage(
+    entry: &RepoEntry,
+    path_glob: Option<&str>,
+) -> anyhow::Result<crate::storage::PooledStorage> {
+    let pool = entry.storage_pool();
+    // Точный путь не требует обхода группы файлов. Лимит строк и фильтр языка
+    // сами по себе не ограничивают объём сканирования при редком совпадении.
+    if !pool.reserves_connection_for_short_reads()
+        || path_glob
+            .is_some_and(|path| !path.trim().is_empty() && !path.contains(['*', '?', '[', '{']))
+    {
+        pool.get().await
+    } else {
+        pool.get_heavy().await
+    }
 }
 
 /// Конкуррентное исполнение mass-mode (`names[]`/`full_names[]`): на каждый
@@ -436,13 +660,7 @@ pub(crate) fn wrap_with_meta_extra<T: serde::Serialize>(
 /// get_callers сериализуются в JSON-массив, а не объект). `mtime`/`file_size`
 /// НЕ трогаем намеренно — их смысл несёт stat_file.
 fn strip_plumbing_recursive(v: &mut serde_json::Value) {
-    const PLUMBING_KEYS: [&str; 5] = [
-        "id",
-        "file_id",
-        "node_hash",
-        "content_hash",
-        "indexed_at",
-    ];
+    const PLUMBING_KEYS: [&str; 4] = ["id", "file_id", "node_hash", "content_hash"];
     match v {
         serde_json::Value::Object(map) => {
             for k in PLUMBING_KEYS {
@@ -513,6 +731,64 @@ pub(crate) fn declarative_callers_of(
     }
 }
 
+/// Декларативные привязки как записи графа вызовов — для инструментов, которые
+/// ходят по рёбрам (`get_call_tree`), а не отдают готовые записи (`get_callers`).
+///
+/// Источник ребра берётся по `path` из самой привязки: в `CallRecord` путь
+/// хранится идентификатором файла. Файла в индексе нет — ребро остаётся без
+/// источника, но привязку не выбрасываем: она и есть ответ.
+pub(crate) fn declarative_call_records(
+    entry: &RepoEntry,
+    storage: &crate::storage::Storage,
+    function_name: &str,
+) -> Vec<CallRecord> {
+    declarative_callers_of(entry, storage, function_name)
+        .into_iter()
+        .filter_map(|v| {
+            let caller = v.get("caller")?.as_str()?.to_string();
+            let file_id = v
+                .get("path")
+                .and_then(|p| p.as_str())
+                .and_then(|p| storage.get_file_id_by_path(p).ok().flatten())
+                .unwrap_or(0);
+            Some(CallRecord {
+                id: None,
+                file_id,
+                caller,
+                callee: function_name.to_string(),
+                line: 0,
+            })
+        })
+        .collect()
+}
+
+/// Вызовы с квалификатором от процессора репо (1С). Для репо без процессора — пусто.
+pub(crate) fn qualified_callers_of(
+    entry: &RepoEntry,
+    storage: &crate::storage::Storage,
+    function_name: &str,
+) -> Vec<CallRecord> {
+    match entry.processor.as_ref() {
+        Some(p) => p.qualified_callers(storage, function_name),
+        None => Vec::new(),
+    }
+}
+
+/// Все вызовы процедуры `caller` из файла `caller_path` с адресом определения
+/// (`ОбработкаОбъект.Метод`), который знает граф вызовов языка процессора.
+/// Для репо без процессора — пустая карта.
+pub(crate) fn bound_callees_of(
+    entry: &RepoEntry,
+    storage: &crate::storage::Storage,
+    caller_path: &str,
+    caller: &str,
+) -> std::collections::HashMap<String, (String, String)> {
+    match entry.processor.as_ref() {
+        Some(p) => p.bound_callees(storage, caller_path, caller),
+        None => std::collections::HashMap::new(),
+    }
+}
+
 /// Подсказка для поисковых инструментов: найдено одно-два вхождения имени, и
 /// это выглядит как «процедура нигде не используется», хотя у неё есть
 /// декларативная привязка вне кода. Возвращает `None`, если `candidate` — не
@@ -562,10 +838,7 @@ fn is_plain_identifier(s: &str) -> bool {
 /// Lookup пути по file_id через storage. Любая ошибка/отсутствие → пустая строка
 /// (она не пройдёт ни один matcher, так что результат честно отбросится).
 /// Storage уже заблокирован вызывающей стороной (передаётся через `&MutexGuard`).
-pub(crate) fn lookup_path(
-    storage: &crate::storage::Storage,
-    file_id: i64,
-) -> String {
+pub(crate) fn lookup_path(storage: &crate::storage::Storage, file_id: i64) -> String {
     storage
         .get_path_by_file_id(file_id)
         .ok()
@@ -574,10 +847,11 @@ pub(crate) fn lookup_path(
 }
 
 pub(crate) fn matches_with(matcher: &globset::GlobSet, path: &str) -> bool {
+    use unicode_normalization::UnicodeNormalization;
     if path.is_empty() {
         return false;
     }
-    matcher.is_match(path)
+    matcher.is_match(path.nfc().collect::<String>())
 }
 
 /// Добавка к ПУСТОМУ ответу поиска (M-8).
@@ -625,7 +899,11 @@ fn empty_search_extra(
 /// Признак кладётся рядом с `result`, а НЕ в `_meta`: служебное поле снимается
 /// с ответа перед отдачей клиенту (`strip_meta` в `CodeIndexServer::finish`),
 /// и всё, что туда положено, до модели не доходит.
-fn prefilter_exhausted_extra(prefetched: usize, sql_limit: usize, shown: usize) -> serde_json::Value {
+fn prefilter_exhausted_extra(
+    prefetched: usize,
+    sql_limit: usize,
+    shown: usize,
+) -> serde_json::Value {
     serde_json::json!({
         "prefilter_exhausted": true,
         "prefetched": prefetched,
@@ -644,6 +922,7 @@ fn prefilter_exhausted_extra(prefetched: usize, sql_limit: usize, shown: usize) 
 /// Выбор добавки к ответу поиска с сужением по пути: пусто → подсказка M-8,
 /// непусто на исчерпанной предвыборке → признак неполноты M-11, иначе ничего.
 fn search_extra(
+    storage: &crate::storage::Storage,
     base_hint: &str,
     has_glob: bool,
     prefetched: usize,
@@ -651,7 +930,12 @@ fn search_extra(
     shown: usize,
 ) -> Option<serde_json::Value> {
     if shown == 0 {
-        return Some(empty_search_extra(base_hint, has_glob, prefetched, sql_limit));
+        if prefetched == 0 && index_empty(storage) == Some(true) {
+            return Some(serde_json::json!({ "hint": HINT_EMPTY_INDEX }));
+        }
+        return Some(empty_search_extra(
+            base_hint, has_glob, prefetched, sql_limit,
+        ));
     }
     if has_glob && prefetched >= sql_limit {
         return Some(prefilter_exhausted_extra(prefetched, sql_limit, shown));
@@ -715,8 +999,9 @@ pub async fn search_function(
     language: Option<String>,
     path_glob: Option<String>,
 ) -> String {
-    bail_if_not_ready!(entry);
+    bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
+    bail_if_fts_building!(storage);
     let want = limit.unwrap_or(20);
     // Если path_glob задан — берём с запасом (5×, до 500), потом фильтруем по пути,
     // потом обрезаем до want. Это компромисс между точностью и нагрузкой.
@@ -725,23 +1010,30 @@ pub async fn search_function(
     } else {
         want
     };
-    match storage.search_functions(&query, sql_limit, language.as_deref()) {
-        Ok(mut r) => {
-            // Размер предвыборки ДО сужения по пути — вход для пометки M-8.
-            let prefetched = r.len();
-            if let Some(ref g) = path_glob {
-                let matcher = match build_path_matcher(g) {
-                    Ok(m) => m,
-                    Err(e) => return format!("{{\"error\": \"path_glob: {}\"}}", e),
-                };
-                r.retain(|fr| matches_with(&matcher, &lookup_path(&storage, fr.file_id)));
-                r.truncate(want);
-            }
+    let matcher = match path_glob.as_deref().map(build_path_matcher).transpose() {
+        Ok(m) => m,
+        Err(e) => return format!("{{\"error\": \"path_glob: {}\"}}", e),
+    };
+    let in_path = path_glob
+        .as_deref()
+        .zip(matcher.as_ref())
+        .map(|(glob, m)| (glob, move |path: &str| matches_with(m, path)));
+    match find_functions(
+        &storage,
+        &query,
+        sql_limit,
+        want,
+        language.as_deref(),
+        in_path,
+    ) {
+        // `prefetched` — размер предвыборки ДО сужения по пути, вход для пометки M-8.
+        Ok((r, prefetched)) => {
             let deps = collect_paths_via(&storage, &r, |fr| fr.file_id);
             // W-бенч 11.06: на BSL-репо пустой результат ведёт в search_terms.
             // M-8: плюс признак, что пусто из-за исчерпанной предвыборки.
             // M-11: и то же самое, когда результат непуст, но неполон.
             let extra = search_extra(
+                &storage,
                 search_empty_hint(entry.language.as_deref()),
                 path_glob.is_some(),
                 prefetched,
@@ -763,10 +1055,86 @@ pub async fn search_function(
                 .iter()
                 .map(|fr| function_search_hit(fr, &lookup_path(&storage, fr.file_id)))
                 .collect();
+            // #35: пометки производных файлов по исходным путям находок.
+            let extra = collect_derived_annotations(
+                &storage,
+                crate::storage::search_support::IndexedCategory::Code,
+                deps.clone(),
+            )
+            .merge_into_extra(extra);
             wrap_with_meta_extra(&storage, &hits, deps, extra)
         }
         Err(e) => format!("{{\"error\": \"search_function: {}\"}}", e),
     }
+}
+
+/// Выдача `search_function` и размер предвыборки для подсказок M-8/M-11. Без
+/// сужения по пути — выдача хранилища, точное имя первым. С сужением — прежняя
+/// предвыборка в порядке `bm25`, отобранная по пути, а впереди неё точные имена
+/// под путём из отдельного запроса: в предвыборку из всего индекса они не
+/// попадают, когда определений вне пути больше её размера. `in_path` — образец
+/// `path_glob` и проверка пути по нему.
+fn find_functions(
+    storage: &crate::storage::Storage,
+    query: &str,
+    sql_limit: usize,
+    want: usize,
+    language: Option<&str>,
+    in_path: Option<(&str, impl Fn(&str) -> bool)>,
+) -> anyhow::Result<(Vec<crate::storage::models::FunctionRecord>, usize)> {
+    let Some((glob, in_path)) = in_path else {
+        let rows = storage.search_functions(query, sql_limit, language)?;
+        let prefetched = rows.len();
+        return Ok((rows, prefetched));
+    };
+    let rows = storage.search_functions_by_rank(query, sql_limit, language)?;
+    let exact = storage.search_functions_named(query, language, want, glob, &in_path)?;
+    let in_file = |file_id| in_path(&lookup_path(storage, file_id));
+    Ok(exact_then_rest(exact, rows, &in_file, want, |f| {
+        (f.id, f.file_id)
+    }))
+}
+
+/// Выдача `search_class` — зеркало [`find_functions`].
+fn find_classes(
+    storage: &crate::storage::Storage,
+    query: &str,
+    sql_limit: usize,
+    want: usize,
+    language: Option<&str>,
+    in_path: Option<(&str, impl Fn(&str) -> bool)>,
+) -> anyhow::Result<(Vec<crate::storage::models::ClassRecord>, usize)> {
+    let Some((glob, in_path)) = in_path else {
+        let rows = storage.search_classes(query, sql_limit, language)?;
+        let prefetched = rows.len();
+        return Ok((rows, prefetched));
+    };
+    let rows = storage.search_classes_by_rank(query, sql_limit, language)?;
+    let exact = storage.search_classes_named(query, language, want, glob, &in_path)?;
+    let in_file = |file_id| in_path(&lookup_path(storage, file_id));
+    Ok(exact_then_rest(exact, rows, &in_file, want, |c| {
+        (c.id, c.file_id)
+    }))
+}
+
+/// Точные имена под путём, за ними предвыборка под путём (`in_path` по
+/// `file_id`) без повторов, не больше `want`. Размер — предвыборки до отбора по
+/// пути, как и раньше.
+fn exact_then_rest<T>(
+    mut exact: Vec<T>,
+    rows: Vec<T>,
+    in_path: &impl Fn(i64) -> bool,
+    want: usize,
+    ids: impl Fn(&T) -> (Option<i64>, i64),
+) -> (Vec<T>, usize) {
+    let prefetched = rows.len();
+    let seen: std::collections::HashSet<_> = exact.iter().map(|row| ids(row).0).collect();
+    exact.extend(rows.into_iter().filter(|row| {
+        let (id, file_id) = ids(row);
+        in_path(file_id) && !seen.contains(&id)
+    }));
+    exact.truncate(want);
+    (exact, prefetched)
 }
 
 pub async fn search_class(
@@ -776,28 +1144,36 @@ pub async fn search_class(
     language: Option<String>,
     path_glob: Option<String>,
 ) -> String {
-    bail_if_not_ready!(entry);
+    bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
+    bail_if_fts_building!(storage);
     let want = limit.unwrap_or(20);
     let sql_limit = if path_glob.is_some() {
         (want.saturating_mul(5)).min(500)
     } else {
         want
     };
-    match storage.search_classes(&query, sql_limit, language.as_deref()) {
-        Ok(mut r) => {
-            // Размер предвыборки ДО сужения по пути — вход для пометки M-8.
-            let prefetched = r.len();
-            if let Some(ref g) = path_glob {
-                let matcher = match build_path_matcher(g) {
-                    Ok(m) => m,
-                    Err(e) => return format!("{{\"error\": \"path_glob: {}\"}}", e),
-                };
-                r.retain(|cr| matches_with(&matcher, &lookup_path(&storage, cr.file_id)));
-                r.truncate(want);
-            }
+    let matcher = match path_glob.as_deref().map(build_path_matcher).transpose() {
+        Ok(m) => m,
+        Err(e) => return format!("{{\"error\": \"path_glob: {}\"}}", e),
+    };
+    let in_path = path_glob
+        .as_deref()
+        .zip(matcher.as_ref())
+        .map(|(glob, m)| (glob, move |path: &str| matches_with(m, path)));
+    match find_classes(
+        &storage,
+        &query,
+        sql_limit,
+        want,
+        language.as_deref(),
+        in_path,
+    ) {
+        // `prefetched` — размер предвыборки ДО сужения по пути, вход для пометки M-8.
+        Ok((r, prefetched)) => {
             let deps = collect_paths_via(&storage, &r, |cr| cr.file_id);
             let extra = search_extra(
+                &storage,
                 HINT_SEARCH_EMPTY,
                 path_glob.is_some(),
                 prefetched,
@@ -810,6 +1186,13 @@ pub async fn search_class(
                 .iter()
                 .map(|cr| class_search_hit(cr, &lookup_path(&storage, cr.file_id)))
                 .collect();
+            // #35: пометки производных файлов по исходным путям находок.
+            let extra = collect_derived_annotations(
+                &storage,
+                crate::storage::search_support::IndexedCategory::Code,
+                deps.clone(),
+            )
+            .merge_into_extra(extra);
             wrap_with_meta_extra(&storage, &hits, deps, extra)
         }
         Err(e) => format!("{{\"error\": \"search_class: {}\"}}", e),
@@ -864,31 +1247,87 @@ fn cap_record_body(
     record
 }
 
-pub async fn get_function(
-    entry: &RepoEntry,
-    name: String,
-    path_glob: Option<String>,
-) -> String {
-    bail_if_not_ready!(entry);
+pub async fn get_function(entry: &RepoEntry, name: String, path_glob: Option<String>) -> String {
+    bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
-    get_function_with(&storage, name, path_glob)
+    get_function_with(
+        &storage,
+        entry.local_root(),
+        name,
+        path_glob,
+        entry.language.as_deref() == Some("bsl"),
+    )
+}
+
+/// Метаданные индексной записи и проверка соответствующего файла на диске.
+/// Если сравнить не удалось, отсутствие `stale` означает неизвестное состояние.
+pub fn file_freshness(
+    root: &Path,
+    file: &FileRecord,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut out = serde_json::Map::new();
+    out.insert(
+        "indexed_at".into(),
+        serde_json::json!(indexed_at_utc(&file.indexed_at)),
+    );
+    if let Some(mtime) = file.mtime {
+        out.insert("mtime".into(), serde_json::json!(mtime));
+    }
+    let stale = match std::fs::metadata(root.join(&file.path)) {
+        Ok(disk) if disk.is_file() => {
+            let disk_mtime = disk
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|time| i64::try_from(time.as_secs()).ok());
+            let size_changed = file
+                .file_size
+                .and_then(|size| u64::try_from(size).ok())
+                .is_some_and(|size| size != disk.len());
+            if size_changed {
+                Some(true)
+            } else {
+                file.mtime.zip(disk_mtime).map(|(idx, disk)| idx != disk)
+            }
+        }
+        Ok(_) => Some(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(true),
+        Err(_) => None,
+    };
+    if let Some(stale) = stale {
+        out.insert("stale".into(), serde_json::json!(stale));
+    }
+    out
 }
 
 /// Sync-ядро get_function: вся работа на уже взятом соединении. Вызывается
 /// inline одиночным путём и из `spawn_blocking` массовым (`mass_map`).
 pub fn get_function_with(
     storage: &crate::storage::Storage,
+    root: &Path,
     name: String,
     path_glob: Option<String>,
+    bsl: bool,
 ) -> String {
+    // Тело функции и метаданные файла должны относиться к одному снимку SQLite.
+    let _snapshot = match storage.conn().unchecked_transaction() {
+        Ok(snapshot) => snapshot,
+        Err(e) => return serde_json::json!({"error": format!("get_function: {e}")}).to_string(),
+    };
+    let with_freshness = |mut value: serde_json::Value, path: &str| {
+        if let (Some(record), Ok(Some(file))) =
+            (value.as_object_mut(), storage.get_file_by_path(path))
+        {
+            record.extend(file_freshness(root, &file));
+        }
+        value
+    };
     match storage.get_function_by_name(&name) {
         Ok(mut r) => {
-            // Точное совпадение пусто → регистронезависимый fallback (кириллица:
-            // точный поиск побайтовый, регистр не фолдит). Частый класс ошибок
-            // на BSL-репо: lowercase-имя из памяти модели. См. get_function_by_name_ci.
-            if r.is_empty() {
+            if bsl || r.is_empty() {
                 if let Ok(ci) = storage.get_function_by_name_ci(&name) {
-                    r = ci;
+                    let exact: std::collections::HashSet<_> = r.iter().map(|f| f.id).collect();
+                    r.extend(ci.into_iter().filter(|f| !exact.contains(&f.id)));
                 }
             }
             if let Some(ref g) = path_glob {
@@ -899,6 +1338,12 @@ pub fn get_function_with(
                 r.retain(|fr| matches_with(&matcher, &lookup_path(storage, fr.file_id)));
             }
             let deps = collect_paths_via(storage, &r, |fr| fr.file_id);
+            // Путь файла — в КАЖДОЙ записи: при нескольких одноимённых телах
+            // `line_start`/`line_end` без файла не адресуют ничего, и ответ
+            // читается как две функции в одном модуле (issue #23).
+            for fr in r.iter_mut() {
+                fr.path = Some(lookup_path(storage, fr.file_id));
+            }
             // Горячее имя (много одноимённых определений): тела опускаем — иначе ответ
             // раздувается телами всех совпадений до сотен K токенов. Возвращаем локации.
             if r.len() > MULTI_DEF_THRESHOLD {
@@ -906,7 +1351,10 @@ pub fn get_function_with(
                 let hits: Vec<serde_json::Value> = r
                     .iter()
                     .take(LOCATION_CAP)
-                    .map(|fr| function_search_hit(fr, &lookup_path(storage, fr.file_id)))
+                    .map(|fr| {
+                        let path = fr.path.as_deref().unwrap_or_default();
+                        with_freshness(function_search_hit(fr, path), path)
+                    })
                     .collect();
                 let extra = serde_json::json!({
                     "hint": HINT_GET_MULTI,
@@ -917,6 +1365,9 @@ pub fn get_function_with(
                 return wrap_with_meta_extra(storage, &hits, deps, Some(extra));
             }
             if r.is_empty() {
+                if let Some(hint) = empty_index_hint(storage) {
+                    return wrap_with_meta_hint(storage, &r, deps, Some(hint));
+                }
                 // 0 после точного и ci-поиска → did_you_mean с похожими именами
                 // (префикс-LIKE + FTS, ранжирование Левенштейном). Экономит модели
                 // повторные слепые вызовы с вариациями имени.
@@ -931,13 +1382,15 @@ pub fn get_function_with(
             let records: Vec<serde_json::Value> = r
                 .iter()
                 .map(|fr| {
-                    cap_record_body(
+                    let path = fr.path.as_deref().unwrap_or_default();
+                    let record = cap_record_body(
                         serde_json::to_value(fr).unwrap_or_else(|_| serde_json::json!({})),
                         &fr.body,
-                        &lookup_path(storage, fr.file_id),
+                        path,
                         fr.line_start,
                         fr.line_end,
-                    )
+                    );
+                    with_freshness(record, path)
                 })
                 .collect();
             wrap_with_meta_hint(storage, &records, deps, None)
@@ -946,14 +1399,15 @@ pub fn get_function_with(
     }
 }
 
-pub async fn get_class(
-    entry: &RepoEntry,
-    name: String,
-    path_glob: Option<String>,
-) -> String {
-    bail_if_not_ready!(entry);
+pub async fn get_class(entry: &RepoEntry, name: String, path_glob: Option<String>) -> String {
+    bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
-    get_class_with(&storage, name, path_glob)
+    get_class_with(
+        &storage,
+        name,
+        path_glob,
+        entry.language.as_deref() == Some("bsl"),
+    )
 }
 
 /// Sync-ядро get_class — зеркало [`get_function_with`].
@@ -961,14 +1415,14 @@ pub fn get_class_with(
     storage: &crate::storage::Storage,
     name: String,
     path_glob: Option<String>,
+    bsl: bool,
 ) -> String {
     match storage.get_class_by_name(&name) {
         Ok(mut r) => {
-            // Точное совпадение пусто → регистронезависимый fallback (зеркало
-            // get_function_with). См. get_class_by_name_ci.
-            if r.is_empty() {
+            if bsl || r.is_empty() {
                 if let Ok(ci) = storage.get_class_by_name_ci(&name) {
-                    r = ci;
+                    let exact: std::collections::HashSet<_> = r.iter().map(|c| c.id).collect();
+                    r.extend(ci.into_iter().filter(|c| !exact.contains(&c.id)));
                 }
             }
             if let Some(ref g) = path_glob {
@@ -979,6 +1433,10 @@ pub fn get_class_with(
                 r.retain(|cr| matches_with(&matcher, &lookup_path(storage, cr.file_id)));
             }
             let deps = collect_paths_via(storage, &r, |cr| cr.file_id);
+            // Путь файла в каждой записи — см. get_function_with (issue #23).
+            for cr in r.iter_mut() {
+                cr.path = Some(lookup_path(storage, cr.file_id));
+            }
             if r.len() > MULTI_DEF_THRESHOLD {
                 let total = r.len();
                 let hits: Vec<serde_json::Value> = r
@@ -1022,16 +1480,107 @@ pub fn get_class_with(
     }
 }
 
+/// Сколько определений показывать у неоднозначного имени (`ambiguous_name`).
+const AMBIGUOUS_DEFS_SHOWN: usize = 10;
+
+/// Признак неоднозначности имени — общий для `get_callers` и `get_callees`.
+///
+/// В ребре графа вызовов имя — единственный ключ: у `Dispose`, `RunAsync`,
+/// `new` (и у любого обработчика по соглашению в 1С) вызовы РАЗНЫХ функций
+/// ложатся в один список, а различить их внутри записи нечем — ни класса, ни
+/// типа приёмника там нет. Отдаём перечень найденных определений: по нему
+/// видно, сколько функций делят имя, а `path_glob=` даёт отбор по файлу.
+/// `None` — имя однозначно либо не найдено вовсе (внешняя библиотечная
+/// функция: определение живёт вне репозитория).
+fn ambiguous_name_note(
+    storage: &crate::storage::Storage,
+    function_name: &str,
+) -> Option<serde_json::Value> {
+    // Квалифицированное имя (`Модуль.Метод` у 1С) неоднозначным быть не может:
+    // именно оно и лежит в `calls.callee`, отбор идёт по полному совпадению.
+    if function_name.contains('.') {
+        return None;
+    }
+    let defs = storage.get_function_by_name(function_name).ok()?;
+    if defs.len() < 2 {
+        return None;
+    }
+    let shown: Vec<serde_json::Value> = defs
+        .iter()
+        .take(AMBIGUOUS_DEFS_SHOWN)
+        .map(|f| {
+            let mut item = serde_json::Map::new();
+            item.insert(
+                "path".into(),
+                serde_json::json!(lookup_path(storage, f.file_id)),
+            );
+            item.insert("line".into(), serde_json::json!(f.line_start));
+            if let Some(q) = f.qualified_name.as_deref() {
+                item.insert("qualified_name".into(), serde_json::json!(q));
+            }
+            serde_json::Value::Object(item)
+        })
+        .collect();
+    Some(serde_json::json!({
+        "name": function_name,
+        "definitions_total": defs.len(),
+        "definitions": shown,
+        "note": "Имя носят несколько функций: вызовы разных определений идут одним списком. \
+                 Сузьте отбор — path_glob= (glob по файлу вызова) или language=.",
+    }))
+}
+
+/// Пропускает ли фильтр по пути ребро с этим файлом-источником.
+///
+/// `None` (фильтр не задан) — пропускает всё. Ребро без файла в индексе
+/// (`file_id = 0` — источник не разрешился) при заданном фильтре отбрасывается:
+/// подтвердить его путь нечем, а «фильтр применён не ко всем записям» — ровно
+/// тот молчаливый исход, из-за которого заведена issue #22.
+fn keep_by_path(
+    matcher: &Option<globset::GlobSet>,
+    storage: &crate::storage::Storage,
+    file_id: i64,
+) -> bool {
+    match matcher {
+        Some(m) => matches_with(m, &lookup_path(storage, file_id)),
+        None => true,
+    }
+}
+
 pub async fn get_callers(
     entry: &RepoEntry,
     function_name: String,
     language: Option<String>,
     limit: Option<usize>,
+    path_glob: Option<String>,
 ) -> String {
     bail_if_not_ready!(entry);
     let storage = acquire_storage!(entry);
-    match storage.get_callers(&function_name, language.as_deref()) {
+    match storage.get_callers_filtered(&function_name, language.as_deref(), path_glob.as_deref()) {
         Ok(mut r) => {
+            // Рёбра, добавленные процессором языка (вызовы с квалификатором и
+            // декларативные привязки), приходят НЕ из SQL — фильтр по пути для
+            // них проверяется здесь. Иначе `path_glob` сузил бы выдачу лишь
+            // частично, а ответ выглядел бы отфильтрованным целиком.
+            let matcher = path_glob
+                .as_deref()
+                .filter(|g| !g.trim().is_empty())
+                .and_then(|g| build_path_matcher(g).ok());
+            // Вызовы с квалификатором (1С: `Модуль.Метод`, `Справочники.X.Метод`,
+            // `ОбработкаОбъект.Метод` из формы): точный поиск по голому имени их не
+            // видит. Дубли по id отбрасываем, порядок — сначала точные совпадения.
+            if language.as_deref().is_none_or(|l| l == "bsl") {
+                let mut seen: std::collections::HashSet<i64> =
+                    r.iter().filter_map(|c| c.id).collect();
+                for c in qualified_callers_of(entry, &storage, &function_name) {
+                    if !keep_by_path(&matcher, &storage, c.file_id) {
+                        continue;
+                    }
+                    if c.id.is_none_or(|id| seen.insert(id)) {
+                        r.push(c);
+                    }
+                }
+            }
             let cap = limit.unwrap_or(CALL_GRAPH_DEFAULT_LIMIT);
             let total = r.len();
             let truncated = total > cap;
@@ -1060,7 +1609,17 @@ pub async fn get_callers(
             // вызовов кода у неё нет и быть не может. Лимитом не режем —
             // записей единицы: на неоднозначном имени расширение отдаёт не
             // список, а одну запись с подсказкой.
-            let declarative = declarative_callers_of(entry, &storage, &function_name);
+            let declarative: Vec<serde_json::Value> =
+                declarative_callers_of(entry, &storage, &function_name)
+                    .into_iter()
+                    .filter(|d| match &matcher {
+                        Some(m) => d
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|p| matches_with(m, p)),
+                        None => true,
+                    })
+                    .collect();
             deps.extend(
                 declarative
                     .iter()
@@ -1084,9 +1643,15 @@ pub async fn get_callers(
                 }
             } else if r.is_empty() {
                 // На пустом результате — hint (модель повторяет тот же вызов).
+                // Задан фильтр по пути — называем ФИЛЬТР, а не только имя.
+                let base = if matcher.is_some() {
+                    HINT_CALL_GRAPH_EMPTY_WITH_GLOB
+                } else {
+                    HINT_CALL_GRAPH_EMPTY
+                };
                 extra.insert(
                     "hint".into(),
-                    serde_json::json!(call_graph_empty_hint(&storage, &function_name)),
+                    serde_json::json!(call_graph_empty_hint(&storage, &function_name, base)),
                 );
             } else if !extra.contains_key("hint") {
                 // Квалифицированное имя без определения: рёбра по буквальной
@@ -1095,7 +1660,11 @@ pub async fn get_callers(
                     extra.insert("hint".into(), serde_json::json!(h));
                 }
             }
-            let extra = (!extra.is_empty()).then(|| serde_json::Value::Object(extra));
+            // Имя делят несколько функций — списки их вызовов слиты (issue #22).
+            if let Some(note) = ambiguous_name_note(&storage, &function_name) {
+                extra.insert("ambiguous_name".into(), note);
+            }
+            let extra = (!extra.is_empty()).then_some(serde_json::Value::Object(extra));
             wrap_with_meta_extra(&storage, &enriched, deps, extra)
         }
         Err(e) => format!("{{\"error\": \"get_callers: {}\"}}", e),
@@ -1107,10 +1676,11 @@ pub async fn get_callees(
     function_name: String,
     language: Option<String>,
     limit: Option<usize>,
+    path_glob: Option<String>,
 ) -> String {
     bail_if_not_ready!(entry);
     let storage = acquire_storage!(entry);
-    match storage.get_callees(&function_name, language.as_deref()) {
+    match storage.get_callees_filtered(&function_name, language.as_deref(), path_glob.as_deref()) {
         Ok(mut r) => {
             let cap = limit.unwrap_or(CALL_GRAPH_DEFAULT_LIMIT);
             let total = r.len();
@@ -1118,7 +1688,7 @@ pub async fn get_callees(
             if truncated {
                 r.truncate(cap);
             }
-            let deps = collect_paths_via(&storage, &r, |cr| cr.file_id);
+            let mut deps = collect_paths_via(&storage, &r, |cr| cr.file_id);
             // Место ОПРЕДЕЛЕНИЯ вызываемой процедуры. Без него модель добирала
             // его отдельным поиском на каждое имя: в замере 28.08.2026 один
             // вопрос «что вызывает процедура, с файлами» стоил 25+ лишних
@@ -1129,7 +1699,11 @@ pub async fn get_callees(
             let mut defs: std::collections::HashMap<String, Option<(String, usize)>> =
                 std::collections::HashMap::new();
             for cr in r.iter() {
-                if defs.contains_key(&cr.callee) {
+                if defs.contains_key(&cr.callee)
+                    || cr
+                        .callee
+                        .starts_with(crate::parser::bsl::RESULT_CALL_PREFIX)
+                {
                     continue;
                 }
                 // Квалификатор перед точкой — имя модуля (`СтроковыеФункции.Подставить`).
@@ -1159,38 +1733,97 @@ pub async fn get_callees(
                 };
                 defs.insert(cr.callee.clone(), found);
             }
+            // Привязки графа спрашиваем ОДИН раз на процедуру-источник: у неё
+            // обычно десятки вызовов с точкой, а отдельный запрос на каждый
+            // вызов стоил тысячи запросов на обходе графа.
+            let mut bound_cache: std::collections::HashMap<
+                (i64, String),
+                std::collections::HashMap<String, (String, String)>,
+            > = std::collections::HashMap::new();
             // Обогащаем каждую запись путём файла-источника (file_id → path).
-            let enriched: Vec<serde_json::Value> = r
-                .iter()
-                .map(|cr| {
-                    let mut rec = serde_json::json!({
-                        "caller": cr.caller,
-                        "callee": cr.callee,
-                        "line": cr.line,
-                        // `file_id` не кладём: общий срез служебных полей
-                        // (strip_plumbing_recursive) всё равно удаляет этот ключ
-                        // перед отдачей — файл-источник несёт `path` (M-9).
-                        "path": lookup_path(&storage, cr.file_id),
-                    });
-                    if let Some(Some((def_path, def_line))) = defs.get(&cr.callee) {
-                        if let Some(obj) = rec.as_object_mut() {
-                            obj.insert("callee_path".into(), serde_json::json!(def_path));
+            let mut enriched: Vec<serde_json::Value> = Vec::with_capacity(r.len());
+            for cr in r.iter() {
+                let mut rec = serde_json::json!({
+                    "caller": cr.caller,
+                    "callee": cr.callee,
+                    "line": cr.line,
+                    // `file_id` не кладём: общий срез служебных полей
+                    // (strip_plumbing_recursive) всё равно удаляет этот ключ
+                    // перед отдачей — файл-источник несёт `path` (M-9).
+                    "path": lookup_path(&storage, cr.file_id),
+                });
+                // Граф точнее эвристики по имени, поэтому спрашиваем первым:
+                // вызов с приёмником (`ОбработкаОбъект.Метод`) он уже привязал
+                // к модулю объекта формы.
+                let bound = bound_cache
+                    .entry((cr.file_id, cr.caller.clone()))
+                    .or_insert_with(|| {
+                        bound_callees_of(
+                            entry,
+                            &storage,
+                            &lookup_path(&storage, cr.file_id),
+                            &cr.caller,
+                        )
+                    })
+                    .get(&cr.callee)
+                    .cloned();
+                if let Some((def_path, def_name)) = bound {
+                    if let Some(obj) = rec.as_object_mut() {
+                        // Строка — из определения этой же процедуры в том
+                        // файле, куда указал граф. Не нашлась — путь всё
+                        // равно ставим, а строку не выдумываем.
+                        let def_line = storage
+                            .get_function_by_name(&def_name)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .find(|f| lookup_path(&storage, f.file_id) == def_path)
+                            .map(|f| f.line_start);
+                        obj.insert("callee_path".into(), serde_json::json!(def_path));
+                        if let Some(def_line) = def_line {
                             obj.insert("callee_line".into(), serde_json::json!(def_line));
                         }
                     }
-                    rec
-                })
-                .collect();
-            let extra = if truncated {
-                Some(serde_json::json!({
-                    "truncated": true, "total": total, "limit": cap,
-                    "hint": "Показаны первые N вызываемых. Уточните limit= для большего числа или сузьте language=.",
-                }))
+                    // Строка определения читается из другого файла: без него в
+                    // зависимостях ответ из кэша пережил бы правку этого файла.
+                    deps.push(def_path);
+                } else if let Some(Some((def_path, def_line))) = defs.get(&cr.callee) {
+                    if let Some(obj) = rec.as_object_mut() {
+                        obj.insert("callee_path".into(), serde_json::json!(def_path));
+                        obj.insert("callee_line".into(), serde_json::json!(def_line));
+                    }
+                    deps.push(def_path.clone());
+                }
+                enriched.push(rec);
+            }
+            let mut extra = serde_json::Map::new();
+            if truncated {
+                extra.insert("truncated".into(), serde_json::json!(true));
+                extra.insert("total".into(), serde_json::json!(total));
+                extra.insert("limit".into(), serde_json::json!(cap));
+                extra.insert(
+                    "hint".into(),
+                    serde_json::json!(
+                        "Показаны первые N вызываемых. Уточните limit= для большего числа или сузьте language=."
+                    ),
+                );
             } else if r.is_empty() {
-                Some(serde_json::json!({ "hint": call_graph_empty_hint(&storage, &function_name) }))
-            } else {
-                None
-            };
+                // Фильтр по пути мог убрать все рёбра — подсказка называет его.
+                let filtered = path_glob.as_deref().is_some_and(|g| !g.trim().is_empty());
+                let base = if filtered {
+                    HINT_CALL_GRAPH_EMPTY_WITH_GLOB
+                } else {
+                    HINT_CALL_GRAPH_EMPTY
+                };
+                extra.insert(
+                    "hint".into(),
+                    serde_json::json!(call_graph_empty_hint(&storage, &function_name, base)),
+                );
+            }
+            // Имя делят несколько функций — списки их вызовов слиты (issue #22).
+            if let Some(note) = ambiguous_name_note(&storage, &function_name) {
+                extra.insert("ambiguous_name".into(), note);
+            }
+            let extra = (!extra.is_empty()).then_some(serde_json::Value::Object(extra));
             wrap_with_meta_extra(&storage, &enriched, deps, extra)
         }
         Err(e) => format!("{{\"error\": \"get_callees: {}\"}}", e),
@@ -1207,7 +1840,39 @@ pub async fn find_path(
     bail_if_not_ready!(entry);
     let depth = max_depth.unwrap_or(5);
     let storage = acquire_storage!(entry);
-    match storage.find_call_path(&from, &to, depth, language.as_deref()) {
+    // Для 1С вызов с приёмником (`ОбработкаОбъект.Метод`) разворачиваем тем, к
+    // чему его привязал граф, — иначе BFS обрывается на точном сравнении имён.
+    // Проверяем именно язык: процессор есть и у других языков.
+    let bsl_bound = entry.language.as_deref() == Some("bsl")
+        && matches!(language.as_deref(), None | Some("bsl"));
+    let outcome = if bsl_bound {
+        // Привязки берём ЦЕЛИКОМ на процедуру и файл — один запрос на узел
+        // обхода вместо запроса на каждый вызов с точкой.
+        let bound: std::cell::RefCell<
+            std::collections::HashMap<(i64, String), std::collections::HashMap<String, String>>,
+        > = Default::default();
+        storage.find_call_path_with(
+            &from,
+            &to,
+            depth,
+            language.as_deref(),
+            &|file_id, caller, callee| {
+                let mut cache = bound.borrow_mut();
+                let map = cache
+                    .entry((file_id, caller.to_string()))
+                    .or_insert_with(|| {
+                        bound_callees_of(entry, &storage, &lookup_path(&storage, file_id), caller)
+                            .into_iter()
+                            .map(|(written, (_, name))| (written, name))
+                            .collect()
+                    });
+                map.get(callee).cloned()
+            },
+        )
+    } else {
+        storage.find_call_path(&from, &to, depth, language.as_deref())
+    };
+    match outcome {
         Ok(outcome) => {
             let found = outcome.path.is_some();
             let path = outcome.path.unwrap_or_default();
@@ -1227,8 +1892,10 @@ pub async fn find_path(
             // найденном пути они ничего не значат.
             if !found {
                 if let Some(obj) = result.as_object_mut() {
-                    obj.insert("walk_depth_exhausted".to_string(),
-                               serde_json::json!(outcome.depth_exhausted));
+                    obj.insert(
+                        "walk_depth_exhausted".to_string(),
+                        serde_json::json!(outcome.depth_exhausted),
+                    );
                     if outcome.nodes_capped {
                         obj.insert("walk_nodes_capped".to_string(), serde_json::json!(true));
                     }
@@ -1266,35 +1933,141 @@ pub async fn find_path(
     }
 }
 
-pub async fn get_call_tree(
+pub(crate) struct CallTreeOptions {
+    pub root: String,
+    pub direction: Option<String>,
+    pub max_depth: Option<i64>,
+    pub max_nodes: Option<i64>,
+    pub language: Option<String>,
+    pub max_response_bytes: Option<usize>,
+}
+
+pub(crate) async fn get_call_tree(
     entry: &RepoEntry,
-    root: String,
-    direction: Option<String>,
-    max_depth: Option<i64>,
-    max_nodes: Option<i64>,
-    language: Option<String>,
+    options: CallTreeOptions,
+    repo: &str,
 ) -> String {
     bail_if_not_ready!(entry);
+    let CallTreeOptions {
+        root,
+        direction,
+        max_depth,
+        max_nodes,
+        language,
+        max_response_bytes,
+    } = options;
     // direction: callees|down (что вызывает root, вглубь) | callers|up (кто вызывает root).
     let down = !matches!(direction.as_deref(), Some("callers") | Some("up"));
     let depth = max_depth.unwrap_or(3);
     let cap = max_nodes.unwrap_or(200);
     let storage = acquire_storage!(entry);
-    match storage.get_call_tree(&root, down, depth, cap, language.as_deref()) {
+    // Для 1С дерево строит обход по уровням: вверх добавляет вызовы с
+    // квалификатором, вниз — разворачивает их по привязке графа. Проверяем
+    // именно язык: процессор есть и у других языков, а их дерево строит CTE.
+    let bsl_bound = entry.language.as_deref() == Some("bsl")
+        && matches!(language.as_deref(), None | Some("bsl"));
+    let tree = if bsl_bound {
+        // Привязки берём целиком на процедуру и файл — см. find_path.
+        let bound: std::cell::RefCell<
+            std::collections::HashMap<(i64, String), std::collections::HashMap<String, String>>,
+        > = Default::default();
+        storage.call_tree_walk(
+            &root,
+            down,
+            depth,
+            cap,
+            &|name| {
+                // Вверх «вызыватели» — это не только вызовы из кода: у
+                // платформенных точек входа (событие формы, подписка, перехват
+                // расширением, обработчик по соглашению об имени) вызова в коде
+                // нет, и в таблице `calls` их не найти. Без этого дерево вверх
+                // обрывалось на процедуре-обработчике.
+                let mut recs = qualified_callers_of(entry, &storage, name);
+                recs.extend(declarative_call_records(entry, &storage, name));
+                recs
+            },
+            &|file_id, caller, callee| {
+                let mut cache = bound.borrow_mut();
+                let map = cache
+                    .entry((file_id, caller.to_string()))
+                    .or_insert_with(|| {
+                        bound_callees_of(entry, &storage, &lookup_path(&storage, file_id), caller)
+                            .into_iter()
+                            .map(|(written, (_, name))| (written, name))
+                            .collect()
+                    });
+                map.get(callee).cloned()
+            },
+        )
+    } else {
+        storage.get_call_tree(&root, down, depth, cap, language.as_deref())
+    };
+    match tree {
         Ok((edges, truncated)) => {
-            let tree = build_call_tree_json(&root, down, &edges);
+            // Бюджет ответа — своя константа у get_call_tree (см. call_tree_budget),
+            // подсказка бюджет поднять не предлагает. Дальние рёбра, не уместившиеся
+            // в бюджет, отбрасываются; дерево отдаётся только в целом ответе.
+            let budget = call_tree_budget(max_response_bytes);
+            let edges_total = edges.len();
+            // Сколько уровней реально пришло: у горячей процедуры max_nodes
+            // кончается на первом уровне, и совет «меньше уровней» там пуст.
+            let levels = edges.iter().map(|e| e.depth).max().unwrap_or(1);
+            let (edges, tree) = fit_call_tree_to_budget(&root, down, edges, budget);
+            let size_cut = edges.len() < edges_total;
+            // Признак берём до того, как дерево переместится в result: опущенное
+            // дерево отмечаем в ответе, даже если рёбер осталось столько же.
+            let tree_omitted = tree.is_none();
             let empty = edges.is_empty();
             // Зависимые файлы — источники рёбер дерева (M-7), см. find_path.
             let deps: Vec<String> = edges.iter().filter_map(|e| e.path.clone()).collect();
-            let result = serde_json::json!({
+            let mut result = serde_json::json!({
                 "root": root,
                 "direction": if down { "callees" } else { "callers" },
                 "max_depth": depth.clamp(1, 10),
                 "edge_count": edges.len(),
                 "edges": edges,
-                "tree": tree,
             });
-            let extra = if truncated {
+            // В сокращённом ответе дерева нет: оно повторяет рёбра и занимает
+            // около четверти ответа — место отдано рёбрам.
+            if let Some(t) = tree {
+                result["tree"] = t;
+            }
+            let extra = if size_cut {
+                let d = levels.clamp(1, 10);
+                let mut o = serde_json::json!({
+                    "truncated": true,
+                    "edges_total": edges_total,
+                    "edges_shown": edges.len(),
+                    "hint": call_tree_cut_hint(repo, &root, down, d, edges.len(), edges_total),
+                });
+                if truncated {
+                    o["limit"] = serde_json::json!(cap.clamp(1, 5000));
+                    // Иначе «показано N из max_nodes» читается как полный счёт рёбер.
+                    o["hint"] = serde_json::json!(format!(
+                        "Обход остановлен на max_nodes={}: рёбер в графе больше. {}",
+                        cap.clamp(1, 5000),
+                        call_tree_cut_hint(repo, &root, down, d, edges.len(), edges_total)
+                    ));
+                }
+                Some(o)
+            } else if tree_omitted {
+                if truncated {
+                    Some(serde_json::json!({
+                        "truncated": true,
+                        "limit": cap.clamp(1, 5000),
+                        "tree_omitted": true,
+                        "hint": format!(
+                            "Дерево обрезано по max_nodes. Уменьшите max_depth или увеличьте max_nodes. {}",
+                            CALL_TREE_OMITTED_HINT
+                        ),
+                    }))
+                } else {
+                    Some(serde_json::json!({
+                        "tree_omitted": true,
+                        "hint": CALL_TREE_OMITTED_HINT,
+                    }))
+                }
+            } else if truncated {
                 Some(serde_json::json!({
                     "truncated": true,
                     "limit": cap.clamp(1, 5000),
@@ -1316,6 +2089,120 @@ pub async fn get_call_tree(
     }
 }
 
+/// Запас бюджета `get_call_tree` под шапку ответа, служебные поля и подсказку.
+const CALL_TREE_OVERHEAD_BYTES: usize = 2_000;
+
+/// Подсказка `get_call_tree`, когда поле `tree` опущено по размеру ответа.
+const CALL_TREE_OMITTED_HINT: &str =
+    "Поле tree опущено по размеру ответа: все рёбра — в edges, уровень каждого — в depth.";
+
+/// Бюджет ответа `get_call_tree`, когда клиент его не передал. Не больше
+/// серверного бюджета: выключенный конфигом страж (0) остаётся выключенным.
+const CALL_TREE_DEFAULT_BUDGET_BYTES: usize = 48_000;
+
+/// Бюджет одного вызова `get_call_tree` в байтах (0 — не сокращать).
+/// Параметр клиента (кроме 0) разрешается как у остальных инструментов;
+/// без параметра — серверный бюджет, но не больше `CALL_TREE_DEFAULT_BUDGET_BYTES`.
+fn call_tree_budget(requested: Option<usize>) -> usize {
+    let b = crate::mcp::cap::resolve_request_budget(requested);
+    match requested {
+        None | Some(0) => b.applied.min(CALL_TREE_DEFAULT_BUDGET_BYTES),
+        Some(_) => b.applied,
+    }
+}
+
+/// Подсказка сокращённого по размеру ответа `get_call_tree`: как сузить запрос.
+/// Намеренно не предлагает поднять бюджет — это уводит ответ в файл клиента.
+fn call_tree_cut_hint(
+    repo: &str,
+    root: &str,
+    down: bool,
+    depth: i64,
+    shown: usize,
+    total: usize,
+) -> String {
+    let dir = if down { "callees" } else { "callers" };
+    let mut steps: Vec<String> = Vec::new();
+    if depth > 1 {
+        steps.push(format!(
+            "меньше уровней — {}",
+            crate::mcp::cap::next_call_hint(
+                "get_call_tree",
+                &[
+                    ("repo", serde_json::json!(repo)),
+                    ("root", serde_json::json!(root)),
+                    ("direction", serde_json::json!(dir)),
+                    ("max_depth", serde_json::json!(depth - 1)),
+                ],
+            )
+        ));
+    }
+    steps.push(
+        "дальние уровни от нужного узла — get_call_tree с root = этот узел из edges".to_string(),
+    );
+    steps.push("цепочка до конкретной функции — find_path".to_string());
+    steps.push(if down {
+        "все вызываемые одного узла — get_callees с limit".to_string()
+    } else {
+        "все вызывающие одного узла — get_callers с limit".to_string()
+    });
+    format!(
+        "Ответ сокращён по размеру: показано {shown} из {total} рёбер, ближние уровни — первыми; поля tree нет. Сузить запрос: {}.",
+        steps.join("; ")
+    )
+}
+
+/// Уложить рёбра и дерево `get_call_tree` в бюджет `budget` байт.
+///
+/// Уместилось — рёбра, их порядок и дерево не меняются. Не уместилось — рёбра
+/// упорядочиваются по глубине (устойчиво) и берётся наибольшее начало списка,
+/// которое укладывается в бюджет: ближние уровни идут первыми, ребро глубины d+1
+/// не остаётся без рёбер глубины d. Не уместилось вместе с деревом — дерево
+/// опускается, и размер дальше считается по одним рёбрам; если все рёбра без
+/// дерева укладываются, возвращаются все рёбра без дерева. Минимум одно ребро: пустой ответ означал бы «рёбер нет», а не
+/// «не поместилось». `budget == 0` — страж выключен конфигом сервера, ничего не
+/// сокращается.
+fn fit_call_tree_to_budget(
+    root: &str,
+    down: bool,
+    mut edges: Vec<crate::storage::models::CallTreeEdge>,
+    budget: usize,
+) -> (
+    Vec<crate::storage::models::CallTreeEdge>,
+    Option<serde_json::Value>,
+) {
+    let size =
+        |edges: &[crate::storage::models::CallTreeEdge], tree: &serde_json::Value| -> usize {
+            serde_json::to_vec(&serde_json::json!({ "edges": edges, "tree": tree }))
+                .map(|v| v.len())
+                .unwrap_or(usize::MAX)
+        };
+    let tree = build_call_tree_json(root, down, &edges);
+    if budget == 0 || edges.len() <= 1 {
+        return (edges, Some(tree));
+    }
+    let limit = budget.saturating_sub(CALL_TREE_OVERHEAD_BYTES);
+    if size(&edges, &tree) <= limit {
+        return (edges, Some(tree));
+    }
+    edges.sort_by_key(|e| e.depth);
+    let (mut lo, mut hi) = (1usize, edges.len());
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let fits = serde_json::to_vec(&edges[..mid])
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX)
+            <= limit;
+        if fits {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    edges.truncate(lo);
+    (edges, None)
+}
+
 /// Собрать вложенное дерево `{name, children:[...]}` из плоских рёбер
 /// `get_call_tree`. Обход строго по уровням глубины (ребёнок узла на глубине d —
 /// это ребро глубины d+1 с этим узлом в роли родителя), поэтому дерево не глубже
@@ -1327,8 +2214,9 @@ fn build_call_tree_json(
     edges: &[crate::storage::models::CallTreeEdge],
 ) -> serde_json::Value {
     use std::collections::{BTreeSet, HashMap, HashSet};
+    type CallTreeLevels<'a> = HashMap<i64, HashMap<&'a str, BTreeSet<(&'a str, i64)>>>;
     // by_depth: глубина → родитель → отсортированное множество (ребёнок, line).
-    let mut by_depth: HashMap<i64, HashMap<&str, BTreeSet<(&str, i64)>>> = HashMap::new();
+    let mut by_depth: CallTreeLevels<'_> = HashMap::new();
     for e in edges {
         let (mut parent, child) = if down {
             (e.caller.as_str(), e.callee.as_str())
@@ -1359,7 +2247,7 @@ fn build_call_tree_json(
         node: &str,
         depth: i64,
         max_d: i64,
-        by_depth: &HashMap<i64, HashMap<&str, BTreeSet<(&str, i64)>>>,
+        by_depth: &CallTreeLevels<'_>,
         expanded: &mut HashSet<String>,
     ) -> serde_json::Value {
         let first_time = expanded.insert(node.to_string());
@@ -1392,58 +2280,211 @@ pub async fn find_symbol(
     language: Option<String>,
     path_glob: Option<String>,
 ) -> String {
-    bail_if_not_ready!(entry);
+    bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
-    match storage.find_symbol(&name, language.as_deref()) {
+    find_symbol_with(entry, storage, name, language, path_glob)
+}
+
+/// Sync-ядро find_symbol на уже взятом соединении: тестам не нужен демон.
+fn find_symbol_with(
+    entry: &RepoEntry,
+    storage: crate::storage::PooledStorage,
+    name: String,
+    language: Option<String>,
+    path_glob: Option<String>,
+) -> String {
+    let search_limit = crate::storage::search_support::search_limit();
+    let bsl = language.as_deref() == Some("bsl")
+        || (language.is_none() && entry.language.as_deref() == Some("bsl"));
+    let found = match search_limit {
+        Some(limit) => {
+            storage.find_symbol_limited(&name, language.as_deref(), path_glob.as_deref(), limit)
+        }
+        None => storage.find_symbol(&name, language.as_deref()),
+    };
+    match found {
         Ok(mut r) => {
-            if let Some(ref g) = path_glob {
-                let matcher = match build_path_matcher(g) {
-                    Ok(m) => m,
-                    Err(e) => return format!("{{\"error\": \"path_glob: {}\"}}", e),
+            // Определения BSL могут отличаться регистром даже при наличии
+            // точного совпадения. Оставить также точные qualified_name.
+            if bsl {
+                let in_bsl = |id| {
+                    storage
+                        .conn()
+                        .query_row(
+                            "SELECT language = 'bsl' FROM files WHERE id = ?1",
+                            [id],
+                            |row| row.get::<_, bool>(0),
+                        )
+                        .unwrap_or(false)
                 };
-                r.functions
-                    .retain(|fr| matches_with(&matcher, &lookup_path(&storage, fr.file_id)));
-                r.classes
-                    .retain(|cr| matches_with(&matcher, &lookup_path(&storage, cr.file_id)));
-                r.variables
-                    .retain(|vr| matches_with(&matcher, &lookup_path(&storage, vr.file_id)));
-                r.imports
-                    .retain(|ir| matches_with(&matcher, &lookup_path(&storage, ir.file_id)));
+                let exact: std::collections::HashSet<_> =
+                    r.functions.iter().map(|f| f.id).collect();
+                if let Ok(matches) = storage.get_function_by_name_ci(&name) {
+                    r.functions.extend(
+                        matches
+                            .into_iter()
+                            .filter(|f| !exact.contains(&f.id) && in_bsl(f.file_id)),
+                    );
+                }
+                let exact: std::collections::HashSet<_> = r.classes.iter().map(|c| c.id).collect();
+                if let Ok(matches) = storage.get_class_by_name_ci(&name) {
+                    r.classes.extend(
+                        matches
+                            .into_iter()
+                            .filter(|c| !exact.contains(&c.id) && in_bsl(c.file_id)),
+                    );
+                }
             }
-            let mut deps = collect_paths_via(&storage, &r.functions, |fr| fr.file_id);
-            deps.extend(collect_paths_via(&storage, &r.classes, |cr| cr.file_id));
-            deps.extend(collect_paths_via(&storage, &r.variables, |vr| vr.file_id));
-            deps.extend(collect_paths_via(&storage, &r.imports, |ir| ir.file_id));
+            let matcher = match path_glob.as_deref().map(build_path_matcher).transpose() {
+                Ok(matcher) => matcher,
+                Err(e) => {
+                    return serde_json::json!({"error": format!("path_glob: {e}")}).to_string()
+                }
+            };
+            if let Some(matcher) = &matcher {
+                r.functions
+                    .retain(|fr| matches_with(matcher, &lookup_path(&storage, fr.file_id)));
+                r.classes
+                    .retain(|cr| matches_with(matcher, &lookup_path(&storage, cr.file_id)));
+                r.variables
+                    .retain(|vr| matches_with(matcher, &lookup_path(&storage, vr.file_id)));
+                r.imports
+                    .retain(|ir| matches_with(matcher, &lookup_path(&storage, ir.file_id)));
+            }
+            let remaining = search_limit.map_or(usize::MAX, |limit| {
+                limit.saturating_sub(r.functions.len() + r.classes.len() + r.variables.len())
+            });
+            let mut variable_search_cancelled = false;
+            if bsl && remaining > 0 {
+                let path_matches = |path: &str| {
+                    matcher
+                        .as_ref()
+                        .is_none_or(|matcher| matches_with(matcher, path))
+                };
+                match storage.find_variable_case_variants(
+                    &name,
+                    language.is_none(),
+                    path_matches,
+                    remaining,
+                ) {
+                    Ok((records, cancelled)) => {
+                        r.variables.extend(records);
+                        variable_search_cancelled = cancelled;
+                    }
+                    Err(e) => {
+                        return serde_json::json!({"error": format!("find_symbol: {e}")})
+                            .to_string();
+                    }
+                }
+            }
+            if let Some(limit) = search_limit {
+                r.functions.truncate(limit);
+                r.classes.truncate(limit.saturating_sub(r.functions.len()));
+                r.variables
+                    .truncate(limit.saturating_sub(r.functions.len() + r.classes.len()));
+                r.imports.truncate(
+                    limit.saturating_sub(r.functions.len() + r.classes.len() + r.variables.len()),
+                );
+            }
+            let location_cap = search_limit.unwrap_or(LOCATION_CAP);
+            let file_ids = |cap| {
+                r.functions
+                    .iter()
+                    .take(cap)
+                    .map(|record| record.file_id)
+                    .chain(r.classes.iter().take(cap).map(|record| record.file_id))
+                    .chain(r.variables.iter().take(cap).map(|record| record.file_id))
+                    .chain(r.imports.iter().take(cap).map(|record| record.file_id))
+            };
+            let mut paths = std::collections::HashMap::new();
+            for id in file_ids(usize::MAX) {
+                paths.entry(id).or_insert_with(|| lookup_path(&storage, id));
+            }
+            let path_for = |id| paths.get(&id).map_or("", String::as_str);
+            let result_paths = |cap| {
+                file_ids(cap)
+                    .map(path_for)
+                    .filter(|path| !path.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            };
+            let annotation_paths = result_paths(location_cap);
+            let deps = result_paths(usize::MAX);
+            crate::storage::search_support::record_usage(
+                &crate::storage::search_support::SearchUsage {
+                    files: deps.iter().collect::<std::collections::HashSet<_>>().len(),
+                    matches: r.functions.len()
+                        + r.classes.len()
+                        + r.variables.len()
+                        + r.imports.len(),
+                    dependent_files: deps.clone(),
+                    stopped: variable_search_cancelled
+                        .then_some(crate::storage::search_support::SearchStop::Cancelled),
+                    ..Default::default()
+                },
+            );
             let empty = r.functions.is_empty()
                 && r.classes.is_empty()
                 && r.variables.is_empty()
                 && r.imports.is_empty();
-            let hint = if empty { Some(find_symbol_empty_hint(entry.language.as_deref())) } else { None };
+            let hint = if empty {
+                Some(
+                    empty_index_hint(&storage)
+                        .unwrap_or_else(|| find_symbol_empty_hint(entry.language.as_deref())),
+                )
+            } else {
+                None
+            };
             // Навигационная выдача БЕЗ тел (как search_function/search_class): локации символа.
             // Тело конкретного — get_function/get_class. Иначе на горячем имени find_symbol
             // раздувался телами всех совпадений (десятки-сотни K токенов).
             // Cap на ЧИСЛО локаций по каждой категории: на сверхгорячем имени
             // даже локации без тел раздувают ответ. Показываем первые LOCATION_CAP.
-            let (f_total, c_total, v_total, i_total) =
-                (r.functions.len(), r.classes.len(), r.variables.len(), r.imports.len());
+            let (f_total, c_total, v_total, i_total) = (
+                r.functions.len(),
+                r.classes.len(),
+                r.variables.len(),
+                r.imports.len(),
+            );
             let functions: Vec<serde_json::Value> = r
                 .functions
                 .iter()
-                .take(LOCATION_CAP)
-                .map(|fr| function_search_hit(fr, &lookup_path(&storage, fr.file_id)))
+                .take(location_cap)
+                .map(|fr| function_search_hit(fr, path_for(fr.file_id)))
                 .collect();
             let classes: Vec<serde_json::Value> = r
                 .classes
                 .iter()
-                .take(LOCATION_CAP)
-                .map(|cr| class_search_hit(cr, &lookup_path(&storage, cr.file_id)))
+                .take(location_cap)
+                .map(|cr| class_search_hit(cr, path_for(cr.file_id)))
                 .collect();
-            let variables: Vec<&_> = r.variables.iter().take(LOCATION_CAP).collect();
-            let imports: Vec<&_> = r.imports.iter().take(LOCATION_CAP).collect();
-            let truncated = f_total > LOCATION_CAP
-                || c_total > LOCATION_CAP
-                || v_total > LOCATION_CAP
-                || i_total > LOCATION_CAP;
+            // Путь файла — в каждой записи, как у функций и классов: одноимённые
+            // переменные и импорты разных файлов без него неразличимы.
+            let variables: Vec<serde_json::Value> = r
+                .variables
+                .iter()
+                .take(location_cap)
+                .map(|record| {
+                    let mut value = serde_json::to_value(record).unwrap_or(serde_json::Value::Null);
+                    value["path"] = serde_json::json!(path_for(record.file_id));
+                    value
+                })
+                .collect();
+            let imports: Vec<serde_json::Value> = r
+                .imports
+                .iter()
+                .take(location_cap)
+                .map(|record| {
+                    let mut value = serde_json::to_value(record).unwrap_or(serde_json::Value::Null);
+                    value["path"] = serde_json::json!(path_for(record.file_id));
+                    value
+                })
+                .collect();
+            let truncated = f_total > location_cap
+                || c_total > location_cap
+                || v_total > location_cap
+                || i_total > location_cap
+                || search_limit.is_some_and(|n| f_total + c_total + v_total + i_total >= n);
             let mut payload = serde_json::Map::new();
             payload.insert("functions".into(), serde_json::Value::Array(functions));
             payload.insert("classes".into(), serde_json::Value::Array(classes));
@@ -1455,13 +2496,28 @@ pub async fn find_symbol(
                 "imports".into(),
                 serde_json::to_value(&imports).unwrap_or(serde_json::Value::Null),
             );
-            let payload = serde_json::Value::Object(payload);
-            let extra = if let Some(h) = hint {
+            let mut payload = serde_json::Value::Object(payload);
+            // #35: проверяются только пути возвращённых локаций, без хвоста cap.
+            annotate_derived_files(
+                &mut payload,
+                &storage,
+                crate::storage::search_support::IndexedCategory::Code,
+                annotation_paths,
+            );
+            let extra = if variable_search_cancelled {
+                Some(serde_json::json!({
+                    "truncated": true,
+                    "lower_bound_only": true,
+                    "stop_reason": "cancelled",
+                    "hint": "Поиск вариантов регистра переменных прервался по таймауту. Сузьте path_glob к нужному файлу.",
+                }))
+            } else if let Some(h) = hint {
                 Some(serde_json::json!({ "hint": h }))
             } else if truncated {
                 Some(serde_json::json!({
                     "truncated": true,
-                    "shown_cap": LOCATION_CAP,
+                    "shown_cap": location_cap,
+                    "lower_bound_only": search_limit.is_some(),
                     "totals": { "functions": f_total, "classes": c_total, "variables": v_total, "imports": i_total },
                     "hint": "Локаций больше cap — показаны первые по каждой категории. Сузьте path_glob к нужному файлу.",
                 }))
@@ -1484,11 +2540,12 @@ pub async fn get_imports(
     language: Option<String>,
     limit: Option<usize>,
 ) -> String {
-    bail_if_not_ready!(entry);
+    bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
     let cap = limit.unwrap_or(IMPORTS_DEFAULT_LIMIT);
     let cap_extra = |total: usize| {
-        (total > cap).then(|| serde_json::json!({ "truncated": true, "total": total, "limit": cap }))
+        (total > cap)
+            .then(|| serde_json::json!({ "truncated": true, "total": total, "limit": cap }))
     };
     if let Some(fid) = file_id {
         return match storage.get_imports_by_file(fid) {
@@ -1522,10 +2579,15 @@ pub async fn get_imports(
 }
 
 pub async fn get_file_summary(entry: &RepoEntry, path: String) -> String {
-    bail_if_not_ready!(entry);
+    bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
-    match storage.get_file_summary(&path) {
+    get_file_summary_with(&storage, &path)
+}
+
+fn get_file_summary_with(storage: &crate::storage::Storage, path: &str) -> String {
+    match storage.get_file_summary(path) {
         Ok(Some(s)) => {
+            let indexed_path = s.file.path.clone();
             // Это КАРТА/оглавление файла, а не исходник: тела функций/классов
             // НЕ включаем. На больших BSL-модулях (десятки тысяч строк) полный
             // summary с телами раздувал ответ до мегабайт и упирался в лимит
@@ -1616,10 +2678,271 @@ pub async fn get_file_summary(entry: &RepoEntry, path: String) -> String {
             // конкретную функцию бери get_function(name) / grep_body.
             let (payload, _capped) =
                 crate::mcp::cap::cap_response(payload, crate::mcp::cap::response_cap());
-            wrap_with_meta(&storage, &payload, vec![path.clone()])
+            wrap_with_meta(storage, &payload, vec![indexed_path])
         }
-        Ok(None) => format!("{{\"error\": \"Файл '{}' не найден\"}}", path),
+        Ok(None) => {
+            let mut value = serde_json::json!({"error": format!("Файл '{path}' не найден")});
+            if let Some(hint) = empty_index_hint(storage) {
+                value["hint"] = serde_json::json!(hint);
+            }
+            value.to_string()
+        }
         Err(e) => format!("{{\"error\": \"get_file_summary: {}\"}}", e),
+    }
+}
+
+// ── Расхождение версии данных ────────────────────────────────────────────────
+//
+// База собрана прежней версией сборщика: часть данных надстройки в неё не
+// попала вовсе, и ни один запрос этого не покажет — расхождение видно только по
+// номеру версии данных. Поэтому инструменты сообщают о нём рядом с ошибкой
+// «объект не найден», не подменяя саму ошибку: отличить «объекта нет в
+// конфигурации» от «данные не собраны» в этой точке нечем.
+
+/// Команда разового полного пересбора для локального репо.
+fn stale_index_command(root: &std::path::Path) -> String {
+    // Команда идёт человеку в терминал, поэтому расширенный префикс Windows
+    // (`\\?\`) из пути убираем — скопировать команду с ним нельзя.
+    let полный = root.display().to_string();
+    let путь = полный.strip_prefix(r"\\?\").unwrap_or(&полный);
+    format!("bsl-indexer index \"{путь}\" --force")
+}
+
+/// Пояснение к расхождению версий: что произошло и что это исправляет.
+fn stale_index_message(
+    status: crate::storage::DataVersionStatus,
+    root: Option<&std::path::Path>,
+) -> String {
+    // Сообщение НЕ утверждает причину ошибки: оно приходит на любую ошибку
+    // инструмента, а её причиной с тем же успехом может быть опечатка в имени.
+    // Поэтому говорим об обстоятельстве («ответ может быть неполным») и об
+    // условии, при котором помогает пересборка.
+    let fix = match root {
+        Some(_) => "Если искомое точно есть в конфигурации, помогает разовый полный проход \
+                    сборщика с `--force` (готовая команда — в поле `command`); \
+                    операция длительная."
+            .to_string(),
+        None => "Если искомое точно есть в конфигурации, помогает разовый полный проход \
+                 сборщика (`bsl-indexer index <корень репо> --force` на машине с базой); \
+                 операция длительная."
+            .to_string(),
+    };
+    format!(
+        "База собрана сборщиком версии {}, текущая версия данных {}. Индекс работает, но \
+         данные, которые появились в новых версиях сборщика, в нём могут отсутствовать — \
+         ответ может быть неполным. {}",
+        status.built, status.current, fix
+    )
+}
+
+/// Блок расхождения версий данных для ответа инструмента: всегда `built`,
+/// `current` и `stale`; при расхождении — ещё `message` и, для локального репо,
+/// `command`.
+pub fn data_version_block(
+    status: crate::storage::DataVersionStatus,
+    root: Option<&std::path::Path>,
+) -> serde_json::Value {
+    let mut block = serde_json::json!({
+        "built": status.built,
+        "current": status.current,
+        "stale": status.stale,
+    });
+    if status.stale {
+        let obj = block
+            .as_object_mut()
+            .expect("блок расхождения собирается как объект");
+        obj.insert(
+            "message".to_string(),
+            serde_json::json!(stale_index_message(status, root)),
+        );
+        if let Some(r) = root {
+            obj.insert(
+                "command".to_string(),
+                serde_json::json!(stale_index_command(r)),
+            );
+        }
+    }
+    block
+}
+
+/// Подсказка о расхождении версий: `None`, когда база собрана текущей версией.
+pub fn stale_index_note(
+    status: crate::storage::DataVersionStatus,
+    root: Option<&std::path::Path>,
+) -> Option<serde_json::Value> {
+    status.stale.then(|| data_version_block(status, root))
+}
+
+/// Есть ли в ответе `result.error` — единственная форма, к которой клеится
+/// подсказка о расхождении версий.
+fn result_has_error(value: &serde_json::Value) -> bool {
+    value
+        .get("result")
+        .and_then(|v| v.as_object())
+        .is_some_and(|o| o.contains_key("error"))
+}
+
+/// Положить подсказку в объект `result` ответа — и только если там `error`.
+///
+/// Форма `{result, _meta}` задана обёртками `wrap_error` /
+/// `wrap_with_meta_structural` (bsl-extension): инструмент кладёт свою ошибку
+/// внутрь `result`. Успешные ответы и ответы иной формы не трогаем.
+pub fn attach_stale_note(
+    mut value: serde_json::Value,
+    note: serde_json::Value,
+) -> serde_json::Value {
+    if !result_has_error(&value) {
+        return value;
+    }
+    if let Some(obj) = value.get_mut("result").and_then(|v| v.as_object_mut()) {
+        obj.insert("stale_index".to_string(), note);
+    }
+    value
+}
+
+/// Короткая подсказка о расхождении версий данных. Живёт рядом с `result`, а не
+/// внутри него: собственные `hint` инструментов она не заменяет.
+const DATA_VERSION_HINT: &str = "Индекс собран прежней версией сборщика: часть извлечённых \
+фактов (символы, графы, структура объектов 1С) может отсутствовать, и пустой ответ не значит \
+«в конфигурации этого нет». Версии и пояснение — в поле `data_version`; для локального репо там \
+же готовая команда пересбора.";
+
+/// Дописать пометку о расхождении версий данных в ответ инструмента.
+///
+/// Пометка ставится и на успешный, и на ошибочный ответ: инструменты, читающие
+/// ИЗВЛЕЧЁННЫЕ факты (символы, графы, структуру объектов 1С), неполны в обоих
+/// случаях, и «ничего не найдено» на устаревшей базе неотличимо от честного
+/// нуля. На свежем индексе полей нет вовсе.
+///
+/// Существующая форма ошибки (`result.stale_index`) сохраняется ради
+/// совместимости; рядом появляются `data_version_stale`, `data_version` и
+/// `data_version_hint`.
+pub(crate) async fn annotate_stale_index(
+    value: serde_json::Value,
+    pool: &std::sync::Arc<crate::storage::StoragePool>,
+    root: Option<&std::path::Path>,
+) -> serde_json::Value {
+    let Ok(status) = pool.read_state(|s| s.data_version_status()).await else {
+        return value;
+    };
+    let value = clear_data_version_annotation(value);
+    if !status.stale {
+        return value;
+    }
+    annotate_data_version(value, status, root)
+}
+
+/// Проставить пометку расхождения версий на готовом ответе инструмента.
+/// Отдельная синхронная функция — её же зовут федеративный узел и группы
+/// multi-repo, где своего пула под рукой нет.
+pub fn annotate_data_version(
+    mut value: serde_json::Value,
+    status: crate::storage::DataVersionStatus,
+    root: Option<&std::path::Path>,
+) -> serde_json::Value {
+    if value.get("content").is_some_and(|v| v.is_array()) {
+        return map_response_payload(value, |payload| {
+            annotate_data_version(payload, status, root)
+        });
+    }
+    if !status.stale {
+        return clear_data_version_annotation(value);
+    }
+    value = attach_stale_note(value, data_version_block(status, root));
+    let block = data_version_block(status, root);
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("data_version_stale".to_string(), serde_json::json!(true));
+        obj.insert("data_version".to_string(), block);
+        obj.insert(
+            "data_version_hint".to_string(),
+            serde_json::json!(DATA_VERSION_HINT),
+        );
+    }
+    value
+}
+
+/// Снять прежнюю пометку расхождения версий данных (#33).
+///
+/// Кэшированный ответ мог быть построен на устаревшей базе: после пересбора
+/// предупреждение обязано исчезнуть, поэтому перед повторной проверкой версии
+/// поля снимаются. Совместимая форма `result.stale_index` снимается там же.
+pub fn clear_data_version_annotation(mut value: serde_json::Value) -> serde_json::Value {
+    if value.get("content").is_some_and(|v| v.is_array()) {
+        return map_response_payload(value, clear_data_version_annotation);
+    }
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("data_version_stale");
+        obj.remove("data_version");
+        obj.remove("data_version_hint");
+        if let Some(res) = obj.get_mut("result").and_then(|v| v.as_object_mut()) {
+            res.remove("stale_index");
+        }
+    }
+    value
+}
+
+/// Обновить единственный payload и синхронно отразить его в обеих формах MCP.
+pub(crate) fn map_response_payload(
+    mut response: serde_json::Value,
+    transform: impl FnOnce(serde_json::Value) -> serde_json::Value,
+) -> serde_json::Value {
+    if !response.get("content").is_some_and(|v| v.is_array()) {
+        return transform(response);
+    }
+    let payload = response
+        .get("structuredContent")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .or_else(|| {
+            response
+                .get("content")?
+                .as_array()?
+                .iter()
+                .find_map(|c| serde_json::from_str(c.get("text")?.as_str()?).ok())
+        });
+    let Some(payload) = payload else {
+        return response;
+    };
+    let payload = transform(payload);
+    if let Some(content) = response.get_mut("content").and_then(|v| v.as_array_mut()) {
+        if let Some(text) = content.iter_mut().find(|c| c.get("text").is_some()) {
+            text["text"] = serde_json::json!(payload.to_string());
+        }
+    }
+    response["structuredContent"] = payload;
+    response
+}
+
+pub const HINT_EMPTY_INDEX: &str = "В индексе этого репозитория 0 файлов.";
+
+fn index_empty(storage: &crate::storage::Storage) -> Option<bool> {
+    storage.has_indexed_files().ok().map(|has_files| !has_files)
+}
+
+/// Пуст ли индекс репо — служебным чтением пула, без очереди за занятыми
+/// соединениями (для `health`).
+async fn repo_index_empty(pool: &std::sync::Arc<crate::storage::StoragePool>) -> Option<bool> {
+    pool.read_state(index_empty).await.ok().flatten()
+}
+
+/// Версия данных и пуст ли индекс репо — тем же служебным чтением.
+async fn repo_index_state(
+    pool: &std::sync::Arc<crate::storage::StoragePool>,
+) -> anyhow::Result<(crate::storage::DataVersionStatus, Option<bool>)> {
+    pool.read_state(|s| (s.data_version_status(), index_empty(s)))
+        .await
+}
+
+/// Подсказка только для подтверждённого пустого индекса. Вызывается на промахе.
+pub fn empty_index_hint(storage: &crate::storage::Storage) -> Option<&'static str> {
+    (index_empty(storage) == Some(true)).then_some(HINT_EMPTY_INDEX)
+}
+
+fn list_files_empty_hint(storage: &crate::storage::Storage) -> &'static str {
+    if index_empty(storage) == Some(true) {
+        HINT_EMPTY_INDEX
+    } else {
+        HINT_LIST_FILES_EMPTY
     }
 }
 
@@ -1658,7 +2981,9 @@ async fn local_stats(alias: &str, entry: &RepoEntry) -> serde_json::Value {
             stats.indexing_status = None;
             serde_json::json!({
                 "repo": alias,
+                "empty": stats.total_files == 0,
                 "db": stats,
+                "data_version": data_version_block(storage.data_version_status(), Some(root)),
                 "path": root.display().to_string(),
                 "daemon": path_info,
             })
@@ -1716,11 +3041,71 @@ pub async fn one_stats(
     alias: &str,
     entry: &RepoEntry,
 ) -> serde_json::Value {
-    if entry.is_local {
+    let mut value = if entry.is_local {
         local_stats(alias, entry).await
     } else {
         remote_stats(server, alias, entry).await
+    };
+    // Действующий список исключений — в КАЖДОЙ сводке, включая запрос по
+    // одному `repo`: без него состав умолчаний и своих добавок выясняется
+    // перебором каталогов (issue #23). Для remote-репо список приходит от
+    // самого узла: свой встроенный набор подставлять туда нельзя — он затрёт
+    // то, что оператор дописал в конфиге узла.
+    if entry.is_local {
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "exclude_dirs".to_string(),
+                serde_json::json!(effective_exclude_dirs(entry)),
+            );
+            // Список собран с диска СЕЙЧАС, а воркер демона применяет
+            // конфигурацию, прочитанную при его старте: после правки
+            // config.json расхождение возможно до перезапуска демона.
+            // Пометка обязательна — иначе ответ выдаёт желаемое за
+            // действующее (issue #23, комментарий про config.json).
+            obj.insert(
+                "exclude_dirs_note".to_string(),
+                serde_json::json!(
+                    "Список собран из встроенного набора и .code-index/config.json на диске сейчас; \
+                     работающий воркер демона применил конфигурацию, прочитанную при его старте, \
+                     поэтому после правки config.json нужен перезапуск демона (daemon reload его не перечитывает)."
+                ),
+            );
+        }
     }
+    value
+}
+
+/// Действующий список исключений репозитория: встроенный набор плюс то, что
+/// оператор дописал в его `.code-index/config.json`. Список дополняющий —
+/// пользовательские имена не заменяют встроенные (`IndexConfig::is_excluded_dir`).
+fn effective_exclude_dirs(entry: &RepoEntry) -> Vec<String> {
+    let mut dirs: Vec<String> = crate::indexer::file_types::EXCLUDE_DIRS
+        .iter()
+        .map(|dir| (*dir).to_string())
+        .collect();
+    if entry.is_local {
+        // Каталог индекса — тот же, что у воркера: при `index_dir` вне
+        // исходников `config.json` лежит там, а не в `<корень>/.code-index`.
+        let root = entry.local_root();
+        let index_dir = crate::index_location::directory_for_path(root, None)
+            .unwrap_or_else(|_| root.join(".code-index"));
+        if let Ok(cfg) = crate::indexer::config::IndexConfig::load_from_dir(&index_dir) {
+            for dir in cfg.exclude_dirs {
+                if !dirs.contains(&dir) {
+                    dirs.push(dir);
+                }
+            }
+        }
+    }
+    dirs
+}
+
+pub(crate) async fn stats_for_entry(
+    server: &CodeIndexServer,
+    alias: &str,
+    entry: &RepoEntry,
+) -> String {
+    to_json(&one_stats(server, alias, entry).await)
 }
 
 /// Полная сводка: для одного `repo` или fan-out по всем подключённым.
@@ -1729,22 +3114,22 @@ pub async fn get_stats(server: &CodeIndexServer, repo: Option<String>) -> String
         // Через `resolve_repo`: по недоступному пути статистики нет, и об этом
         // надо сказать причиной, а не паникой в пуле соединений.
         return match server.resolve_repo(&alias) {
-            Ok(entry) => to_json(&one_stats(server, &alias, entry).await),
+            Ok(entry) => stats_for_entry(server, &alias, &entry).await,
             Err(json) => json,
         };
     }
 
     // Fan-out по всем репо. Параллельно через JoinSet, удалённые с таймаутом 5с.
     let mut set = tokio::task::JoinSet::new();
-    for alias in server.repos.keys().cloned().collect::<Vec<_>>() {
+    let repos: Vec<_> = server
+        .repos
+        .load()
+        .iter()
+        .map(|(alias, entry)| (alias.clone(), entry.clone()))
+        .collect();
+    for (alias, entry) in repos {
         let server_clone = server.clone();
-        set.spawn(async move {
-            let entry = server_clone
-                .repos
-                .get(&alias)
-                .expect("alias только что взят из repos.keys()");
-            one_stats(&server_clone, &alias, entry).await
-        });
+        set.spawn(async move { one_stats(&server_clone, &alias, &entry).await });
     }
 
     let mut all = Vec::new();
@@ -1763,7 +3148,14 @@ pub async fn get_stats(server: &CodeIndexServer, repo: Option<String>) -> String
         let kb = b.get("repo").and_then(|v| v.as_str()).unwrap_or("");
         ka.cmp(kb)
     });
-    to_json(&serde_json::json!({ "repos": all }))
+    // Действующий список встроенных исключений — на верхнем уровне; у каждого
+    // репозитория в `repos` он же дополнен его `.code-index/config.json`
+    // (поле `exclude_dirs` внутри записи). Без этого состав умолчаний не
+    // виден из `init`-конфига, и его выясняли перебором каталогов (issue #23).
+    to_json(&serde_json::json!({
+        "repos": all,
+        "exclude_dirs": crate::indexer::file_types::EXCLUDE_DIRS,
+    }))
 }
 
 pub async fn search_text(
@@ -1773,8 +3165,9 @@ pub async fn search_text(
     language: Option<String>,
     path_glob: Option<String>,
 ) -> String {
-    bail_if_not_ready!(entry);
+    bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
+    bail_if_fts_building!(storage);
     let want = limit.unwrap_or(20);
     let sql_limit = if path_glob.is_some() {
         (want.saturating_mul(5)).min(500)
@@ -1798,13 +3191,21 @@ pub async fn search_text(
                 .into_iter()
                 .map(|(path, snippet)| serde_json::json!({ "path": path, "snippet": snippet }))
                 .collect();
-            let extra = search_extra(
+            let mut extra = search_extra(
+                &storage,
                 HINT_SEARCH_TEXT_EMPTY,
                 path_glob.is_some(),
                 prefetched,
                 sql_limit,
                 items.len(),
             );
+            // #35: пометки производных файлов по исходным путям находок.
+            extra = collect_derived_annotations(
+                &storage,
+                crate::storage::search_support::IndexedCategory::Text,
+                deps.clone(),
+            )
+            .merge_into_extra(extra);
             wrap_with_meta_extra(&storage, &items, deps, extra)
         }
         Err(e) => format!("{{\"error\": \"search_text: {}\"}}", e),
@@ -1820,24 +3221,29 @@ pub async fn grep_body(
     path_glob: Option<String>,
     context_lines: Option<usize>,
 ) -> String {
-    bail_if_not_ready!(entry);
-    let storage = acquire_storage!(entry);
+    bail_if_text_not_ready!(entry);
+    let storage = acquire_storage!(entry, path_glob.as_deref());
     // Если есть либо path_glob, либо context_lines — идём через grep_body_with_options
     // (он отдаёт флаг обрезки). Иначе старый grep_body для обратной совместимости с
     // CHANGELOG / тестами; там байтового потолка нет, поэтому truncated выводим из
     // того, что выборка упёрлась в limit.
     let ctx = context_lines.unwrap_or(0);
     let want = limit.unwrap_or(30);
+    // Проверяем отбор до чтения тел. Для пустого отбора LIMIT 0 оставляет
+    // обычную валидацию pattern/regex и избавляет от прохода по телам.
+    let no_files_selected =
+        grep_body_selects_no_files(&storage, path_glob.as_deref(), language.as_deref());
+    let scan_limit = if no_files_selected { 0 } else { want };
     let result = if path_glob.is_some() || ctx > 0 {
-        storage.grep_body_with_options(
-            pattern.as_deref(),
-            regex.as_deref(),
-            language.as_deref(),
-            path_glob.as_deref(),
-            want,
-            ctx,
-            GREP_TOTAL_BYTES_CAP,
-        )
+        storage.grep_body_with_options(crate::storage::GrepBodyOptions {
+            pattern: pattern.as_deref(),
+            regex_pattern: regex.as_deref(),
+            language: language.as_deref(),
+            path_glob: path_glob.as_deref(),
+            limit: scan_limit,
+            context_lines: ctx,
+            max_total_bytes: GREP_TOTAL_BYTES_CAP,
+        })
     } else {
         storage
             .grep_body(
@@ -1848,7 +3254,7 @@ pub async fn grep_body(
                 // совпадений действительно больше и обрезка честная. Раньше признак
                 // выводился из `len >= want` и срабатывал ложно, когда находок
                 // оказалось ровно столько, сколько запросили.
-                want.saturating_add(1),
+                scan_limit.saturating_add(usize::from(!no_files_selected)),
             )
             .map(|mut r| {
                 let truncated = r.len() > want;
@@ -1863,12 +3269,18 @@ pub async fn grep_body(
             // Компактная выдача: значение files[path] — массив локаторных строк
             // "<name> (<kind>) L<start>-<end>: <строки>(+N)" (см. compact_body_matches).
             let files = compact_body_matches(&matches);
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "files": files,
                 "shown": shown,
                 "limit": want,
                 "truncated": truncated,
             });
+            annotate_derived_files(
+                &mut payload,
+                &storage,
+                crate::storage::search_support::IndexedCategory::Code,
+                matches.iter().map(|m| m.file_path.clone()),
+            );
             let declarative = (1..=DECLARATIVE_HINT_MAX_HITS)
                 .contains(&shown)
                 .then(|| {
@@ -1877,28 +3289,66 @@ pub async fn grep_body(
                 })
                 .flatten();
             let hint = if shown == 0 {
-                Some(grep_body_empty_hint(entry.language.as_deref()))
+                Some(grep_body_no_matches_hint(
+                    &storage,
+                    entry.language.as_deref(),
+                    no_files_selected,
+                ))
             } else {
-                declarative.as_deref()
+                declarative
             };
-            wrap_with_meta_hint(&storage, &payload, deps, hint)
+            wrap_with_meta_hint(&storage, &payload, deps, hint.as_deref())
         }
         Err(e) => format!("{{\"error\": \"grep_body: {}\"}}", e),
     }
 }
 
+fn grep_body_selects_no_files(
+    storage: &crate::storage::Storage,
+    path_glob: Option<&str>,
+    language: Option<&str>,
+) -> bool {
+    (path_glob.is_some() || language.is_some())
+        && matches!(storage.has_files_matching(path_glob, language), Ok(false))
+}
+
+fn grep_body_no_matches_hint(
+    storage: &crate::storage::Storage,
+    repo_language: Option<&str>,
+    no_files_selected: bool,
+) -> String {
+    if index_empty(storage) == Some(true) {
+        return HINT_EMPTY_INDEX.to_owned();
+    }
+    let mut hint = grep_body_empty_hint(repo_language).to_owned();
+    if no_files_selected {
+        hint = format!("{} {hint}", filter_hint("в индексе"));
+    }
+    hint
+}
+
 // ── Phase 1 tool-handlers ───────────────────────────────────────────────────
 
 pub async fn stat_file(entry: &RepoEntry, path: String) -> String {
-    bail_if_not_ready!(entry);
+    bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
+    stat_file_with(&storage, &path)
+}
+
+fn stat_file_with(storage: &crate::storage::Storage, path: &str) -> String {
     // stat_file намеренно НЕ заворачиваем в `_meta` — он non-cacheable по
     // policy (всегда быстрая прямая выборка, к тому же быстро меняется на
     // тонких операциях типа `oversize` после реиндексации). Прокси даже не
     // увидит этот ответ в кэше.
-    match storage.stat_file_meta(&path) {
-        Ok(r) => to_json(&r),
-        Err(e) => format!("{{\"error\": \"stat_file: {}\"}}", e),
+    match storage.stat_file_meta(path) {
+        Ok(mut r) => {
+            r.indexed_at = r.indexed_at.as_deref().map(indexed_at_utc);
+            if !r.exists && index_empty(storage) == Some(true) {
+                r.hint = Some(HINT_EMPTY_INDEX.to_owned());
+            }
+            to_json(&r)
+        }
+        Err(e) => serde_json::json!({"error": format!("stat_file: {e}")}).to_string(),
     }
 }
 
@@ -1909,9 +3359,59 @@ pub async fn list_files(
     language: Option<String>,
     limit: Option<usize>,
 ) -> String {
-    bail_if_not_ready!(entry);
+    bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
+    list_files_with(&storage, pattern, path_prefix, language, limit)
+}
+
+fn list_files_with(
+    storage: &crate::storage::Storage,
+    pattern: Option<String>,
+    path_prefix: Option<String>,
+    language: Option<String>,
+    limit: Option<usize>,
+) -> String {
     let want = limit.unwrap_or(LIST_FILES_DEFAULT_LIMIT);
+    if let Some(scope_limit) = crate::storage::search_support::search_limit() {
+        use crate::storage::search_support::{
+            record_usage, remaining_budget, SearchBudget, SearchStop,
+        };
+        let want = want.min(scope_limit);
+        return match storage.list_files_filtered_budgeted(
+            pattern.as_deref(),
+            path_prefix.as_deref(),
+            language.as_deref(),
+            want,
+            remaining_budget(SearchBudget::multi_repo()),
+        ) {
+            Ok(result) => {
+                record_usage(&result.usage);
+                let deps = result.usage.dependent_files.clone();
+                let reason = match result.usage.stopped {
+                    Some(SearchStop::Matches) => Some("limit"),
+                    Some(SearchStop::Cancelled) => Some("timeout"),
+                    Some(_) => Some("scan_budget"),
+                    None => None,
+                };
+                let mut extra = serde_json::json!({
+                    "complete": result.complete,
+                    "truncated": !result.complete,
+                    "shown": result.files.len(),
+                    "limit": want,
+                    "reason": reason,
+                    "search_usage": result.usage.to_json(),
+                });
+                if result.complete && result.files.is_empty() {
+                    extra["hint"] = serde_json::json!(list_files_empty_hint(storage));
+                }
+                let listed = compact_listed_files(&result.files);
+                let extra = collect_derived_annotations_any(storage, deps.clone())
+                    .merge_into_extra(Some(extra));
+                wrap_with_meta_extra(storage, &listed, deps, extra)
+            }
+            Err(e) => serde_json::json!({"error": format!("list_files: {e}")}).to_string(),
+        };
+    }
     match storage.list_files_filtered(
         pattern.as_deref(),
         path_prefix.as_deref(),
@@ -1920,6 +3420,14 @@ pub async fn list_files(
     ) {
         Ok(r) => {
             let deps: Vec<String> = r.iter().map(|lf| lf.path.clone()).collect();
+            crate::storage::search_support::record_usage(
+                &crate::storage::search_support::SearchUsage {
+                    files: r.len(),
+                    matches: r.len(),
+                    dependent_files: deps.clone(),
+                    ..Default::default()
+                },
+            );
             // Компактная выдача: каждый файл — строка "path | lang | N lines | size"
             // (mtime не дублируем — он в _meta.file_mtimes).
             let listed = compact_listed_files(&r);
@@ -1954,11 +3462,15 @@ pub async fn list_files(
                     })
                 })
             } else if r.is_empty() {
-                Some(serde_json::json!({ "hint": HINT_LIST_FILES_EMPTY }))
+                Some(serde_json::json!({ "hint": list_files_empty_hint(storage) }))
             } else {
                 None
             };
-            wrap_with_meta_extra(&storage, &listed, deps, extra)
+            // #35: пометки производных файлов по исходным путям (и code-, и
+            // text-файлы: list_files не делит их по категориям).
+            let extra =
+                collect_derived_annotations_any(storage, deps.clone()).merge_into_extra(extra);
+            wrap_with_meta_extra(storage, &listed, deps, extra)
         }
         Err(e) => format!("{{\"error\": \"list_files: {}\"}}", e),
     }
@@ -1970,24 +3482,68 @@ pub async fn read_file(
     line_start: Option<usize>,
     line_end: Option<usize>,
 ) -> String {
-    bail_if_not_ready!(entry);
+    bail_if_text_not_ready!(entry);
     let storage = acquire_storage!(entry);
+    let path = match storage.resolve_user_path(&path) {
+        Ok(Some(path)) => path,
+        Ok(None) => path,
+        Err(e) => return serde_json::json!({"error": format!("read_file: {e}")}).to_string(),
+    };
     match storage.read_file_text(
         &path,
-        line_start,
-        line_end,
-        READ_FILE_SOFT_CAP_LINES,
-        READ_FILE_SOFT_CAP_BYTES,
-        READ_FILE_HARD_CAP_BYTES,
-        // size_limit_bytes для hint в oversize-ответе. MCP-слой не знает per-repo
-        // лимит daemon'а — передаём None, hint будет короткий «файл превышает лимит».
-        // file_size в ответе всё равно показывается, оператор может сравнить.
-        None,
+        crate::storage::ReadFileOptions::new(
+            line_start,
+            line_end,
+            READ_FILE_SOFT_CAP_LINES,
+            READ_FILE_SOFT_CAP_BYTES,
+            READ_FILE_HARD_CAP_BYTES,
+            // MCP-слой не знает per-repo лимит daemon'а; hint будет коротким.
+            None,
+        ),
     ) {
-        Ok(Some(r)) => wrap_with_meta(&storage, &r, vec![path.clone()]),
-        Ok(None) => format!("{{\"error\": \"Файл '{}' не найден в индексе\"}}", path),
-        Err(e) => format!("{{\"error\": \"read_file: {}\"}}", e),
+        Ok(Some(mut r)) => {
+            r.indexed_at = indexed_at_utc(&r.indexed_at);
+            wrap_with_meta(&storage, &r, vec![path])
+        }
+        Ok(None) => {
+            serde_json::json!({"error": format!("Файл '{path}' не найден в индексе")}).to_string()
+        }
+        Err(e) => serde_json::json!({"error": format!("read_file: {e}")}).to_string(),
     }
+}
+
+/// Старые и новые записи SQLite используют UTC без суффикса зоны.
+fn indexed_at_utc(value: &str) -> String {
+    if let Some((date, time)) = value.split_once(' ') {
+        let timestamp = format!("{date}T{time}Z");
+        if timestamp.parse::<jiff::Timestamp>().is_ok() {
+            return timestamp;
+        }
+    }
+    value.to_owned()
+}
+
+fn grep_path_hint(
+    hint: &mut Option<String>,
+    glob: Option<&str>,
+    category: &str,
+    usage: &crate::storage::search_support::SearchUsage,
+) {
+    if glob.is_none() || usage.files != 0 || !usage.complete() {
+        return;
+    }
+    let message = filter_hint(&format!("категории {category}"));
+    *hint = Some(match hint.take() {
+        Some(hint) => format!("{message} {hint}"),
+        None => message,
+    });
+}
+
+fn filter_hint(scope: &str) -> String {
+    format!(
+        "Фильтры path_glob/language не отобрали файлов {scope}. \
+         Пути считаются от корня индекса. Проверьте их через list_files и используйте * или ** как wildcard; % обозначает буквальный знак."
+    )
 }
 
 pub async fn grep_text(
@@ -1998,8 +3554,8 @@ pub async fn grep_text(
     limit: Option<usize>,
     context_lines: Option<usize>,
 ) -> String {
-    bail_if_not_ready!(entry);
-    let storage = acquire_storage!(entry);
+    bail_if_text_not_ready!(entry);
+    let storage = acquire_storage!(entry, path_glob.as_deref());
     let want = limit.unwrap_or_else(|| {
         // Без path_glob и language full-scan может быть тяжёлым — занижаем default.
         if path_glob.is_none() && language.is_none() {
@@ -2008,16 +3564,17 @@ pub async fn grep_text(
             100
         }
     });
-    match storage.grep_text_filtered(
+    match storage.grep_text_filtered_budgeted(
         &regex,
         path_glob.as_deref(),
         language.as_deref(),
         want,
         context_lines.unwrap_or(0),
-        GREP_TOTAL_BYTES_CAP,
+        crate::storage::search_support::search_response_bytes(GREP_TOTAL_BYTES_CAP),
+        crate::storage::search_support::SearchBudget::UNLIMITED,
     ) {
-        Ok((matches, truncated, unreadable)) => {
-            let deps: Vec<String> = matches.iter().map(|m| m.path.clone()).collect();
+        Ok((matches, truncated, unreadable, usage)) => {
+            let mut deps = usage.dependent_files.clone();
             let shown = matches.len();
             // Компактная выдача: значение files[path] — плоский массив строк
             // "N: content" (см. compact_text_matches). Путь — один раз как ключ.
@@ -2027,12 +3584,57 @@ pub async fn grep_text(
                 "shown": shown,
                 "limit": want,
                 "truncated": truncated,
+                "complete": usage.complete() && !truncated,
+                "search_usage": usage.to_json(),
             });
             annotate_unreadable(&mut payload, unreadable);
-            let hint = if shown == 0 { Some(HINT_GREP_TEXT_EMPTY) } else { None };
-            wrap_with_meta_hint(&storage, &payload, deps, hint)
+            annotate_derived_files(
+                &mut payload,
+                &storage,
+                crate::storage::search_support::IndexedCategory::Text,
+                matches.iter().map(|m| m.path.clone()),
+            );
+            let mut hint = if shown == 0 {
+                Some(HINT_GREP_TEXT_EMPTY.to_string())
+            } else {
+                None
+            };
+            let mut other = None;
+            let empty = shown == 0 && usage.files == 0 && index_empty(&storage) == Some(true);
+            if empty {
+                hint = Some(HINT_EMPTY_INDEX.to_owned());
+            } else if shown == 0 {
+                // #31: ноль в text-категории не значит ноль в индексе — один
+                // ограниченный проход по code-файлам тем же шаблоном.
+                if let Some(probe) = probe_other_category(
+                    &storage,
+                    crate::storage::search_support::IndexedCategory::Text,
+                    &regex,
+                    path_glob.as_deref(),
+                    language.as_deref(),
+                    &mut deps,
+                ) {
+                    hint = Some(match hint.take() {
+                        Some(h) => format!("{} {}", h, other_category_hint(&probe)),
+                        None => other_category_hint(&probe),
+                    });
+                    other = Some(probe);
+                }
+            }
+            if !empty {
+                grep_path_hint(&mut hint, path_glob.as_deref(), "text", &usage);
+            }
+            let mut extra = serde_json::Map::new();
+            if let Some(h) = hint {
+                extra.insert("hint".to_string(), serde_json::json!(h));
+            }
+            if let Some(p) = other {
+                extra.insert("other_category".to_string(), p);
+            }
+            let extra = (!extra.is_empty()).then_some(serde_json::Value::Object(extra));
+            wrap_with_meta_extra(&storage, &payload, deps, extra)
         }
-        Err(e) => format!("{{\"error\": \"grep_text: {}\"}}", e),
+        Err(e) => serde_json::json!({"error": format!("grep_text: {e}")}).to_string(),
     }
 }
 
@@ -2086,7 +3688,10 @@ fn compact_body_matches(
             .collect::<Vec<_>>()
             .join(",");
         if let Some(total) = m.match_count {
-            mls.push_str(&format!(" (+{})", total.saturating_sub(m.match_lines.len())));
+            mls.push_str(&format!(
+                " (+{})",
+                total.saturating_sub(m.match_lines.len())
+            ));
         }
         let locator = format!(
             "{} ({}) L{}-{}: {}",
@@ -2095,7 +3700,10 @@ fn compact_body_matches(
         let arr = acc.entry(m.file_path.clone()).or_default();
         arr.push(serde_json::Value::String(locator));
         for c in &m.context {
-            arr.push(serde_json::Value::String(format!("{}: {}", c.line, c.content)));
+            arr.push(serde_json::Value::String(format!(
+                "{}: {}",
+                c.line, c.content
+            )));
         }
     }
     acc.into_iter()
@@ -2105,9 +3713,7 @@ fn compact_body_matches(
 
 /// list_files: каждый файл — строка "<path> | <lang> | <N> lines | <size>".
 /// mtime НЕ включаем — он уже в _meta.file_mtimes (дублировать = лишние токены).
-fn compact_listed_files(
-    files: &[crate::storage::models::ListedFile],
-) -> Vec<serde_json::Value> {
+fn compact_listed_files(files: &[crate::storage::models::ListedFile]) -> Vec<serde_json::Value> {
     files
         .iter()
         .map(|lf| {
@@ -2136,20 +3742,22 @@ pub async fn grep_code(
     language: Option<String>,
     limit: Option<usize>,
     context_lines: Option<usize>,
+    empty_hint: Option<String>,
 ) -> String {
-    bail_if_not_ready!(entry);
-    let storage = acquire_storage!(entry);
+    bail_if_text_not_ready!(entry);
+    let storage = acquire_storage!(entry, path_glob.as_deref());
     let want = limit.unwrap_or(GREP_CODE_DEFAULT_LIMIT);
-    match storage.grep_code_filtered(
+    match storage.grep_code_filtered_budgeted(
         &regex,
         path_glob.as_deref(),
         language.as_deref(),
         want,
         context_lines.unwrap_or(0),
-        GREP_TOTAL_BYTES_CAP,
+        crate::storage::search_support::search_response_bytes(GREP_TOTAL_BYTES_CAP),
+        crate::storage::search_support::SearchBudget::UNLIMITED,
     ) {
-        Ok((matches, truncated, unreadable)) => {
-            let deps: Vec<String> = matches.iter().map(|m| m.path.clone()).collect();
+        Ok((matches, truncated, unreadable, usage)) => {
+            let mut deps = usage.dependent_files.clone();
             let shown = matches.len();
             // Компактная выдача: значение files[path] — плоский массив строк
             // "N: content" (см. compact_text_matches). Путь — один раз как ключ.
@@ -2159,26 +3767,202 @@ pub async fn grep_code(
                 "shown": shown,
                 "limit": want,
                 "truncated": truncated,
+                "complete": usage.complete() && !truncated,
+                "search_usage": usage.to_json(),
             });
             annotate_unreadable(&mut payload, unreadable);
+            annotate_derived_files(
+                &mut payload,
+                &storage,
+                crate::storage::search_support::IndexedCategory::Code,
+                matches.iter().map(|m| m.path.clone()),
+            );
             let declarative = (1..=DECLARATIVE_HINT_MAX_HITS)
                 .contains(&shown)
                 .then(|| declarative_binding_hint(entry, &storage, &regex))
                 .flatten();
             let hint = if shown == 0 {
-                Some(grep_code_empty_hint(entry.language.as_deref()))
+                // Сколько файлов в области поиска реально пропущено по размеру:
+                // общая фраза «oversize пропускаются» уводила в сторону при
+                // честном нуле (issue #23). Число называем прямо.
+                let oversize = usage.oversize;
+                let base = empty_hint
+                    .as_deref()
+                    .unwrap_or_else(|| grep_code_empty_hint(entry.language.as_deref()));
+                Some(format!(
+                    "{} Пропущено по размеру (oversize, содержимого в индексе нет): {}.{}",
+                    base,
+                    oversize,
+                    if oversize == 0 {
+                        " Значит, дело не в размере файлов."
+                    } else {
+                        " Такие файлы читаются через get_function/grep_body."
+                    }
+                ))
             } else {
-                declarative.as_deref()
+                declarative
             };
-            wrap_with_meta_hint(&storage, &payload, deps, hint)
+            let mut hint = hint;
+            let mut other = None;
+            let empty = shown == 0 && usage.files == 0 && index_empty(&storage) == Some(true);
+            if empty {
+                hint = Some(HINT_EMPTY_INDEX.to_owned());
+            } else if shown == 0 {
+                // #31: ноль в code-категории не значит ноль в индексе — один
+                // ограниченный проход по text-файлам тем же шаблоном.
+                if let Some(probe) = probe_other_category(
+                    &storage,
+                    crate::storage::search_support::IndexedCategory::Code,
+                    &regex,
+                    path_glob.as_deref(),
+                    language.as_deref(),
+                    &mut deps,
+                ) {
+                    hint = Some(match hint.take() {
+                        Some(h) => format!("{} {}", h, other_category_hint(&probe)),
+                        None => other_category_hint(&probe),
+                    });
+                    other = Some(probe);
+                }
+            }
+            if !empty {
+                grep_path_hint(&mut hint, path_glob.as_deref(), "code", &usage);
+            }
+            let mut extra = serde_json::Map::new();
+            if let Some(h) = hint {
+                extra.insert("hint".to_string(), serde_json::json!(h));
+            }
+            if let Some(p) = other {
+                extra.insert("other_category".to_string(), p);
+            }
+            let extra = (!extra.is_empty()).then_some(serde_json::Value::Object(extra));
+            wrap_with_meta_extra(&storage, &payload, deps, extra)
         }
-        Err(e) => format!("{{\"error\": \"grep_code: {}\"}}", e),
+        Err(e) => serde_json::json!({"error": format!("grep_code: {e}")}).to_string(),
+    }
+}
+
+/// Дополнительный проход по ПРОТИВОПОЛОЖНОЙ категории (#31).
+///
+/// `grep_code` не видит text-файлы (`text_contents`), `grep_text` — code
+/// (`file_contents`), поэтому ноль в своей категории не означает нуля в
+/// индексе. Проход идёт через ТУ ЖЕ реализацию хранилища (не через повторный
+/// вызов MCP-инструмента) и ограничен [`SearchBudget::other_category`]:
+/// 256 файлов, 8 MiB сжатых и 8 MiB распакованных данных, 20 строк.
+///
+/// `None` — полный ноль в обеих категориях: поля `other_category` в ответе не
+/// появляется вовсе.
+fn probe_other_category(
+    storage: &crate::storage::Storage,
+    main: crate::storage::search_support::IndexedCategory,
+    regex: &str,
+    path_glob: Option<&str>,
+    language: Option<&str>,
+    deps: &mut Vec<String>,
+) -> Option<serde_json::Value> {
+    use crate::storage::search_support::{IndexedCategory, SearchBudget};
+    let (other, tool) = match main {
+        IndexedCategory::Code => (IndexedCategory::Text, "grep_text"),
+        IndexedCategory::Text => (IndexedCategory::Code, "grep_code"),
+    };
+    let budget = SearchBudget::other_category();
+    let run = match other {
+        IndexedCategory::Code => storage.grep_code_filtered_budgeted(
+            regex,
+            path_glob,
+            language,
+            budget.max_matches,
+            0,
+            budget.max_uncompressed_bytes,
+            budget,
+        ),
+        IndexedCategory::Text => storage.grep_text_filtered_budgeted(
+            regex,
+            path_glob,
+            language,
+            budget.max_matches,
+            0,
+            budget.max_uncompressed_bytes,
+            budget,
+        ),
+    };
+    // Невалидный regex уже отвергнут основным поиском — здесь молча выходим.
+    let (matches, truncated, unreadable, usage) = match run {
+        Ok(run) => run,
+        Err(error) => {
+            deps.extend(crate::storage::search_support::current_usage().dependent_files);
+            return Some(serde_json::json!({
+                "category": other.as_str(), "tool": tool, "matched": 0,
+                "complete": false, "stop_reason": "storage_error", "reason": error.to_string(),
+            }));
+        }
+    };
+    deps.extend(usage.dependent_files.iter().cloned());
+    let matched = matches.len();
+    // Полнота: обход дошёл до конца, обрезки по limit/байтам не было,
+    // непрочитанных файлов нет.
+    let complete = usage.complete() && !truncated && unreadable == 0;
+    if matched == 0 && complete {
+        return None;
+    }
+    Some(serde_json::json!({
+        "category": other.as_str(),
+        "tool": tool,
+        "matched": matched,
+        // При complete=false `matched` — только НИЖНЯЯ ГРАНИЦА.
+        "lower_bound_only": !complete,
+        "complete": complete,
+        "stop_reason": usage.reason(),
+        "truncated": truncated,
+        "files_unreadable": unreadable,
+        "files_oversize": usage.oversize,
+    }))
+}
+
+/// Понятная подсказка к дополнительному проходу (#31). Существующие подсказки
+/// инструмента она ДОПИСЫВАЕТ, а не заменяет.
+fn other_category_hint(probe: &serde_json::Value) -> String {
+    let tool = probe
+        .get("tool")
+        .and_then(|v| v.as_str())
+        .unwrap_or("grep_code");
+    let matched = probe.get("matched").and_then(|v| v.as_u64()).unwrap_or(0);
+    let complete = probe
+        .get("complete")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let reason = probe
+        .get("stop_reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("budget");
+    if matched == 0 {
+        format!(
+            "В противоположной категории тоже пусто, но проход по ней остановлен досрочно ({}) — эта \
+             область проверена НЕ ДО КОНЦА, и ноль здесь не означает отсутствия совпадений. Сузьте \
+             path_glob/language и повторите вызов с {}.",
+            reason, tool
+        )
+    } else if complete {
+        format!(
+            "В текущей категории совпадений нет, но в ДРУГОЙ категории их {} — тот же шаблон ищется \
+             инструментом {} (те же regex/path_glob/language). Подробности — в поле other_category.",
+            matched, tool
+        )
+    } else {
+        format!(
+            "В текущей категории совпадений нет; в ДРУГОЙ категории найдено не меньше {} (проход \
+             остановлен: {}), то есть это НИЖНЯЯ ГРАНИЦА. Повторите вызов с {}.",
+            matched, reason, tool
+        )
     }
 }
 
 /// Значение параметра `scope` грепов: по умолчанию — категория самого инструмента.
 /// Ошибка — JSON для клиента (неизвестное значение).
-pub(crate) fn grep_scope_from_param(scope: Option<&str>, default: &'static str) -> Result<&'static str, String> {
+pub(crate) fn grep_scope_from_param(
+    scope: Option<&str>,
+    default: &'static str,
+) -> Result<&'static str, String> {
     match scope.map(|s| s.trim().to_ascii_lowercase()) {
         None => Ok(default),
         Some(s) if s.is_empty() => Ok(default),
@@ -2209,18 +3993,39 @@ pub(crate) fn grep_all_in_storage(
     context_lines: usize,
     repo_language: Option<&str>,
 ) -> anyhow::Result<(serde_json::Value, Vec<String>, usize)> {
-    let (code_matches, code_truncated, code_unreadable) =
-        storage.grep_code_filtered(regex, path_glob, language, want, context_lines, GREP_TOTAL_BYTES_CAP)?;
+    let (code_matches, code_truncated, code_unreadable) = storage.grep_code_filtered(
+        regex,
+        path_glob,
+        language,
+        want,
+        context_lines,
+        GREP_TOTAL_BYTES_CAP,
+    )?;
     let remaining = want.saturating_sub(code_matches.len());
     // Лимит исчерпан кодом — текст не запрашиваем, но честно помечаем его обрезанным:
     // «пусто» и «не искали» для клиента должны различаться.
     let (text_matches, text_truncated, text_unreadable) = if remaining > 0 {
-        storage.grep_text_filtered(regex, path_glob, None, remaining, context_lines, GREP_TOTAL_BYTES_CAP)?
+        storage.grep_text_filtered(
+            regex,
+            path_glob,
+            None,
+            remaining,
+            context_lines,
+            GREP_TOTAL_BYTES_CAP,
+        )?
     } else {
         (Vec::new(), true, 0)
     };
-    let code_file_count = code_matches.iter().map(|m| m.path.as_str()).collect::<std::collections::BTreeSet<_>>().len();
-    let text_file_count = text_matches.iter().map(|m| m.path.as_str()).collect::<std::collections::BTreeSet<_>>().len();
+    let code_file_count = code_matches
+        .iter()
+        .map(|m| m.path.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    let text_file_count = text_matches
+        .iter()
+        .map(|m| m.path.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
     let mut all: Vec<crate::storage::models::GrepTextMatch> = code_matches;
     all.extend(text_matches);
     let deps: Vec<String> = all.iter().map(|m| m.path.clone()).collect();
@@ -2240,7 +4045,10 @@ pub(crate) fn grep_all_in_storage(
     // serve.toml язык записи не заполнен.
     if path_glob.is_none() && (repo_language == Some("bsl") || storage.has_language("xml_1c")) {
         if let Some(obj) = payload.as_object_mut() {
-            obj.insert("excluded".to_string(), serde_json::json!(NOTE_GREP_ALL_EXCLUDED_1C));
+            obj.insert(
+                "excluded".to_string(),
+                serde_json::json!(NOTE_GREP_ALL_EXCLUDED_1C),
+            );
         }
     }
     Ok((payload, deps, shown))
@@ -2269,7 +4077,11 @@ pub async fn grep_all(
         entry.language.as_deref(),
     ) {
         Ok((payload, deps, shown)) => {
-            let hint = if shown == 0 { Some(HINT_GREP_ALL_EMPTY) } else { None };
+            let hint = if shown == 0 {
+                Some(HINT_GREP_ALL_EMPTY)
+            } else {
+                None
+            };
             wrap_with_meta_hint(&storage, &payload, deps, hint)
         }
         Err(e) => format!("{{\"error\": \"grep scope=all: {}\"}}", e),
@@ -2297,7 +4109,10 @@ pub(crate) fn merge_grep_payloads(code_json: &str, text_json: &str) -> String {
         return text_json.to_string();
     }
     let files_of = |v: &serde_json::Value| -> serde_json::Map<String, serde_json::Value> {
-        v["result"]["files"].as_object().cloned().unwrap_or_default()
+        v["result"]["files"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default()
     };
     let code_files = files_of(&code);
     let text_files = files_of(&text);
@@ -2305,7 +4120,8 @@ pub(crate) fn merge_grep_payloads(code_json: &str, text_json: &str) -> String {
     for (k, v) in &text_files {
         files.entry(k.clone()).or_insert_with(|| v.clone());
     }
-    let shown = code["result"]["shown"].as_u64().unwrap_or(0) + text["result"]["shown"].as_u64().unwrap_or(0);
+    let shown = code["result"]["shown"].as_u64().unwrap_or(0)
+        + text["result"]["shown"].as_u64().unwrap_or(0);
     let code_tr = code["result"]["truncated"].as_bool().unwrap_or(false);
     let text_tr = text["result"]["truncated"].as_bool().unwrap_or(false);
     let unreadable = code["result"]["files_unreadable"].as_u64().unwrap_or(0)
@@ -2356,7 +4172,10 @@ fn annotate_unreadable(payload: &mut serde_json::Value, unreadable: usize) {
         return;
     }
     if let Some(obj) = payload.as_object_mut() {
-        obj.insert("files_unreadable".to_string(), serde_json::json!(unreadable));
+        obj.insert(
+            "files_unreadable".to_string(),
+            serde_json::json!(unreadable),
+        );
         obj.insert(
             "files_unreadable_hint".to_string(),
             serde_json::json!(format!(
@@ -2368,14 +4187,179 @@ fn annotate_unreadable(payload: &mut serde_json::Value, unreadable: usize) {
     }
 }
 
+/// Пометки производных файлов по ИСХОДНЫМ путям находок (#35).
+///
+/// Признак ставится по явной фразе в начальном блоке комментариев и только по
+/// индексированному содержимому (`file_contents`/`text_contents`): имя файла,
+/// одиночное слово `derived`, строковый литерал и глубокий комментарий
+/// признаком не являются. Непроверенная шапка даёт `derived_status: "unknown"`
+/// с причиной — ложного `derived: false` не бывает.
+///
+/// Бюджет проверки шапок (100 путей, 256 KiB текста) — на ОДИН ответ; в
+/// multi-repo он общий, поэтому `probe` можно передать снаружи.
+fn annotate_derived_files(
+    payload: &mut serde_json::Value,
+    storage: &crate::storage::Storage,
+    category: crate::storage::search_support::IndexedCategory,
+    paths: impl IntoIterator<Item = String>,
+) {
+    let ann = collect_derived_annotations(storage, category, paths);
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    ann.apply_to(obj);
+}
+
+/// Собранные пометки производных файлов — до размещения в ответе.
+struct DerivedAnnotations {
+    annotations: serde_json::Map<String, serde_json::Value>,
+    hint: Option<String>,
+    incomplete: Option<serde_json::Value>,
+}
+
+impl DerivedAnnotations {
+    fn from_probe(probe: &crate::storage::search_support::HeaderProbe) -> Self {
+        let annotations = probe.annotations();
+        let derived: Vec<String> = annotations
+            .iter()
+            .filter(|(_, v)| v.get("derived").and_then(|d| d.as_bool()) == Some(true))
+            .map(|(p, _)| p.clone())
+            .collect();
+        // Подсказка — только для ПОДТВЕРЖДЁННЫХ производных файлов: правки в
+        // них теряются при перегенерации.
+        let hint = (!derived.is_empty()).then(|| {
+            format!(
+                "Файлы помечены как ПРОИЗВОДНЫЕ (явная фраза в шапке — «не редактировать»/\
+                 DO NOT EDIT/auto-generated): {}. Правки в них будут потеряны при перегенерации.",
+                derived.join(", ")
+            )
+        });
+        // Неполнота проверки шапок обозначается ОТДЕЛЬНО от подтверждённой
+        // производности: иначе «шапку не прочитали» читалось бы как «файл свой».
+        let incomplete = probe.incomplete().then(|| probe.incomplete_summary());
+        Self {
+            annotations,
+            hint,
+            incomplete,
+        }
+    }
+
+    /// Разместить пометки в объекте ответа (payload).
+    fn apply_to(&self, obj: &mut serde_json::Map<String, serde_json::Value>) {
+        if !self.annotations.is_empty() {
+            obj.insert(
+                "file_annotations".to_string(),
+                serde_json::Value::Object(self.annotations.clone()),
+            );
+        }
+        if let Some(hint) = &self.hint {
+            obj.insert("file_annotations_hint".to_string(), serde_json::json!(hint));
+        }
+        if let Some(summary) = &self.incomplete {
+            obj.insert("file_annotations_incomplete".to_string(), summary.clone());
+        }
+    }
+
+    /// Дописать пометки в `extra` ответа, форма которого — массив, а не объект
+    /// (search_function/search_class/search_text/list_files).
+    fn merge_into_extra(self, extra: Option<serde_json::Value>) -> Option<serde_json::Value> {
+        let mut map = match extra {
+            Some(serde_json::Value::Object(m)) => m,
+            Some(other) => {
+                let mut m = serde_json::Map::new();
+                m.insert("extra".to_string(), other);
+                m
+            }
+            None => serde_json::Map::new(),
+        };
+        self.apply_to(&mut map);
+        (!map.is_empty()).then_some(serde_json::Value::Object(map))
+    }
+}
+
+/// Проверить шапки путей одной категории и собрать пометки (#35).
+fn collect_derived_annotations(
+    storage: &crate::storage::Storage,
+    category: crate::storage::search_support::IndexedCategory,
+    paths: impl IntoIterator<Item = String>,
+) -> DerivedAnnotations {
+    use crate::storage::search_support::HeaderProbe;
+    let mut probe = HeaderProbe::new();
+    for path in paths {
+        let _ = probe.probe(storage.conn(), category, &path);
+    }
+    DerivedAnnotations::from_probe(&probe)
+}
+
+/// То же для смешанного списка (list_files: и code-, и text-файлы).
+fn collect_derived_annotations_any(
+    storage: &crate::storage::Storage,
+    paths: impl IntoIterator<Item = String>,
+) -> DerivedAnnotations {
+    use crate::storage::search_support::HeaderProbe;
+    let mut probe = HeaderProbe::new();
+    for path in paths {
+        let _ = probe.probe_any(storage.conn(), &path);
+    }
+    DerivedAnnotations::from_probe(&probe)
+}
+
 /// Живость MCP + демон по каждому репо.
-pub async fn health(server: &CodeIndexServer) -> String {
+pub async fn health(server: &CodeIndexServer, brief: bool) -> String {
+    if brief {
+        let daemon = client::health().await.ok();
+        let repos = server.repos.load_full();
+        let mut counts = std::collections::BTreeMap::<String, usize>::new();
+        let mut empty_repos = 0;
+        for entry in repos.values() {
+            let status = match (&daemon, entry.root_path.as_deref()) {
+                (_, None) => "remote".into(),
+                (None, Some(_)) => "unknown".into(),
+                (Some(daemon), Some(root)) => {
+                    use crate::daemon_core::server::matching_tracked_path;
+                    let path =
+                        matching_tracked_path(&root.to_string_lossy(), &daemon.paths, |row| {
+                            &row.path
+                        });
+                    let status = path.map_or(PathStatus::NotStarted, |row| row.status);
+                    if status == PathStatus::Ready {
+                        let empty = repo_index_empty(entry.storage_pool()).await;
+                        empty_repos += usize::from(empty == Some(true));
+                    }
+                    serde_json::to_value(status)
+                        .ok()
+                        .and_then(|value| value.as_str().map(str::to_owned))
+                        .unwrap_or_else(|| "unknown".into())
+                }
+            };
+            *counts.entry(status).or_default() += 1;
+        }
+        return to_json(&serde_json::json!({
+            "mcp": {"status": "ok", "version": env!("CARGO_PKG_VERSION")},
+            "daemon": {"status": if daemon.is_some() { "online" } else { "offline" }},
+            "repos_summary": {"total": repos.len(), "by_status": counts, "empty": empty_repos},
+        }));
+    }
     let daemon_info = client::runtime_info();
+    let config_reload = server
+        .config_reload
+        .load_full()
+        .map(|result| serde_json::to_value(result.as_ref()).unwrap_or(serde_json::Value::Null));
+    let repo_entries: Vec<_> = server
+        .repos
+        .load()
+        .iter()
+        .map(|(alias, entry)| (alias.clone(), entry.clone()))
+        .collect();
+    let repo_aliases: Vec<_> = repo_entries
+        .iter()
+        .map(|(alias, _)| alias.clone())
+        .collect();
 
     // Сводка по репо: для local — статус пути у демона; для remote —
     // короткая запись без HTTP-ping (ping вне rc6).
     let mut repos = Vec::new();
-    for (alias, entry) in server.repos.iter() {
+    for (alias, entry) in repo_entries {
         if !entry.is_local {
             repos.push(serde_json::json!({
                 "repo": alias,
@@ -2389,11 +4373,21 @@ pub async fn health(server: &CodeIndexServer) -> String {
             Ok(s) => serde_json::to_value(s).unwrap_or(serde_json::Value::Null),
             Err(e) => serde_json::json!({ "error": e.to_string() }),
         };
-        repos.push(serde_json::json!({
+        // Состояние может не прочитаться (БД недоступна) — тогда поля
+        // опускаются: сводка живости важна целиком, и номер версии её не ломает.
+        let mut repo_obj = serde_json::json!({
             "repo": alias,
             "root_path": root.display().to_string(),
             "path_status": path_status,
-        }));
+        });
+        let state = repo_index_state(entry.storage_pool()).await;
+        if let Ok((status, empty)) = state {
+            repo_obj["data_version"] = data_version_block(status, Some(root));
+            if let Some(empty) = empty {
+                repo_obj["empty"] = serde_json::json!(empty);
+            }
+        }
+        repos.push(repo_obj);
     }
 
     let daemon_health = match daemon_info {
@@ -2408,10 +4402,12 @@ pub async fn health(server: &CodeIndexServer) -> String {
         "mcp": {
             "status": "ok",
             "version": env!("CARGO_PKG_VERSION"),
-            "repos": server.repo_aliases(),
+            "repos": repo_aliases,
         },
         "daemon": daemon_health,
         "repos": repos,
+        "config_reload": config_reload,
+        "aliases_note": super::REPO_ALIASES_NOTE,
     });
     to_json(&obj)
 }
@@ -2441,50 +4437,110 @@ mod tests {
     #[test]
     fn grep_all_merges_code_and_text_categories() {
         let storage = Storage::open_in_memory().unwrap();
-        let obj = storage.upsert_file(&file_record("Catalogs/КРБ_Тягачи.xml", "xml_1c")).unwrap();
-        storage.upsert_file_content(obj, "<MetaDataObject>\n<Name>КРБ_Тягачи</Name>\n</MetaDataObject>\n", 4096).unwrap();
-        let module = storage.upsert_file(&file_record("Documents/X/Ext/ObjectModule.bsl", "bsl")).unwrap();
-        storage.upsert_file_content(module, "Процедура А()\n\tТ = Справочники.КРБ_Тягачи;\nКонецПроцедуры\n", 4096).unwrap();
-        let cfg = storage.upsert_file(&file_record("Configuration.xml", "text")).unwrap();
-        storage.insert_text_file(&crate::storage::models::TextFileRecord {
-            id: None,
-            file_id: cfg,
-            content: "<ChildObjects>\n<Catalog>КРБ_Тягачи</Catalog>\n</ChildObjects>\n".to_string(),
-        }).unwrap();
-        let other = storage.upsert_file(&file_record("README.md", "text")).unwrap();
-        storage.insert_text_file(&crate::storage::models::TextFileRecord {
-            id: None,
-            file_id: other,
-            content: "Про тягачи ничего.\n".to_string(),
-        }).unwrap();
+        let obj = storage
+            .upsert_file(&file_record("Catalogs/КРБ_Тягачи.xml", "xml_1c"))
+            .unwrap();
+        storage
+            .upsert_file_content(
+                obj,
+                "<MetaDataObject>\n<Name>КРБ_Тягачи</Name>\n</MetaDataObject>\n",
+                4096,
+            )
+            .unwrap();
+        let module = storage
+            .upsert_file(&file_record("Documents/X/Ext/ObjectModule.bsl", "bsl"))
+            .unwrap();
+        storage
+            .upsert_file_content(
+                module,
+                "Процедура А()\n\tТ = Справочники.КРБ_Тягачи;\nКонецПроцедуры\n",
+                4096,
+            )
+            .unwrap();
+        let cfg = storage
+            .upsert_file(&file_record("Configuration.xml", "text"))
+            .unwrap();
+        storage
+            .insert_text_file(&crate::storage::models::TextFileRecord {
+                id: None,
+                file_id: cfg,
+                content: "<ChildObjects>\n<Catalog>КРБ_Тягачи</Catalog>\n</ChildObjects>\n"
+                    .to_string(),
+            })
+            .unwrap();
+        let other = storage
+            .upsert_file(&file_record("README.md", "text"))
+            .unwrap();
+        storage
+            .insert_text_file(&crate::storage::models::TextFileRecord {
+                id: None,
+                file_id: other,
+                content: "Про тягачи ничего.\n".to_string(),
+            })
+            .unwrap();
 
         let (payload, deps, shown) =
-            grep_all_in_storage(&storage, "(?i)КРБ_Тягачи", None, None, 30, 0, Some("bsl")).unwrap();
+            grep_all_in_storage(&storage, "(?i)КРБ_Тягачи", None, None, 30, 0, Some("bsl"))
+                .unwrap();
         assert_eq!(shown, 3, "по одному совпадению в трёх файлах");
         assert_eq!(payload["by_category"]["code"], serde_json::json!(2));
         assert_eq!(payload["by_category"]["text"], serde_json::json!(1));
         assert_eq!(payload["truncated"], serde_json::json!(false));
         assert_eq!(payload["scope"], serde_json::json!("all"));
         let files = payload["files"].as_object().unwrap();
-        assert!(files.contains_key("Catalogs/КРБ_Тягачи.xml"), "объектный XML найден как код");
-        assert!(files.contains_key("Configuration.xml"), "оглавление найдено как текст");
+        assert!(
+            files.contains_key("Catalogs/КРБ_Тягачи.xml"),
+            "объектный XML найден как код"
+        );
+        assert!(
+            files.contains_key("Configuration.xml"),
+            "оглавление найдено как текст"
+        );
         assert!(files.contains_key("Documents/X/Ext/ObjectModule.bsl"));
         assert_eq!(deps.len(), 3);
-        assert!(payload["excluded"].as_str().unwrap().contains("ConfigDumpInfo.xml"), "напоминание про исключённые файлы на BSL-репо без path_glob");
+        assert!(
+            payload["excluded"]
+                .as_str()
+                .unwrap()
+                .contains("ConfigDumpInfo.xml"),
+            "напоминание про исключённые файлы на BSL-репо без path_glob"
+        );
 
         // Сверка с раздельными вызовами: сумма категорий совпадает.
-        let (code, _, _) = storage.grep_code_filtered("(?i)КРБ_Тягачи", None, None, 30, 0, 1_000_000).unwrap();
-        let (text, _, _) = storage.grep_text_filtered("(?i)КРБ_Тягачи", None, None, 30, 0, 1_000_000).unwrap();
+        let (code, _, _) = storage
+            .grep_code_filtered("(?i)КРБ_Тягачи", None, None, 30, 0, 1_000_000)
+            .unwrap();
+        let (text, _, _) = storage
+            .grep_text_filtered("(?i)КРБ_Тягачи", None, None, 30, 0, 1_000_000)
+            .unwrap();
         assert_eq!(code.len() + text.len(), shown);
 
         // language сужает только код: text-совпадение остаётся.
-        let (p2, _, shown2) = grep_all_in_storage(&storage, "(?i)КРБ_Тягачи", None, Some("xml_1c"), 30, 0, Some("bsl")).unwrap();
+        let (p2, _, shown2) = grep_all_in_storage(
+            &storage,
+            "(?i)КРБ_Тягачи",
+            None,
+            Some("xml_1c"),
+            30,
+            0,
+            Some("bsl"),
+        )
+        .unwrap();
         assert_eq!(shown2, 2);
         assert_eq!(p2["by_category"]["code"], serde_json::json!(1));
         assert_eq!(p2["by_category"]["text"], serde_json::json!(1));
 
         // path_glob действует на обе категории; напоминания про исключённые файлы нет.
-        let (p3, _, shown3) = grep_all_in_storage(&storage, "(?i)КРБ_Тягачи", Some("**/*.xml"), None, 30, 0, Some("bsl")).unwrap();
+        let (p3, _, shown3) = grep_all_in_storage(
+            &storage,
+            "(?i)КРБ_Тягачи",
+            Some("**/*.xml"),
+            None,
+            30,
+            0,
+            Some("bsl"),
+        )
+        .unwrap();
         assert_eq!(shown3, 2);
         assert!(p3.get("excluded").is_none());
     }
@@ -2495,19 +4551,32 @@ mod tests {
     fn grep_all_shared_limit_marks_skipped_text_as_truncated() {
         let storage = Storage::open_in_memory().unwrap();
         let a = storage.upsert_file(&file_record("a.bsl", "bsl")).unwrap();
-        storage.upsert_file_content(a, "Имя\nИмя\nИмя\n", 4096).unwrap();
-        let cfg = storage.upsert_file(&file_record("Configuration.xml", "text")).unwrap();
-        storage.insert_text_file(&crate::storage::models::TextFileRecord {
-            id: None,
-            file_id: cfg,
-            content: "<Catalog>Имя</Catalog>\n".to_string(),
-        }).unwrap();
-        let (payload, _, shown) = grep_all_in_storage(&storage, "Имя", None, None, 2, 0, None).unwrap();
+        storage
+            .upsert_file_content(a, "Имя\nИмя\nИмя\n", 4096)
+            .unwrap();
+        let cfg = storage
+            .upsert_file(&file_record("Configuration.xml", "text"))
+            .unwrap();
+        storage
+            .insert_text_file(&crate::storage::models::TextFileRecord {
+                id: None,
+                file_id: cfg,
+                content: "<Catalog>Имя</Catalog>\n".to_string(),
+            })
+            .unwrap();
+        let (payload, _, shown) =
+            grep_all_in_storage(&storage, "Имя", None, None, 2, 0, None).unwrap();
         assert_eq!(shown, 2);
         assert_eq!(payload["truncated"], serde_json::json!(true));
-        assert_eq!(payload["truncated_by_category"]["text"], serde_json::json!(true));
+        assert_eq!(
+            payload["truncated_by_category"]["text"],
+            serde_json::json!(true)
+        );
         assert_eq!(payload["by_category"]["text"], serde_json::json!(0));
-        assert!(payload.get("excluded").is_none(), "не BSL-репо — напоминания нет");
+        assert!(
+            payload.get("excluded").is_none(),
+            "не BSL-репо — напоминания нет"
+        );
     }
 
     /// Слияние ответов удалённой ноды (старой сборки без scope): файлы объединяются,
@@ -2517,18 +4586,29 @@ mod tests {
         let code = serde_json::json!({
             "result": {"files": {"a.bsl": ["1: x"]}, "shown": 1, "limit": 30, "truncated": false},
             "_meta": {"dependent_files": ["a.bsl"], "file_mtimes": {"a.bsl": 1}}
-        }).to_string();
+        })
+        .to_string();
         let text = serde_json::json!({
             "result": {"files": {"Configuration.xml": ["5: x"]}, "shown": 1, "limit": 30, "truncated": true, "files_unreadable": 1},
             "_meta": {"dependent_files": ["Configuration.xml", "a.bsl"], "file_mtimes": {"Configuration.xml": 2}}
         }).to_string();
-        let merged: serde_json::Value = serde_json::from_str(&merge_grep_payloads(&code, &text)).unwrap();
+        let merged: serde_json::Value =
+            serde_json::from_str(&merge_grep_payloads(&code, &text)).unwrap();
         assert_eq!(merged["result"]["shown"], serde_json::json!(2));
         assert_eq!(merged["result"]["truncated"], serde_json::json!(true));
-        assert_eq!(merged["result"]["truncated_by_category"]["code"], serde_json::json!(false));
-        assert_eq!(merged["result"]["by_category"]["text"], serde_json::json!(1));
+        assert_eq!(
+            merged["result"]["truncated_by_category"]["code"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            merged["result"]["by_category"]["text"],
+            serde_json::json!(1)
+        );
         assert_eq!(merged["result"]["files_unreadable"], serde_json::json!(1));
-        assert_eq!(merged["_meta"]["dependent_files"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            merged["_meta"]["dependent_files"].as_array().unwrap().len(),
+            2
+        );
         assert!(merged.get("hint").is_none());
 
         // Ошибка одной стороны отдаётся как есть.
@@ -2537,7 +4617,8 @@ mod tests {
 
         // Пусто с обеих сторон — подсказка scope=all.
         let empty = serde_json::json!({"result": {"files": {}, "shown": 0, "limit": 30, "truncated": false}, "_meta": {"dependent_files": [], "file_mtimes": {}}}).to_string();
-        let m2: serde_json::Value = serde_json::from_str(&merge_grep_payloads(&empty, &empty)).unwrap();
+        let m2: serde_json::Value =
+            serde_json::from_str(&merge_grep_payloads(&empty, &empty)).unwrap();
         assert!(m2["hint"].as_str().unwrap().contains("scope"));
     }
 
@@ -2547,6 +4628,330 @@ mod tests {
         assert_eq!(grep_scope_from_param(Some(""), "text").unwrap(), "text");
         assert_eq!(grep_scope_from_param(Some(" ALL "), "code").unwrap(), "all");
         assert!(grep_scope_from_param(Some("everything"), "code").is_err());
+    }
+
+    fn list_files_fixture(
+        count: usize,
+        expire: bool,
+    ) -> (Storage, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let storage = Storage::open_in_memory().unwrap();
+        for i in 0..count {
+            storage
+                .upsert_file(&crate::storage::models::FileRecord {
+                    id: None,
+                    path: format!("/src/{i:05}.rs"),
+                    content_hash: format!("{i}"),
+                    language: "rust".into(),
+                    lines_total: 1,
+                    indexed_at: "2026-11-15".into(),
+                    mtime: None,
+                    file_size: Some(1),
+                })
+                .unwrap();
+        }
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = count.clone();
+        storage
+            .conn()
+            .create_scalar_function(
+                "unicode_nfc",
+                1,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                move |ctx| {
+                    if counter.fetch_add(1, Ordering::SeqCst) == 0 && expire {
+                        crate::storage::search_support::expire_search_deadline_for_test();
+                    }
+                    ctx.get::<String>(0)
+                },
+            )
+            .unwrap();
+        (storage, count)
+    }
+
+    fn listed_value(storage: &Storage, pattern: &str, limit: usize) -> serde_json::Value {
+        serde_json::from_str(&list_files_with(
+            storage,
+            Some(pattern.into()),
+            None,
+            None,
+            Some(limit),
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn bounded_list_files_never_counts_all_matches() {
+        use crate::storage::search_support::{search_scope, single_search_scope, SearchBudget};
+        use std::sync::atomic::Ordering;
+        let (storage, count) = list_files_fixture(4100, false);
+        let (bounded, usage) = search_scope(
+            SearchBudget::multi_repo(),
+            Duration::from_secs(30),
+            1,
+            async { listed_value(&storage, "*.rs", 1) },
+        )
+        .await;
+        assert_eq!(usage.files, 1);
+        assert_eq!(usage.matches, 1);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(bounded["complete"], false);
+        assert_eq!(bounded["truncated"], true);
+        assert_eq!(bounded["reason"], "limit");
+        assert!(bounded.get("total").is_none());
+        count.store(0, Ordering::SeqCst);
+        let single = single_search_scope(None, async { listed_value(&storage, "*.rs", 1) }).await;
+        assert_eq!(single["total"], 4100);
+        assert!(count.load(Ordering::SeqCst) > 4100);
+    }
+
+    #[tokio::test]
+    async fn bounded_list_files_shares_candidate_budget_between_repositories() {
+        use crate::storage::search_support::{search_scope, SearchBudget};
+        use std::sync::atomic::Ordering;
+        let (first, first_count) = list_files_fixture(3, false);
+        let (second, second_count) = list_files_fixture(10, false);
+        let budget = SearchBudget::new(5, usize::MAX, usize::MAX, usize::MAX);
+        let ((one, two, three), usage) = search_scope(budget, Duration::from_secs(30), 10, async {
+            (
+                listed_value(&first, "*.missing", 10),
+                listed_value(&second, "*00009.rs", 10),
+                listed_value(&second, "*.rs", 10),
+            )
+        })
+        .await;
+        assert_eq!(one["complete"], true);
+        assert_eq!(one["hint"], HINT_LIST_FILES_EMPTY);
+        assert_eq!(two["complete"], false);
+        assert_eq!(two["truncated"], true);
+        assert_eq!(two["reason"], "scan_budget");
+        assert!(two.get("hint").is_none());
+        assert_eq!(three["search_usage"]["files"], 0);
+        assert_eq!(usage.files, 5);
+        assert_eq!(first_count.load(Ordering::SeqCst), 3);
+        assert_eq!(second_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn bounded_list_files_small_result_and_deadlines() {
+        use crate::storage::search_support::{search_scope, SearchBudget};
+        use std::sync::atomic::Ordering;
+        let (storage, count) = list_files_fixture(2, false);
+        let (small, usage) = search_scope(
+            SearchBudget::multi_repo(),
+            Duration::from_secs(30),
+            10,
+            async { listed_value(&storage, "*.rs", 10) },
+        )
+        .await;
+        assert_eq!(small["complete"], true);
+        assert_eq!(small["truncated"], false);
+        assert_eq!(small["shown"], 2);
+        assert_eq!(usage.files, 2);
+        count.store(0, Ordering::SeqCst);
+        let (expired, usage) =
+            search_scope(SearchBudget::multi_repo(), Duration::ZERO, 10, async {
+                listed_value(&storage, "*.rs", 10)
+            })
+            .await;
+        assert_eq!(usage.files, 0);
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert_eq!(expired["reason"], "timeout");
+        assert!(expired.get("hint").is_none());
+        let (storage, count) = list_files_fixture(10, true);
+        let (during, usage) = search_scope(
+            SearchBudget::multi_repo(),
+            Duration::from_secs(30),
+            10,
+            async { listed_value(&storage, "*.rs", 10) },
+        )
+        .await;
+        assert_eq!(usage.files, 1);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(during["reason"], "timeout");
+        assert!(during.get("hint").is_none());
+    }
+
+    /// Ожидание пачки включается только для `ReindexingBatch` и только пока не
+    /// исчерпан предел: иначе serve задерживал бы ответ впустую.
+    #[test]
+    fn should_wait_for_batch_only_reindexing_batch_within_limit() {
+        let limit = Duration::from_millis(2000);
+        assert!(should_wait_for_batch(
+            &PathStatus::ReindexingBatch,
+            Duration::from_millis(0),
+            limit
+        ));
+        assert!(should_wait_for_batch(
+            &PathStatus::ReindexingBatch,
+            Duration::from_millis(1999),
+            limit
+        ));
+        // Предел исчерпан → прежний ответ «Применяется батч изменений».
+        assert!(!should_wait_for_batch(
+            &PathStatus::ReindexingBatch,
+            limit,
+            limit
+        ));
+        assert!(!should_wait_for_batch(
+            &PathStatus::ReindexingBatch,
+            Duration::from_millis(5000),
+            limit
+        ));
+    }
+
+    /// Первичная индексация идёт минутами — её не ждём; прочие статусы тоже
+    /// обрабатываются сразу, как раньше.
+    #[test]
+    fn should_wait_for_batch_skips_other_statuses() {
+        let limit = Duration::from_millis(2000);
+        let waited = Duration::from_millis(10);
+        for status in [
+            PathStatus::InitialIndexing,
+            PathStatus::Ready,
+            PathStatus::Error,
+            PathStatus::NotStarted,
+        ] {
+            assert!(
+                !should_wait_for_batch(&status, waited, limit),
+                "ожидание не для {status:?}"
+            );
+        }
+    }
+
+    /// `batch_wait_ms = 0` — ожидание выключено: один запрос статуса, как раньше.
+    #[test]
+    fn should_wait_for_batch_zero_limit_never_waits() {
+        assert!(!should_wait_for_batch(
+            &PathStatus::ReindexingBatch,
+            Duration::from_millis(0),
+            Duration::from_millis(0)
+        ));
+    }
+
+    #[test]
+    fn should_wait_for_batch_waits_for_extras() {
+        let limit = Duration::from_millis(2000);
+        assert!(should_wait_for_batch(
+            &PathStatus::ReindexingExtras,
+            Duration::from_millis(1999),
+            limit
+        ));
+        assert!(!should_wait_for_batch(
+            &PathStatus::ReindexingExtras,
+            limit,
+            limit
+        ));
+    }
+
+    #[test]
+    fn should_wait_for_text_skips_extras() {
+        let limit = Duration::from_millis(2000);
+        let waited = Duration::from_millis(10);
+        assert!(should_wait_for_text(
+            &PathStatus::ReindexingBatch,
+            waited,
+            limit
+        ));
+        assert!(!should_wait_for_text(
+            &PathStatus::ReindexingBatch,
+            limit,
+            limit
+        ));
+        for status in [
+            PathStatus::ReindexingExtras,
+            PathStatus::Ready,
+            PathStatus::InitialIndexing,
+            PathStatus::Error,
+            PathStatus::NotStarted,
+        ] {
+            assert!(!should_wait_for_text(&status, waited, limit), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn stage_admits_statuses() {
+        for stage in [ReadyStage::Text, ReadyStage::Full] {
+            assert!(stage_admits(&PathStatus::Ready, stage));
+            for status in [
+                PathStatus::ReindexingBatch,
+                PathStatus::InitialIndexing,
+                PathStatus::Error,
+                PathStatus::NotStarted,
+            ] {
+                assert!(!stage_admits(&status, stage), "{status:?} {stage:?}");
+            }
+        }
+        assert!(stage_admits(
+            &PathStatus::ReindexingExtras,
+            ReadyStage::Text
+        ));
+        assert!(!stage_admits(
+            &PathStatus::ReindexingExtras,
+            ReadyStage::Full
+        ));
+    }
+
+    #[test]
+    fn ready_stage_default_is_full() {
+        assert_eq!(ReadyStage::default(), ReadyStage::Full);
+        assert!(!stage_admits(
+            &PathStatus::ReindexingExtras,
+            ReadyStage::default()
+        ));
+    }
+
+    /// Прогрессивная готовность: пока флаг завершённости надстройки снят,
+    /// extension-tools получают структурированное «слой в работе», а не данные.
+    #[tokio::test]
+    async fn extras_building_response_закрывает_незавершённый_слой() {
+        let pending = Storage::open_in_memory().unwrap();
+        pending.set_extras_build_complete(false).unwrap();
+        let pool = StoragePool::single(pending);
+        let value = extras_building_response(&pool)
+            .await
+            .expect("незавершённый слой должен закрывать инструмент");
+        assert_eq!(value["status"], serde_json::json!("indexing"));
+        assert_eq!(value["layer"], serde_json::json!("extras"));
+
+        let ready = Storage::open_in_memory().unwrap();
+        ready.set_extras_build_complete(true).unwrap();
+        let pool = StoragePool::single(ready);
+        assert!(
+            extras_building_response(&pool).await.is_none(),
+            "завершённый слой инструменты не закрывает"
+        );
+    }
+
+    /// Готовая команда идёт человеку в терминал, поэтому расширенного префикса
+    /// Windows в ней быть не должно; обычный путь остаётся как есть.
+    #[test]
+    fn stale_index_command_убирает_расширенный_префикс() {
+        let с_префиксом = stale_index_command(std::path::Path::new(r"\\?\C:\Repo1C"));
+        assert!(
+            !с_префиксом.contains(r"\\?\"),
+            "префикс не убран: {с_префиксом}"
+        );
+        assert!(
+            с_префиксом.contains(r"C:\Repo1C"),
+            "путь потерян: {с_префиксом}"
+        );
+
+        let обычный = stale_index_command(std::path::Path::new(r"C:\Repo"));
+        assert!(
+            обычный.contains(r"C:\Repo"),
+            "обычный путь изменён: {обычный}"
+        );
+    }
+
+    /// Пустой ответ при заданном фильтре по пути обязан назвать ФИЛЬТР, а не
+    /// только имя: иначе подсказка отправляет искать ошибку в имени (issue #22).
+    #[test]
+    fn пустой_ответ_с_фильтром_по_пути_называет_фильтр() {
+        assert!(HINT_CALL_GRAPH_EMPTY_WITH_GLOB.contains("path_glob"));
+        assert_ne!(HINT_CALL_GRAPH_EMPTY_WITH_GLOB, HINT_CALL_GRAPH_EMPTY);
+        assert!(!HINT_CALL_GRAPH_EMPTY.contains("path_glob"));
     }
 
     /// M-6: пост-фильтр по образцу пути обязан находить файлы в КОРНЕ репо.
@@ -2563,13 +4968,19 @@ mod tests {
 
         // Образец с сегментом в середине: обе глубины.
         let m2 = build_path_matcher("crates/**/mod.rs").expect("образец должен компилироваться");
-        assert!(matches_with(&m2, "crates/mod.rs"), "без промежуточных каталогов");
+        assert!(
+            matches_with(&m2, "crates/mod.rs"),
+            "без промежуточных каталогов"
+        );
         assert!(matches_with(&m2, "crates/core/src/mod.rs"), "с каталогами");
 
         // Brace-альтернативы вместе с `**/` — и корень, и вложенность.
         let m3 = build_path_matcher("**/*.{md,toml}").expect("образец должен компилироваться");
         assert!(matches_with(&m3, "Cargo.toml"), "корневой toml");
-        assert!(matches_with(&m3, "crates/core/Cargo.toml"), "вложенный toml");
+        assert!(
+            matches_with(&m3, "crates/core/Cargo.toml"),
+            "вложенный toml"
+        );
     }
 
     /// M-8: пустая выдача поиска, где сужение по пути съело всю предвыборку,
@@ -2599,23 +5010,27 @@ mod tests {
     /// выглядел как полный.
     #[test]
     fn search_extra_marks_incomplete_nonempty_result() {
+        let storage = Storage::open_in_memory().unwrap();
         // Предвыборка упёрлась в потолок, после фильтра осталось 12 из многих —
         // признак обязан быть, несмотря на непустой результат.
-        let v = search_extra("база", true, 100, 100, 12).expect("признак неполноты");
+        let v = search_extra(&storage, "база", true, 100, 100, 12).expect("признак неполноты");
         assert_eq!(v["prefilter_exhausted"], serde_json::json!(true));
         assert_eq!(v["prefetched"], serde_json::json!(100));
         assert_eq!(v["shown"], serde_json::json!(12));
         let hint = v["hint"].as_str().unwrap();
-        assert!(hint.contains("НЕ весь результат"), "сказано, что выдача неполна");
+        assert!(
+            hint.contains("НЕ весь результат"),
+            "сказано, что выдача неполна"
+        );
 
         // Потолок не достигнут — выдача честно полная, признака нет.
-        assert!(search_extra("база", true, 7, 100, 7).is_none());
+        assert!(search_extra(&storage, "база", true, 7, 100, 7).is_none());
 
         // Без сужения по пути предвыборки нет вовсе — признака нет.
-        assert!(search_extra("база", false, 100, 100, 20).is_none());
+        assert!(search_extra(&storage, "база", false, 100, 100, 20).is_none());
 
         // Пустой результат по-прежнему идёт через empty_search_extra.
-        let empty = search_extra("база", true, 100, 100, 0).expect("подсказка на пусто");
+        let empty = search_extra(&storage, "база", true, 100, 100, 0).expect("подсказка на пусто");
         assert_eq!(empty["prefilter_exhausted"], serde_json::json!(true));
         assert!(empty["hint"].as_str().unwrap().starts_with("база"));
     }
@@ -2658,7 +5073,10 @@ mod tests {
         assert_eq!(nested["keep"], 7);
 
         let second = arr[1].as_object().unwrap();
-        assert!(!second.contains_key("indexed_at"));
+        // `indexed_at` НЕ срезается (issue #23): без него `read_file` и
+        // `stat_file` нечем сверить прочитанную копию с диском. Внутренние
+        // id/хэши по-прежнему срезаны.
+        assert_eq!(second["indexed_at"], "2026-06-22");
         assert_eq!(second["path"], "src/x.bsl");
         assert_eq!(second["lines_total"], 100);
     }
@@ -2683,18 +5101,37 @@ mod tests {
         assert_eq!(out["body_truncated"], serde_json::json!(true));
         assert_eq!(out["body_lines_total"], serde_json::json!(300));
         let b = out["body"].as_str().unwrap();
-        assert!(b.contains("строка_0") && b.contains("строка_299"), "голова+хвост");
+        assert!(
+            b.contains("строка_0") && b.contains("строка_299"),
+            "голова+хвост"
+        );
         assert!(!b.contains("строка_150"), "середина выкинута");
-        assert!(b.contains("ТЕЛО УСЕЧЕНО") && b.contains("read_file") && b.contains("base/X/Module.bsl"));
+        assert!(
+            b.contains("ТЕЛО УСЕЧЕНО")
+                && b.contains("read_file")
+                && b.contains("base/X/Module.bsl")
+        );
         assert!(b.len() < big.len(), "стаб реально короче тела");
         // 2) малое тело — без изменений
         let small = "малое тело\nвторая".to_string();
-        let out2 = cap_record_body(serde_json::json!({ "body": small.clone() }), &small, "p", 1, 2);
+        let out2 = cap_record_body(
+            serde_json::json!({ "body": small.clone() }),
+            &small,
+            "p",
+            1,
+            2,
+        );
         assert!(out2.get("body_truncated").is_none());
         assert_eq!(out2["body"], serde_json::json!(small));
         // 3) cap=0 → выключено (тело целиком)
         crate::mcp::cap::set_function_body_cap(Some(0));
-        let out3 = cap_record_body(serde_json::json!({ "body": big.clone() }), &big, "p", 1, 300);
+        let out3 = cap_record_body(
+            serde_json::json!({ "body": big.clone() }),
+            &big,
+            "p",
+            1,
+            300,
+        );
         assert!(out3.get("body_truncated").is_none());
         // вернуть дефолт, чтобы не влиять на другие тесты
         crate::mcp::cap::set_function_body_cap(None);
@@ -2716,11 +5153,17 @@ mod tests {
             grep_code_empty_hint(Some("bsl")),
             find_symbol_empty_hint(Some("bsl")),
         ] {
-            assert!(h.contains("search_terms"), "BSL grep/find hint должен звать search_terms");
+            assert!(
+                h.contains("search_terms"),
+                "BSL grep/find hint должен звать search_terms"
+            );
         }
         assert_eq!(grep_body_empty_hint(Some("rust")), HINT_GREP_BODY_EMPTY);
         assert_eq!(grep_code_empty_hint(None), HINT_GREP_CODE_EMPTY);
-        assert_eq!(find_symbol_empty_hint(Some("python")), HINT_FIND_SYMBOL_EMPTY);
+        assert_eq!(
+            find_symbol_empty_hint(Some("python")),
+            HINT_FIND_SYMBOL_EMPTY
+        );
         assert!(!HINT_GREP_BODY_EMPTY.contains("search_terms"));
     }
 
@@ -2738,6 +5181,7 @@ mod tests {
             max_size: 4,
             cache_kib: 4096,
             busy_timeout_ms: 1000,
+            ..PoolConfig::default()
         };
         let pool = StoragePool::open_file_readonly(&db_path, cfg).unwrap();
 
@@ -2776,13 +5220,31 @@ mod tests {
     #[test]
     fn compact_text_matches_no_context() {
         let matches = vec![
-            GrepTextMatch { path: "b.rs".into(), line: 10, content: "ten".into(), context: vec![] },
-            GrepTextMatch { path: "a.rs".into(), line: 5, content: "five".into(), context: vec![] },
-            GrepTextMatch { path: "a.rs".into(), line: 2, content: "two".into(), context: vec![] },
+            GrepTextMatch {
+                path: "b.rs".into(),
+                line: 10,
+                content: "ten".into(),
+                context: vec![],
+            },
+            GrepTextMatch {
+                path: "a.rs".into(),
+                line: 5,
+                content: "five".into(),
+                context: vec![],
+            },
+            GrepTextMatch {
+                path: "a.rs".into(),
+                line: 2,
+                content: "two".into(),
+                context: vec![],
+            },
         ];
         let files = compact_text_matches(&matches);
         let a = files.get("a.rs").unwrap().as_array().unwrap();
-        assert_eq!(a, &vec![serde_json::json!("2: two"), serde_json::json!("5: five")]);
+        assert_eq!(
+            a,
+            &vec![serde_json::json!("2: two"), serde_json::json!("5: five")]
+        );
         let b = files.get("b.rs").unwrap().as_array().unwrap();
         assert_eq!(b, &vec![serde_json::json!("10: ten")]);
         let keys: Vec<&str> = files.keys().map(|s| s.as_str()).collect();
@@ -2798,9 +5260,18 @@ mod tests {
             line: 3,
             content: "MATCH".into(),
             context: vec![
-                ContextLine { line: 2, content: "before".into() },
-                ContextLine { line: 3, content: "ctx-dup".into() },
-                ContextLine { line: 4, content: "after".into() },
+                ContextLine {
+                    line: 2,
+                    content: "before".into(),
+                },
+                ContextLine {
+                    line: 3,
+                    content: "ctx-dup".into(),
+                },
+                ContextLine {
+                    line: 4,
+                    content: "after".into(),
+                },
             ],
         }];
         let files = compact_text_matches(&matches);
@@ -2838,13 +5309,22 @@ mod tests {
                 line_end: 410,
                 match_lines: vec![405],
                 match_count: None,
-                context: vec![ContextLine { line: 405, content: "x = 1;".into() }],
+                context: vec![ContextLine {
+                    line: 405,
+                    content: "x = 1;".into(),
+                }],
             },
         ];
         let files = compact_body_matches(&matches);
         let arr = files.get("doc.bsl").unwrap().as_array().unwrap();
-        assert_eq!(arr[0], serde_json::json!("Провести (function) L120-340: 125,130,200 (+5)"));
-        assert_eq!(arr[1], serde_json::json!("Отменить (function) L400-410: 405"));
+        assert_eq!(
+            arr[0],
+            serde_json::json!("Провести (function) L120-340: 125,130,200 (+5)")
+        );
+        assert_eq!(
+            arr[1],
+            serde_json::json!("Отменить (function) L400-410: 405")
+        );
         assert_eq!(arr[2], serde_json::json!("405: x = 1;"));
     }
 
@@ -2852,11 +5332,26 @@ mod tests {
     #[test]
     fn compact_listed_files_format() {
         let files = vec![
-            ListedFile { path: "src/foo.rs".into(), language: "rust".into(), lines_total: 724, size: Some(28504), mtime: Some(123) },
-            ListedFile { path: "bar.md".into(), language: "markdown".into(), lines_total: 3, size: None, mtime: None },
+            ListedFile {
+                path: "src/foo.rs".into(),
+                language: "rust".into(),
+                lines_total: 724,
+                size: Some(28504),
+                mtime: Some(123),
+            },
+            ListedFile {
+                path: "bar.md".into(),
+                language: "markdown".into(),
+                lines_total: 3,
+                size: None,
+                mtime: None,
+            },
         ];
         let out = compact_listed_files(&files);
-        assert_eq!(out[0], serde_json::json!("src/foo.rs | rust | 724 lines | 28504"));
+        assert_eq!(
+            out[0],
+            serde_json::json!("src/foo.rs | rust | 724 lines | 28504")
+        );
         assert_eq!(out[1], serde_json::json!("bar.md | markdown | 3 lines | ?"));
     }
 
@@ -2869,7 +5364,10 @@ mod tests {
         assert!(HINT_CALL_GRAPH_EMPTY.contains("отсекаются по `path`"));
         let storage = Storage::open_in_memory().unwrap();
         let common = storage
-            .upsert_file(&file_record("CommonModules/ПродажиСервер/Ext/Module.bsl", "bsl"))
+            .upsert_file(&file_record(
+                "CommonModules/ПродажиСервер/Ext/Module.bsl",
+                "bsl",
+            ))
             .unwrap();
         storage
             .insert_functions(&[crate::storage::models::FunctionRecord {
@@ -2880,7 +5378,11 @@ mod tests {
                 ..Default::default()
             }])
             .unwrap();
-        let missing = call_graph_empty_hint(&storage, "ДругойМодуль.ЗаполнитьАдрес");
+        let missing = call_graph_empty_hint(
+            &storage,
+            "ДругойМодуль.ЗаполнитьАдрес",
+            HINT_CALL_GRAPH_EMPTY,
+        );
         assert!(missing.starts_with(HINT_CALL_GRAPH_EMPTY));
         assert!(
             missing.contains("Процедуры `ЗаполнитьАдрес` в модуле `ДругойМодуль` в индексе нет"),
@@ -2889,10 +5391,22 @@ mod tests {
         );
         assert!(missing.contains("find_symbol('ЗаполнитьАдрес')"));
         // Определение есть, имя голое — общая подсказка без добавки.
-        assert_eq!(call_graph_empty_hint(&storage, "ПродажиСервер.ЗаполнитьАдрес"), HINT_CALL_GRAPH_EMPTY);
-        assert_eq!(call_graph_empty_hint(&storage, "ЗаполнитьАдрес"), HINT_CALL_GRAPH_EMPTY);
-        assert!(qualified_missing_hint(&storage, "Справочники.Контрагенты.ПолучитьАдрес")
-            .is_some_and(|h| h.contains("в модуле `Справочники.Контрагенты`")));
+        assert_eq!(
+            call_graph_empty_hint(
+                &storage,
+                "ПродажиСервер.ЗаполнитьАдрес",
+                HINT_CALL_GRAPH_EMPTY
+            ),
+            HINT_CALL_GRAPH_EMPTY
+        );
+        assert_eq!(
+            call_graph_empty_hint(&storage, "ЗаполнитьАдрес", HINT_CALL_GRAPH_EMPTY),
+            HINT_CALL_GRAPH_EMPTY
+        );
+        assert!(
+            qualified_missing_hint(&storage, "Справочники.Контрагенты.ПолучитьАдрес")
+                .is_some_and(|h| h.contains("в модуле `Справочники.Контрагенты`"))
+        );
     }
 
     /// Дерево квалифицированного корня: рёбра первого уровня — дети корня,
@@ -2910,20 +5424,779 @@ mod tests {
         let down = build_call_tree_json(
             "ПродажиСервер.ЗаполнитьАдрес",
             true,
-            &[edge("ЗаполнитьАдрес", "СтрНайти", 1), edge("ЗаполнитьАдрес", "ПолучитьАдрес", 1),
-              edge("ПолучитьАдрес", "Сообщить", 2)],
+            &[
+                edge("ЗаполнитьАдрес", "СтрНайти", 1),
+                edge("ЗаполнитьАдрес", "ПолучитьАдрес", 1),
+                edge("ПолучитьАдрес", "Сообщить", 2),
+            ],
         );
         assert_eq!(down["name"], "ПродажиСервер.ЗаполнитьАдрес");
-        let kids: Vec<&str> =
-            down["children"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+        let kids: Vec<&str> = down["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
         assert_eq!(kids, vec!["ПолучитьАдрес", "СтрНайти"]);
         assert_eq!(down["children"][0]["children"][0]["name"], "Сообщить");
         let up = build_call_tree_json(
             "ПродажиСервер.ЗаполнитьАдрес",
             false,
-            &[edge("ЗаполнитьВсё", "ЗаполнитьАдрес", 1),
-              edge("ПриСозданииНаСервере", "ПродажиСервер.ЗаполнитьАдрес", 1)],
+            &[
+                edge("ЗаполнитьВсё", "ЗаполнитьАдрес", 1),
+                edge("ПриСозданииНаСервере", "ПродажиСервер.ЗаполнитьАдрес", 1),
+            ],
         );
         assert_eq!(up["children"].as_array().unwrap().len(), 2);
+    }
+
+    fn tree_edge(caller: &str, callee: &str, depth: i64) -> crate::storage::models::CallTreeEdge {
+        crate::storage::models::CallTreeEdge {
+            caller: caller.to_string(),
+            callee: callee.to_string(),
+            line: 1,
+            depth,
+            path: Some("base/CommonModules/ОбщийМодуль/Ext/Module.bsl".to_string()),
+        }
+    }
+
+    /// Дерево «вниз»: корень → 30 детей → у каждого 30 внуков (930 рёбер).
+    fn wide_tree() -> Vec<crate::storage::models::CallTreeEdge> {
+        let mut v = Vec::new();
+        for i in 0..30 {
+            v.push(tree_edge("Корень", &format!("Ребёнок{i}"), 1));
+        }
+        for i in 0..30 {
+            for j in 0..30 {
+                v.push(tree_edge(
+                    &format!("Ребёнок{i}"),
+                    &format!("Внук{i}_{j}"),
+                    2,
+                ));
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn call_tree_within_budget_unchanged() {
+        let edges = wide_tree();
+        let before = serde_json::to_string(&edges).unwrap();
+        let (kept, tree) = fit_call_tree_to_budget("Корень", true, edges, 10_000_000);
+        assert_eq!(
+            serde_json::to_string(&kept).unwrap(),
+            before,
+            "в бюджете рёбра и порядок не меняются"
+        );
+        assert_eq!(tree, Some(build_call_tree_json("Корень", true, &kept)));
+    }
+
+    #[test]
+    fn call_tree_zero_budget_disables_cut() {
+        let edges = wide_tree();
+        let n = edges.len();
+        let (kept, tree) = fit_call_tree_to_budget("Корень", true, edges, 0);
+        assert_eq!(kept.len(), n, "бюджет 0 — страж выключен");
+        assert!(tree.is_some(), "целый ответ отдаётся вместе с деревом");
+    }
+
+    #[test]
+    fn call_tree_cut_fits_and_keeps_near_levels() {
+        let edges = wide_tree();
+        let total = edges.len();
+        let budget = 20_000;
+        let (kept, tree) = fit_call_tree_to_budget("Корень", true, edges, budget);
+        assert!(
+            kept.len() < total,
+            "ответ сокращён: {} из {}",
+            kept.len(),
+            total
+        );
+        assert!(tree.is_none(), "сокращённый ответ отдаётся без дерева");
+        let size = serde_json::to_vec(&kept).unwrap().len();
+        assert!(
+            size <= budget - CALL_TREE_OVERHEAD_BYTES,
+            "уложилось в бюджет: {size}"
+        );
+        let d1 = kept.iter().filter(|e| e.depth == 1).count();
+        assert!(
+            kept.iter().all(|e| e.depth == 1) || d1 == 30,
+            "ребро глубины 2 не остаётся без рёбер глубины 1"
+        );
+    }
+
+    #[test]
+    fn call_tree_cut_keeps_at_least_one_edge() {
+        let (kept, tree) = fit_call_tree_to_budget("Корень", true, wide_tree(), 100);
+        assert_eq!(kept.len(), 1, "пустой ответ читался бы как «рёбер нет»");
+        assert!(tree.is_none(), "сокращённый ответ отдаётся без дерева");
+    }
+
+    /// Сокращённый ответ без дерева вмещает больше рёбер, чем ответ с деревом
+    /// (ради этого дерево и убрано): сверяем с наибольшим префиксом, который
+    /// уложился бы вместе с деревом.
+    #[test]
+    fn call_tree_cut_without_tree_keeps_more_edges() {
+        let budget = 20_000usize;
+        let mut edges = wide_tree();
+        edges.sort_by_key(|e| e.depth);
+        let mut n_with_tree = 0usize;
+        for k in 1..=edges.len() {
+            let tree = build_call_tree_json("Корень", true, &edges[..k]);
+            let size =
+                serde_json::to_vec(&serde_json::json!({ "edges": &edges[..k], "tree": tree }))
+                    .unwrap()
+                    .len();
+            if size <= 18_000 {
+                n_with_tree = k;
+            }
+        }
+        let (kept, tree) = fit_call_tree_to_budget("Корень", true, edges, budget);
+        assert!(tree.is_none(), "сокращённый ответ отдаётся без дерева");
+        assert!(
+            kept.len() > n_with_tree,
+            "без дерева рёбер помещается больше: {} против {}",
+            kept.len(),
+            n_with_tree
+        );
+    }
+
+    /// Дерево опускается и тогда, когда все рёбра без него уложились целиком:
+    /// рёбра не режутся, но в ответе появляется пометка об опущенном дереве.
+    #[test]
+    fn call_tree_drops_tree_before_edges() {
+        let edges = wide_tree();
+        let edges_only = serde_json::to_vec(&edges).unwrap().len();
+        let with_tree = serde_json::to_vec(&serde_json::json!({
+            "edges": &edges,
+            "tree": build_call_tree_json("Корень", true, &edges),
+        }))
+        .unwrap()
+        .len();
+        let budget = CALL_TREE_OVERHEAD_BYTES + edges_only + (with_tree - edges_only) / 2;
+        assert!(with_tree > edges_only);
+        let (kept, tree) = fit_call_tree_to_budget("Корень", true, edges, budget);
+        assert_eq!(kept.len(), 930, "все рёбра без дерева уложились");
+        assert!(tree.is_none(), "дерево опущено по размеру ответа");
+    }
+
+    #[test]
+    fn call_tree_cut_hint_suggests_narrowing() {
+        let s = call_tree_cut_hint("ut", "Корень", false, 3, 10, 200);
+        assert!(s.contains("показано 10 из 200"), "{s}");
+        assert!(s.contains("max_depth"), "{s}");
+        assert!(s.contains("find_path"), "{s}");
+        assert!(s.contains("root = этот узел"), "{s}");
+        assert!(s.contains("get_callers"), "{s}");
+        assert!(!s.contains("max_response_bytes"), "{s}");
+        assert!(!s.contains("192000"), "{s}");
+        let s = call_tree_cut_hint("ut", "Корень", true, 1, 1, 5);
+        assert!(s.contains("get_callees"), "{s}");
+        assert!(!s.contains("get_call_tree("), "{s}");
+    }
+
+    #[test]
+    fn call_tree_budget_default_not_above_constant() {
+        assert!(call_tree_budget(None) <= CALL_TREE_DEFAULT_BUDGET_BYTES);
+        assert_eq!(call_tree_budget(None), call_tree_budget(Some(0)));
+        assert_eq!(
+            call_tree_budget(Some(10_000)),
+            crate::mcp::cap::resolve_request_budget(Some(10_000)).applied
+        );
+    }
+
+    // ── Расхождение версии данных ────────────────────────────────────────────
+
+    /// Подсказка появляется только при расхождении версий и несёт готовую команду
+    /// с корнем репо; без корня (удалённое репо) команда опускается.
+    #[test]
+    fn stale_note_только_при_расхождении_версий() {
+        let актуальная = crate::storage::DataVersionStatus {
+            built: 1,
+            current: 1,
+            stale: false,
+        };
+        assert!(
+            stale_index_note(актуальная, Some(std::path::Path::new("/srv/repo"))).is_none(),
+            "база текущей версии подсказки не получает"
+        );
+
+        let устаревшая = crate::storage::DataVersionStatus {
+            built: 0,
+            current: 1,
+            stale: true,
+        };
+        let root = std::path::Path::new("/srv/repo");
+        let note = stale_index_note(устаревшая, Some(root)).expect("расхождение — есть подсказка");
+        let command = note["command"].as_str().expect("команда пересбора");
+        assert!(
+            command.contains("/srv/repo"),
+            "корень репо в команде: {command}"
+        );
+        assert!(command.contains("--force"), "команда: {command}");
+        assert!(note["message"].as_str().is_some_and(|m| m.contains('0')));
+
+        let без_корня = stale_index_note(устаревшая, None).expect("подсказка есть");
+        assert!(без_корня.get("command").is_none(), "команда опущена");
+        assert!(без_корня.get("message").is_some(), "сообщение остаётся");
+    }
+
+    /// Подсказка клеится в объект `result` с `error` и не трогает ответы другой
+    /// формы; сама ошибка не подменяется.
+    #[test]
+    fn attach_stale_note_только_к_ошибке() {
+        let note = serde_json::json!({ "built": 0, "current": 1, "stale": true });
+        let error_response = serde_json::json!({
+            "result": { "error": "Объект 'X' не найден" },
+            "_meta": { "dependent_files": [] },
+        });
+        let out = attach_stale_note(error_response, note.clone());
+        assert_eq!(out["result"]["stale_index"]["stale"], true);
+        assert_eq!(
+            out["result"]["error"], "Объект 'X' не найден",
+            "исходная ошибка не подменяется"
+        );
+
+        let success = serde_json::json!({ "result": { "items": [] }, "_meta": {} });
+        let out = attach_stale_note(success, note.clone());
+        assert!(
+            out["result"].get("stale_index").is_none(),
+            "успешный ответ не трогаем"
+        );
+
+        let без_result = serde_json::json!({ "items": [] });
+        let out = attach_stale_note(без_result, note);
+        assert!(out.get("stale_index").is_none(), "иная форма — без правок");
+    }
+
+    /// `get_stats` по локальному репо показывает расхождение версий данных: база
+    /// без номера читается как собранная прежней версией. Демон для этого не
+    /// нужен — недоступный path-status гасится в `None`.
+    #[tokio::test]
+    async fn local_stats_показывает_устаревшую_версию_данных() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("index.db");
+        let storage = Storage::open_file(&db_path).unwrap();
+        let entry = crate::mcp::RepoEntry {
+            root_path: Some(tmp.path().to_path_buf()),
+            storage: Some(StoragePool::single(storage)),
+            ip: "127.0.0.1".to_string(),
+            port: crate::federation::client::DEFAULT_REMOTE_PORT,
+            is_local: true,
+            language: None,
+            processor: None,
+            unavailable: None,
+            git_config: Default::default(),
+        };
+
+        let value = local_stats("test", &entry).await;
+        let data_version = &value["data_version"];
+        assert_eq!(data_version["built"].as_u64(), Some(0), "номера в базе нет");
+        assert_eq!(
+            data_version["current"].as_u64(),
+            Some(u64::from(Storage::INDEX_DATA_VERSION))
+        );
+        assert_eq!(data_version["stale"], serde_json::json!(true));
+
+        // После записи номера расхождение исчезает.
+        let storage = Storage::open_file(&db_path).unwrap();
+        storage
+            .set_data_version(Storage::INDEX_DATA_VERSION)
+            .unwrap();
+        drop(storage);
+        let value = local_stats("test", &entry).await;
+        assert_eq!(value["data_version"]["stale"], serde_json::json!(false));
+        assert_eq!(value["db"]["total_files"], 0);
+        assert_eq!(value["empty"], true);
+    }
+
+    /// Отметка версии данных на ответе и признак пустого индекса для `health`
+    /// не ждут занятый пул: все соединения держат тяжёлые поиски.
+    #[tokio::test]
+    async fn service_checks_do_not_wait_for_busy_pool() {
+        use std::time::Duration;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("index.db");
+        Storage::open_file(&db_path).unwrap();
+        let cfg = crate::storage::PoolConfig {
+            max_size: 1,
+            cache_kib: 4096,
+            busy_timeout_ms: 1000,
+            ..crate::storage::PoolConfig::default()
+        };
+        let pool = StoragePool::open_file_readonly(&db_path, cfg).unwrap();
+        let held = pool.get().await.unwrap();
+
+        let value = serde_json::json!({"result": []});
+        let annotated = tokio::time::timeout(
+            Duration::from_secs(5),
+            annotate_stale_index(value, &pool, None),
+        )
+        .await
+        .expect("отметка версии данных ждала занятый пул");
+        // Свежая база без номера версии - устаревшая: отметка поставлена.
+        assert_eq!(annotated["data_version_stale"], serde_json::json!(true));
+        let empty = tokio::time::timeout(Duration::from_secs(5), repo_index_empty(&pool))
+            .await
+            .expect("признак пустого индекса ждал занятый пул");
+        assert_eq!(empty, Some(true));
+        let (_, empty) = tokio::time::timeout(Duration::from_secs(5), repo_index_state(&pool))
+            .await
+            .expect("состояние индекса для health ждало занятый пул")
+            .unwrap();
+        assert_eq!(empty, Some(true));
+        let building =
+            tokio::time::timeout(Duration::from_secs(5), extras_building_response(&pool))
+                .await
+                .expect("отметка слоя надстройки ждала занятый пул");
+        assert!(building.is_none());
+        drop(held);
+    }
+
+    /// С сужением по пути точные имена под путём находятся отдельным запросом и
+    /// стоят первыми, даже когда в предвыборку из всего индекса они не попали;
+    /// размер предвыборки для подсказок — прежний.
+    #[test]
+    fn search_by_path_finds_exact_names_beyond_prefetch() {
+        let storage = Storage::open_in_memory().unwrap();
+        let file = |path: &str| {
+            storage
+                .upsert_file(&crate::storage::models::FileRecord {
+                    id: None,
+                    path: path.to_string(),
+                    content_hash: path.to_string(),
+                    language: "bsl".to_string(),
+                    lines_total: 1,
+                    indexed_at: "2026-12-04".into(),
+                    mtime: None,
+                    file_size: Some(1),
+                })
+                .unwrap()
+        };
+        let function =
+            |file_id: i64, name: String, body: String| crate::storage::models::FunctionRecord {
+                id: None,
+                file_id,
+                path: None,
+                qualified_name: Some(format!("module.{name}")),
+                docstring: Some(format!("Вычисляет {name}")),
+                name,
+                line_start: 1,
+                line_end: 2,
+                args: Some("()".to_string()),
+                return_type: None,
+                body,
+                is_async: false,
+                node_hash: String::new(),
+                override_type: None,
+                override_target: None,
+            };
+        let mut functions = Vec::new();
+        for i in 0..150 {
+            let file_id = file(&format!("src/Соседи{i}.bsl"));
+            functions.push(function(
+                file_id,
+                format!("ОтключитьОбработчик{i}"),
+                format!(
+                    "Процедура ОтключитьОбработчик{i}()\n    Отключить();\n    Отключить();\nКонецПроцедуры"
+                ),
+            ));
+        }
+        // Тридцать определений — больше предвыборки (25 при limit = 5).
+        let modules: Vec<i64> = (0..30)
+            .map(|i| file(&format!("src/Модуль{i}.bsl")))
+            .collect();
+        for &file_id in &modules {
+            let body = "def Отключить(x, y):\n    return x + y".to_string();
+            functions.push(function(file_id, "Отключить".to_string(), body));
+        }
+        storage.insert_functions(&functions).unwrap();
+        let names = |rows: &[crate::storage::models::FunctionRecord]| {
+            rows.iter().map(|f| f.name.clone()).collect::<Vec<_>>()
+        };
+        // Образец `path_glob` и проверка пути по нему, как в `search_function`.
+        type PathFilter<'a> = (&'a str, fn(&str) -> bool);
+        let no_path: Option<PathFilter> = None;
+        let by_glob = |glob: &str| {
+            let matcher = build_path_matcher(glob).unwrap();
+            move |path: &str| matches_with(&matcher, path)
+        };
+
+        let (plain, prefetched) =
+            find_functions(&storage, "Отключить", 5, 5, None, no_path).unwrap();
+        assert_eq!(
+            (names(&plain), prefetched),
+            (vec!["Отключить".to_string(); 5], 5)
+        );
+
+        // Под путь подходят последнее определение и первый сосед предвыборки.
+        let by_rank = storage
+            .search_functions_by_rank("Отключить", 25, None)
+            .unwrap();
+        let target = *modules.last().unwrap();
+        assert!(by_rank.iter().all(|f| f.file_id != target));
+        let [target_path, neighbour] =
+            [target, by_rank[0].file_id].map(|id| lookup_path(&storage, id));
+        // Два полных пути — файлы под образцом перебираются по одному; образец без
+        // буквального начала — точные имена ищутся по столбцу имени.
+        let two_files = format!("{{{target_path},{neighbour}}}");
+        let any_dir = format!("{{**/{target_path},**/{neighbour}}}");
+        for glob in [two_files.as_str(), any_dir.as_str()] {
+            let in_path = Some((glob, by_glob(glob)));
+            let (found, prefetched) =
+                find_functions(&storage, "Отключить", 25, 5, None, in_path).unwrap();
+            assert_eq!(prefetched, 25, "{glob}");
+            assert_eq!(
+                names(&found),
+                ["Отключить".to_string(), by_rank[0].name.clone()],
+                "{glob}"
+            );
+            assert_eq!(found[0].file_id, target, "{glob}");
+        }
+        let in_path = || Some((two_files.as_str(), by_glob(&two_files)));
+        let (one, _) = find_functions(&storage, "отключить", 25, 1, None, in_path()).unwrap();
+        assert_eq!(names(&one), ["Отключить"]);
+        // Каталога нет: пусто, предвыборка та же.
+        let (none, prefetched) = find_functions(
+            &storage,
+            "Отключить",
+            25,
+            5,
+            None,
+            Some(("нет/**", by_glob("нет/**"))),
+        )
+        .unwrap();
+        assert_eq!((none.len(), prefetched), (0, 25));
+        // Фраза точного имени не даёт: только предвыборка под путём.
+        let (phrase, _) =
+            find_functions(&storage, "Отключить обработчик", 25, 5, None, in_path()).unwrap();
+        assert!(
+            phrase.iter().all(|f| f.name != "Отключить"),
+            "{:?}",
+            names(&phrase)
+        );
+        // Путь определения записан со знаком кельвина, маска — с обычной `K`:
+        // `matches_with` сравнивает в NFC, и отбор по началу пути файл не теряет.
+        let kiosk = file("src/\u{212A}iosk29.bsl");
+        let body = "def Отключить(x, y):\n    return x + y".to_string();
+        storage
+            .insert_functions(&[function(kiosk, "Отключить".to_string(), body)])
+            .unwrap();
+        // Как и прочие определения, в предвыборку оно не попадает.
+        assert!(storage
+            .search_functions_by_rank("Отключить", 25, None)
+            .unwrap()
+            .iter()
+            .all(|f| f.file_id != kiosk));
+        for glob in [
+            format!("{{src/Kiosk29.bsl,{neighbour}}}"),
+            format!("{{**/src/Kiosk29.bsl,**/{neighbour}}}"),
+        ] {
+            let (found, _) = find_functions(
+                &storage,
+                "Отключить",
+                25,
+                5,
+                None,
+                Some((&glob, by_glob(&glob))),
+            )
+            .unwrap();
+            assert_eq!(
+                names(&found),
+                ["Отключить".to_string(), by_rank[0].name.clone()],
+                "{glob}"
+            );
+            assert_eq!(found[0].file_id, kiosk, "{glob}");
+        }
+
+        // Классы: при равном bm25 сосед, записанный раньше, впереди.
+        let catalogs_file = file("src/Разделы/SectionCatalogs.xml");
+        let classes: Vec<_> = [
+            ("SectionCatalogs", catalogs_file),
+            ("Section", file("src/Разделы/Section.xml")),
+        ]
+        .into_iter()
+        .map(|(name, file_id)| crate::storage::models::ClassRecord {
+            id: None,
+            file_id,
+            path: None,
+            name: name.to_string(),
+            line_start: 1,
+            line_end: 2,
+            bases: None,
+            docstring: None,
+            body: String::new(),
+            node_hash: String::new(),
+        })
+        .collect();
+        storage.insert_classes(&classes).unwrap();
+        let class_names = |rows: Vec<crate::storage::models::ClassRecord>| {
+            rows.into_iter().map(|c| c.name).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            class_names(storage.search_classes_by_rank("section", 1, None).unwrap()),
+            ["SectionCatalogs"]
+        );
+        // Предвыборка из двух строк уже содержит `Section`: повтора нет.
+        let (by_path, prefetched) = find_classes(
+            &storage,
+            "section",
+            2,
+            3,
+            Some("bsl"),
+            Some(("**", by_glob("**"))),
+        )
+        .unwrap();
+        assert_eq!(
+            (class_names(by_path), prefetched),
+            (vec!["Section".to_string(), "SectionCatalogs".into()], 2)
+        );
+        // Под путь подходит только сосед: предвыборка в порядке bm25 его сохраняет.
+        let catalogs_path = lookup_path(&storage, catalogs_file);
+        let catalogs = Some((catalogs_path.as_str(), by_glob(&catalogs_path)));
+        let (only, _) = find_classes(&storage, "section", 1, 1, None, catalogs).unwrap();
+        assert_eq!(class_names(only), ["SectionCatalogs"]);
+        // Тот же каталог, имя `Section` в нём: находится перебором файлов каталога.
+        let (dir, _) = find_classes(
+            &storage,
+            "section",
+            1,
+            1,
+            None,
+            Some(("src/Разделы/*", by_glob("src/Разделы/*"))),
+        )
+        .unwrap();
+        assert_eq!(class_names(dir), ["Section"]);
+        let no_path: Option<PathFilter> = None;
+        let (plain, _) = find_classes(&storage, "section", 1, 1, None, no_path).unwrap();
+        assert_eq!(class_names(plain), ["Section"]);
+    }
+
+    /// Репозиторий 1С с одной переменной на файл: `(путь, язык файла, имя)`.
+    fn variables_repo(files: &[(&str, &str, &str)]) -> crate::mcp::RepoEntry {
+        let storage = Storage::open_in_memory().unwrap();
+        for (path, language, name) in files {
+            let file_id = storage
+                .upsert_file(&crate::storage::models::FileRecord {
+                    id: None,
+                    path: (*path).to_string(),
+                    content_hash: (*path).to_string(),
+                    language: (*language).to_string(),
+                    lines_total: 1,
+                    indexed_at: "2026-12-01".into(),
+                    mtime: None,
+                    file_size: Some(1),
+                })
+                .unwrap();
+            storage
+                .insert_variables(&[crate::storage::models::VariableRecord {
+                    id: None,
+                    file_id,
+                    name: (*name).to_string(),
+                    value: None,
+                    line: 1,
+                }])
+                .unwrap();
+        }
+        crate::mcp::RepoEntry {
+            root_path: None,
+            storage: Some(StoragePool::single(storage)),
+            ip: "127.0.0.1".to_string(),
+            port: crate::federation::client::DEFAULT_REMOTE_PORT,
+            is_local: true,
+            language: Some("bsl".to_string()),
+            processor: None,
+            unavailable: None,
+            git_config: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn search_hints_distinguish_empty_index_from_empty_results() {
+        let empty = variables_repo(&[]);
+        let empty = empty.storage_pool().get().await.unwrap();
+        let full = variables_repo(&[("src/Module.bsl", "bsl", "Control")]);
+        let full = full.storage_pool().get().await.unwrap();
+        let glob = "**/missing/**";
+        assert_eq!(listed_value(&empty, glob, 3)["hint"], HINT_EMPTY_INDEX);
+        assert_eq!(listed_value(&full, glob, 3)["hint"], HINT_LIST_FILES_EMPTY);
+        assert!(grep_body_selects_no_files(&empty, Some(glob), None));
+        assert_eq!(
+            grep_body_no_matches_hint(&empty, Some("bsl"), true),
+            HINT_EMPTY_INDEX
+        );
+
+        for (glob, language, selected) in [
+            (Some("**/missing/**"), None, false),
+            (None, Some("rust"), false),
+            (Some("**/*.bsl"), Some("bsl"), true),
+        ] {
+            let no_files_selected = grep_body_selects_no_files(&full, glob, language);
+            assert_eq!(no_files_selected, !selected);
+            let hint = grep_body_no_matches_hint(&full, Some("bsl"), no_files_selected);
+            assert_eq!(hint.starts_with("Фильтры path_glob/language"), !selected);
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_hints_distinguish_empty_index_from_empty_results() {
+        let empty = variables_repo(&[]);
+        let full = variables_repo(&[("src/Module.bsl", "bsl", "Control")]);
+        let missing = "Missing";
+        let path = "missing.bsl";
+        for (entry, is_empty) in [(&empty, true), (&full, false)] {
+            let storage = entry.storage_pool().get().await.unwrap();
+            for base_hint in [HINT_SEARCH_EMPTY, HINT_SEARCH_TEXT_EMPTY] {
+                let extra = search_extra(&storage, base_hint, false, 0, 20, 0).unwrap();
+                assert_eq!(extra["hint"] == HINT_EMPTY_INDEX, is_empty);
+            }
+            let replies = [
+                get_function_with(&storage, Path::new("."), missing.into(), None, true),
+                get_file_summary_with(&storage, path),
+                stat_file_with(&storage, path),
+                find_symbol_with(entry, storage, missing.into(), None, None),
+            ];
+            for result in replies {
+                let value: serde_json::Value = serde_json::from_str(&result).unwrap();
+                assert_eq!(value["hint"] == HINT_EMPTY_INDEX, is_empty, "{value}");
+            }
+        }
+    }
+
+    /// Пути файлов найденных переменных, по алфавиту.
+    async fn variable_paths(
+        entry: &crate::mcp::RepoEntry,
+        name: &str,
+        language: Option<&str>,
+        path_glob: Option<&str>,
+    ) -> Vec<String> {
+        record_paths(entry, "variables", name, language, path_glob).await
+    }
+
+    /// Пути файлов из записей раздела ответа (`variables`, `imports`), по алфавиту.
+    async fn record_paths(
+        entry: &crate::mcp::RepoEntry,
+        section: &str,
+        name: &str,
+        language: Option<&str>,
+        path_glob: Option<&str>,
+    ) -> Vec<String> {
+        let storage = entry.storage_pool().get().await.unwrap();
+        let answer: serde_json::Value = serde_json::from_str(&find_symbol_with(
+            entry,
+            storage,
+            name.to_string(),
+            language.map(String::from),
+            path_glob.map(String::from),
+        ))
+        .unwrap();
+        let mut paths: Vec<String> = answer["result"][section]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["path"].as_str().unwrap_or("<нет пути>").to_string())
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// Одноимённые переменные разных модулей различимы только по файлу: без
+    /// пути записи `{line, name, value}` совпадают, и отбор по `path_glob`
+    /// нечем проверить.
+    #[tokio::test]
+    async fn find_symbol_отдаёт_путь_файла_переменной() {
+        let entry = variables_repo(&[
+            ("CommonModules/А/Ext/Module.bsl", "bsl", "КэшЗначений"),
+            ("CommonModules/Б/Ext/Module.bsl", "bsl", "КэшЗначений"),
+        ]);
+        assert_eq!(
+            variable_paths(&entry, "КэшЗначений", None, None).await,
+            [
+                "CommonModules/А/Ext/Module.bsl",
+                "CommonModules/Б/Ext/Module.bsl"
+            ]
+        );
+        assert_eq!(
+            variable_paths(&entry, "КэшЗначений", None, Some("CommonModules/Б/**")).await,
+            ["CommonModules/Б/Ext/Module.bsl"]
+        );
+    }
+
+    /// Запись импорта получает путь файла так же, как запись переменной.
+    #[tokio::test]
+    async fn find_symbol_отдаёт_путь_файла_импорта() {
+        let entry = variables_repo(&[
+            ("tools/cache.py", "python", "cache"),
+            ("tools/store.py", "python", "store"),
+        ]);
+        {
+            let storage = entry.storage_pool().get().await.unwrap();
+            for path in ["tools/cache.py", "tools/store.py"] {
+                let file_id = storage
+                    .conn()
+                    .query_row("SELECT id FROM files WHERE path = ?1", [path], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                storage
+                    .insert_imports(&[crate::storage::models::ImportRecord {
+                        id: None,
+                        file_id,
+                        module: Some("collections".to_string()),
+                        name: Some("OrderedDict".to_string()),
+                        alias: None,
+                        line: 1,
+                        kind: "from".to_string(),
+                    }])
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            record_paths(&entry, "imports", "OrderedDict", None, None).await,
+            ["tools/cache.py", "tools/store.py"]
+        );
+        assert_eq!(
+            record_paths(&entry, "imports", "OrderedDict", None, Some("**/store.py")).await,
+            ["tools/store.py"]
+        );
+    }
+
+    /// Имена 1С не различают регистр, и подсказка пустого ответа это обещает:
+    /// переменная находится в другом написании в модуле и в метаданных выгрузки.
+    /// Файлы других языков сравниваются точно, а `language = "bsl"` оставляет
+    /// из запасного поиска только модули. Предел многорепозиторного поиска
+    /// действует и на найденное запасным поиском.
+    #[tokio::test]
+    async fn find_symbol_находит_переменную_1с_в_другом_регистре() {
+        use crate::storage::search_support::{search_scope, SearchBudget};
+        let entry = variables_repo(&[
+            ("Catalogs/В.xml", "xml_1c", "КЭШЗНАЧЕНИЙ"),
+            ("Catalogs/В/Ext/ObjectModule.bsl", "bsl", "кэшЗначений"),
+            ("CommonModules/А/Ext/Module.bsl", "bsl", "КэшЗначений"),
+            ("tools/cache.py", "python", "кэшзначений"),
+        ]);
+        assert_eq!(
+            variable_paths(&entry, "КэшЗначений", None, None).await,
+            [
+                "Catalogs/В.xml",
+                "Catalogs/В/Ext/ObjectModule.bsl",
+                "CommonModules/А/Ext/Module.bsl"
+            ]
+        );
+        assert_eq!(
+            variable_paths(&entry, "КэшЗначений", Some("bsl"), None).await,
+            [
+                "Catalogs/В/Ext/ObjectModule.bsl",
+                "CommonModules/А/Ext/Module.bsl"
+            ]
+        );
+        let (bounded, _) = search_scope(
+            SearchBudget::multi_repo(),
+            Duration::from_secs(30),
+            2,
+            variable_paths(&entry, "КЭШзначений", None, None),
+        )
+        .await;
+        assert_eq!(bounded.len(), 2, "предел поиска: {bounded:?}");
     }
 }

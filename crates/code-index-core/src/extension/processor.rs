@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use crate::parser::types::ParseResult;
 use crate::parser::LanguageParser;
+use crate::storage::models::CallRecord;
 use crate::storage::Storage;
 
 use super::tool::IndexTool;
@@ -150,7 +151,6 @@ pub trait LanguageProcessor: Send + Sync {
         Ok(())
     }
 
-
     /// Наполнены ли специфичные extras-таблицы процессора в текущей БД.
     /// Используется демоном на старте: если `full_reindex` по mtime не нашёл
     /// изменений (0 проиндексировано / 0 удалено) И extras уже на месте —
@@ -164,6 +164,11 @@ pub trait LanguageProcessor: Send + Sync {
     /// ВНИМАНИЕ: метод не отслеживает СХЕМУ extras. Если релиз добавил новую
     /// extras-таблицу, при неизменных данных она останется пустой — для таких
     /// релизов нужен разовый полный пересбор (`index --force` или ребилд БД).
+    /// Пересбор по-прежнему разовый и запускается вручную, но расхождение теперь
+    /// видно снаружи через номер версии данных
+    /// ([`crate::storage::Storage::data_version_status`]), и инструменты сообщают
+    /// о нём сами (поле `stale_index` в ответе-ошибке). Поведение `extras_present`
+    /// от этого не меняется.
     fn extras_present(&self, _storage: &Storage) -> bool {
         false
     }
@@ -189,6 +194,29 @@ pub trait LanguageProcessor: Send + Sync {
         _function_name: &str,
     ) -> Vec<serde_json::Value> {
         Vec::new()
+    }
+
+    /// Вызовы процедуры, записанные в коде с квалификатором, которых точный
+    /// поиск `get_callers` по голому имени не находит: разборщик хранит
+    /// вызываемое имя вместе с приёмником (`ОбщийМодуль.Метод`,
+    /// `Справочники.Объект.Метод`, `Переменная.Метод`). Возвращает строки
+    /// таблицы `calls`. Default — пусто: у универсальных языков приёмник в имя
+    /// не попадает.
+    fn qualified_callers(&self, _storage: &Storage, _function_name: &str) -> Vec<CallRecord> {
+        Vec::new()
+    }
+
+    /// Все вызовы процедуры `caller` файла `caller_path`, которым граф вызовов
+    /// языка проставил адрес: вызов как записан → `(путь файла определения, имя)`.
+    /// Одним запросом на процедуру: обход графа спрашивает это на каждом узле.
+    /// Default — пусто.
+    fn bound_callees(
+        &self,
+        _storage: &Storage,
+        _caller_path: &str,
+        _caller: &str,
+    ) -> std::collections::HashMap<String, (String, String)> {
+        std::collections::HashMap::new()
     }
 
     /// Сборщик extras для фазы ПАРАЛЛЕЛЬНОГО парсинга (только полный путь
@@ -289,7 +317,11 @@ impl StandardLanguageProcessor {
         parser: Box<dyn LanguageParser>,
         detects_fn: fn(&Path) -> bool,
     ) -> Self {
-        Self { name, parser, detects_fn }
+        Self {
+            name,
+            parser,
+            detects_fn,
+        }
     }
 
     pub fn python() -> Self {

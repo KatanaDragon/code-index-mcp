@@ -52,6 +52,8 @@ use quick_xml::Reader;
 use serde_json::{json, Value};
 use std::path::Path;
 
+use super::{general_ref_text, metadata_reference, BytesTextExt, PROPERTY_REF_MAIN_DCS};
+
 /// Страховочный предел на число конкретных типов в составном реквизите.
 /// Перечни в реальных конфигурациях короткие (2–20); если перечислено
 /// больше — это патология, схлопываем в один терминальный `*Multiple`-узел,
@@ -130,6 +132,11 @@ enum TextTarget {
     /// Значение свойства проведения документа (Posting / RegisterRecordsDeletion
     /// и т.п.); имя свойства лежит в `cur_posting_prop`.
     PostingProp,
+    /// Свойство шапки, значение которого — ССЫЛКА на другой объект метаданных
+    /// (`<MainDataCompositionSchema>` отчёта, см. [`PROPERTY_REF_MAIN_DCS`]).
+    /// Возникает только в парсере связей данных; структурный парсер такую цель
+    /// не ставит и вариант пропускает.
+    PropertyRef,
 }
 
 /// Распарсить содержимое XML объекта в список рёбер связей данных.
@@ -137,7 +144,9 @@ enum TextTarget {
 /// его проставляет вызывающий при вставке), но имя поля/ТЧ берётся из XML.
 pub fn parse_object_attributes_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
     let mut reader = Reader::from_str(content);
-    reader.config_mut().trim_text(true);
+    // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
+    // только после сборки.
+    reader.config_mut().trim_text(false);
 
     let mut out: Vec<DataLinkEdge> = Vec::new();
     let mut buf = Vec::new();
@@ -155,6 +164,7 @@ pub fn parse_object_attributes_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
     // Внутри <Owners> — список владельцев подчинённого справочника.
     let mut in_owners = false;
     let mut text_target = TextTarget::None;
+    let mut acc = String::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -174,7 +184,11 @@ pub fn parse_object_attributes_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                         } else {
                             "attr"
                         };
-                        field = Some(FieldAccum { name: None, kind, types: Vec::new() });
+                        field = Some(FieldAccum {
+                            name: None,
+                            kind,
+                            types: Vec::new(),
+                        });
                     }
                     "Name" => {
                         // Имя поля: внутри текущего field, ещё не взято.
@@ -203,6 +217,18 @@ pub fn parse_object_attributes_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                     "Item" if in_owners => {
                         text_target = TextTarget::OwnerRef;
                     }
+                    // Свойство шапки, значение которого — ССЫЛКА на другой объект
+                    // метаданных: <MainDataCompositionSchema> отчёта указывает его
+                    // основную схему компоновки данных
+                    // (`Report.X.Template.ОсновнаяСхемаКомпоновкиДанных`). Из кода
+                    // такой макет не берут — его открывает платформа по свойству,
+                    // — поэтому без ребра он выглядит неиспользуемым (C2).
+                    // Учёта глубины не требует: тег встречается в файле объекта
+                    // ровно один раз, в его собственных <Properties> (замер
+                    // выгрузки: 208 файлов Reports/*.xml, по одному вхождению).
+                    PROPERTY_REF_MAIN_DCS if field.is_none() => {
+                        text_target = TextTarget::PropertyRef;
+                    }
                     _ => {
                         // Различаем контейнер <Type> и элемент <v8:Type>.
                         // local_name у обоих == "Type" — смотрим сырое имя.
@@ -227,62 +253,85 @@ pub fn parse_object_attributes_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                     continue;
                 }
                 let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
-                let txt = txt.trim().to_string();
-                match text_target {
-                    TextTarget::FieldName => {
-                        if let Some(f) = field.as_mut() {
-                            if !txt.is_empty() {
-                                f.name = Some(txt);
-                            }
-                        }
-                    }
-                    TextTarget::TabularName => {
-                        if !txt.is_empty() {
-                            tabular = Some(txt);
-                            expecting_tabular_name = false;
-                        }
-                    }
-                    TextTarget::TypeValue => {
-                        if let Some(f) = field.as_mut() {
-                            if !txt.is_empty() {
-                                f.types.push(txt);
-                            }
-                        }
-                    }
-                    TextTarget::RegisterRef => {
-                        // Документ → регистр: ребро recorder. Цель уже
-                        // в каноническом виде (AccumulationRegister.X и т.п.).
-                        if !txt.is_empty() {
-                            out.push(DataLinkEdge {
-                                from_path: String::new(),
-                                to_object: txt,
-                                link_kind: "recorder",
-                                is_composite: false,
-                                is_universal: false,
-                            });
-                        }
-                    }
-                    TextTarget::OwnerRef => {
-                        // Подчинённый справочник → владелец: ребро owner.
-                        // Цель уже каноническая (Catalog.X / ExchangePlan.X).
-                        if !txt.is_empty() {
-                            out.push(DataLinkEdge {
-                                from_path: String::new(),
-                                to_object: txt,
-                                link_kind: "owner",
-                                is_composite: false,
-                                is_universal: false,
-                            });
-                        }
-                    }
-                    // Прочие цели (свойства шапки/проведения, синонимы,
-                    // FillChecking, корневой Type) в парсере связей данных не
-                    // возникают — их обрабатывает parse_object_structure_xml.
-                    _ => {}
+                acc.push_str(&txt);
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if text_target != TextTarget::None {
+                    acc.push_str(&general_ref_text(&r));
                 }
-                text_target = TextTarget::None;
             }
             Ok(Event::End(e)) => {
+                if text_target != TextTarget::None {
+                    let txt = std::mem::take(&mut acc).trim().to_string();
+                    match text_target {
+                        TextTarget::FieldName => {
+                            if let Some(f) = field.as_mut() {
+                                if !txt.is_empty() {
+                                    f.name = Some(txt);
+                                }
+                            }
+                        }
+                        TextTarget::TabularName => {
+                            if !txt.is_empty() {
+                                tabular = Some(txt);
+                                expecting_tabular_name = false;
+                            }
+                        }
+                        TextTarget::TypeValue => {
+                            if let Some(f) = field.as_mut() {
+                                if !txt.is_empty() {
+                                    f.types.push(txt);
+                                }
+                            }
+                        }
+                        TextTarget::RegisterRef => {
+                            // Документ → регистр: ребро recorder. Цель уже
+                            // в каноническом виде (AccumulationRegister.X и т.п.).
+                            if !txt.is_empty() {
+                                out.push(DataLinkEdge {
+                                    from_path: String::new(),
+                                    to_object: txt,
+                                    link_kind: "recorder",
+                                    is_composite: false,
+                                    is_universal: false,
+                                });
+                            }
+                        }
+                        TextTarget::OwnerRef
+                            // Подчинённый справочник → владелец: ребро owner.
+                            // Цель уже каноническая (Catalog.X / ExchangePlan.X).
+                            if !txt.is_empty() => {
+                                out.push(DataLinkEdge {
+                                    from_path: String::new(),
+                                    to_object: txt,
+                                    link_kind: "owner",
+                                    is_composite: false,
+                                    is_universal: false,
+                                });
+                            }
+                        // Свойство-ссылка шапки → ребро metadata_property. Цель —
+                        // каноническое имя объекта прямо из XML
+                        // (`Report.X.Template.Y`, `CommonTemplate.Y`); значение не
+                        // в форме ссылки (пусто, скаляр, идентификатор выгрузки
+                        // расширения) ребра не даёт.
+                        TextTarget::PropertyRef => {
+                            if let Some(target) = metadata_reference(&txt) {
+                                out.push(DataLinkEdge {
+                                    from_path: PROPERTY_REF_MAIN_DCS.to_string(),
+                                    to_object: target.to_string(),
+                                    link_kind: "metadata_property",
+                                    is_composite: false,
+                                    is_universal: false,
+                                });
+                            }
+                        }
+                        // Прочие цели (свойства шапки/проведения, синонимы,
+                        // FillChecking, корневой Type) в парсере связей данных не
+                        // возникают — их обрабатывает parse_object_structure_xml.
+                        _ => {}
+                    }
+                    text_target = TextTarget::None;
+                }
                 let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 let local = local_name(&raw);
                 match local.as_str() {
@@ -307,6 +356,10 @@ pub fn parse_object_attributes_xml(content: &str) -> Result<Vec<DataLinkEdge>> {
                         }
                     }
                 }
+            }
+            Ok(Event::Empty(_)) => {
+                text_target = TextTarget::None;
+                acc.clear();
             }
             Ok(Event::Eof) => break,
             Err(e) => {
@@ -343,7 +396,11 @@ fn emit_field_edges(f: &FieldAccum, tabular: Option<&str>, out: &mut Vec<DataLin
 /// классификация типов (`classify_type`), дедуп целей составного типа,
 /// страховочный cap на патологический перечень. Примитивы и платформенные
 /// типы рёбер не дают — пустой результат.
-pub fn edges_from_types(from_path: String, types: &[String], kind: &'static str) -> Vec<DataLinkEdge> {
+pub fn edges_from_types(
+    from_path: String,
+    types: &[String],
+    kind: &'static str,
+) -> Vec<DataLinkEdge> {
     // Классифицируем все типы поля; оставляем только ссылочные.
     let mut targets: Vec<(String, bool)> = types.iter().filter_map(|t| classify_type(t)).collect();
     if targets.is_empty() {
@@ -741,7 +798,17 @@ pub fn parse_object_structure_file(path: &Path) -> Result<Option<ObjectStructure
     }
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("Не удалось прочитать {}", path.display()))?;
-    let mut structure = parse_object_structure_xml(&content)?;
+    Ok(Some(parse_object_structure_content(path, &content)?))
+}
+
+/// Распарсить структуру объекта по УЖЕ прочитанному содержимому, дополнив
+/// предопределёнными элементами из соседнего `<Объект>/Ext/Predefined.xml`.
+///
+/// Отделено от [`parse_object_structure_file`], чтобы единый обход XML-слоя
+/// (`index_extras/harvest.rs`) читал каждый объектный XML один раз и получал
+/// структуру без повторного обращения к диску.
+pub fn parse_object_structure_content(path: &Path, content: &str) -> Result<ObjectStructure> {
+    let mut structure = parse_object_structure_xml(content)?;
 
     // C2: предопределённые элементы — в соседнем `<Объект>/Ext/Predefined.xml`
     // (Catalog/ChartOfAccounts/ChartOf*). path `<...>/Catalogs/Качество.xml`
@@ -753,20 +820,23 @@ pub fn parse_object_structure_file(path: &Path) -> Result<Option<ObjectStructure
         }
     }
 
-    Ok(Some(structure))
+    Ok(structure)
 }
 
 /// Распарсить `Predefined.xml` объекта в список имён предопределённых
 /// элементов — `<Item>/<Name>` (первое имя в каждом `<Item>`).
 pub fn parse_predefined_xml(content: &str) -> Vec<String> {
     let mut reader = Reader::from_str(content);
-    reader.config_mut().trim_text(true);
+    // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
+    // только после сборки.
+    reader.config_mut().trim_text(false);
     let mut out: Vec<String> = Vec::new();
     let mut buf = Vec::new();
     // Внутри <Item> и имя ещё не взято.
     let mut in_item = false;
     let mut want_name = false;
     let mut take_text = false;
+    let mut acc = String::new();
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
@@ -781,19 +851,31 @@ pub fn parse_predefined_xml(content: &str) -> Vec<String> {
             Ok(Event::Text(t)) => {
                 if take_text {
                     let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
-                    let txt = txt.trim().to_string();
+                    acc.push_str(&txt);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if take_text {
+                    acc.push_str(&general_ref_text(&r));
+                }
+            }
+            Ok(Event::End(e)) => {
+                if take_text {
+                    let txt = std::mem::take(&mut acc).trim().to_string();
                     if !txt.is_empty() {
                         out.push(txt);
                         want_name = false;
                     }
                     take_text = false;
                 }
-            }
-            Ok(Event::End(e)) => {
                 let local = local_name(&String::from_utf8_lossy(e.name().as_ref()));
                 if local == "Item" {
                     in_item = false;
                 }
+            }
+            Ok(Event::Empty(_)) => {
+                take_text = false;
+                acc.clear();
             }
             Ok(Event::Eof) => break,
             Err(_) => break,
@@ -810,9 +892,12 @@ pub fn parse_predefined_xml(content: &str) -> Vec<String> {
 /// не указан явно, и тогда платформа считает его табличным документом.
 pub fn parse_template_type(content: &str) -> Option<String> {
     let mut reader = Reader::from_str(content);
-    reader.config_mut().trim_text(true);
+    // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
+    // только после сборки.
+    reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
     let mut want_value = false;
+    let mut acc = String::new();
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
@@ -822,13 +907,22 @@ pub fn parse_template_type(content: &str) -> Option<String> {
                 }
             }
             Ok(Event::Text(t)) if want_value => {
-                let txt = t
-                    .unescape()
-                    .map(|s| s.into_owned())
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                return (!txt.is_empty()).then_some(txt);
+                let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                acc.push_str(&txt);
+            }
+            Ok(Event::GeneralRef(r)) if want_value => {
+                acc.push_str(&general_ref_text(&r));
+            }
+            Ok(Event::End(_)) if want_value => {
+                let txt = std::mem::take(&mut acc).trim().to_string();
+                want_value = false;
+                if !txt.is_empty() {
+                    return Some(txt);
+                }
+            }
+            Ok(Event::Empty(_)) => {
+                want_value = false;
+                acc.clear();
             }
             Ok(Event::Eof) | Err(_) => return None,
             _ => {}
@@ -848,7 +942,9 @@ pub fn parse_template_type(content: &str) -> Option<String> {
 /// непустой `<v8:content>`.
 pub fn parse_object_header_xml(content: &str) -> Option<(String, String, Option<String>)> {
     let mut reader = Reader::from_str(content);
-    reader.config_mut().trim_text(true);
+    // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
+    // только после сборки.
+    reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
 
     let mut depth = 0i32;
@@ -863,6 +959,7 @@ pub fn parse_object_header_xml(content: &str) -> Option<(String, String, Option<
     let mut want_lang = false;
     let mut want_content = false;
     let mut want_name = false;
+    let mut acc = String::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -888,12 +985,18 @@ pub fn parse_object_header_xml(content: &str) -> Option<(String, String, Option<
                 }
             }
             Ok(Event::Text(t)) => {
-                let txt = t
-                    .unescape()
-                    .map(|s| s.into_owned())
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
+                if want_name || want_lang || want_content {
+                    let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                    acc.push_str(&txt);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if want_name || want_lang || want_content {
+                    acc.push_str(&general_ref_text(&r));
+                }
+            }
+            Ok(Event::End(e)) => {
+                let txt = std::mem::take(&mut acc).trim().to_string();
                 if want_name {
                     if !txt.is_empty() {
                         name = Some(txt);
@@ -913,14 +1016,18 @@ pub fn parse_object_header_xml(content: &str) -> Option<(String, String, Option<
                     cur_lang = None;
                     want_content = false;
                 }
-            }
-            Ok(Event::End(e)) => {
                 depth -= 1;
                 let local = local_name(&String::from_utf8_lossy(e.name().as_ref()));
                 if local == "Synonym" && in_synonym {
                     in_synonym = false;
                     synonym_done = true;
                 }
+            }
+            Ok(Event::Empty(_)) => {
+                want_name = false;
+                want_lang = false;
+                want_content = false;
+                acc.clear();
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
@@ -945,9 +1052,12 @@ pub fn parse_object_header_xml(content: &str) -> Option<(String, String, Option<
 /// (иначе подхватился бы `ObjectBelonging` вложенного реквизита).
 pub fn parse_object_belonging(content: &str) -> Option<String> {
     let mut reader = Reader::from_str(content);
-    reader.config_mut().trim_text(true);
+    // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
+    // только после сборки.
+    reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
     let mut want = false;
+    let mut acc = String::new();
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
@@ -960,13 +1070,22 @@ pub fn parse_object_belonging(content: &str) -> Option<String> {
                 want = local == "ObjectBelonging";
             }
             Ok(Event::Text(t)) if want => {
-                let txt = t
-                    .unescape()
-                    .map(|s| s.into_owned())
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                return if txt.is_empty() { None } else { Some(txt) };
+                let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                acc.push_str(&txt);
+            }
+            Ok(Event::GeneralRef(r)) if want => {
+                acc.push_str(&general_ref_text(&r));
+            }
+            Ok(Event::End(_)) if want => {
+                let txt = std::mem::take(&mut acc).trim().to_string();
+                want = false;
+                if !txt.is_empty() {
+                    return Some(txt);
+                }
+            }
+            Ok(Event::Empty(_)) => {
+                want = false;
+                acc.clear();
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
@@ -978,7 +1097,9 @@ pub fn parse_object_belonging(content: &str) -> Option<String> {
 
 pub fn parse_object_structure_xml(content: &str) -> Result<ObjectStructure> {
     let mut reader = Reader::from_str(content);
-    reader.config_mut().trim_text(true);
+    // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
+    // только после сборки.
+    reader.config_mut().trim_text(false);
 
     let mut out = ObjectStructure::default();
     let mut buf = Vec::new();
@@ -1021,6 +1142,7 @@ pub fn parse_object_structure_xml(content: &str) -> Result<ObjectStructure> {
     // W11: внутри <Synonym> текущего поля; последний прочитанный <v8:lang>.
     let mut in_field_syn = false;
     let mut syn_lang: Option<String> = None;
+    let mut acc = String::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -1056,7 +1178,9 @@ pub fn parse_object_structure_xml(content: &str) -> Result<ObjectStructure> {
                     // WS-1: свойства проведения документа в корневом <Properties>.
                     // Ловим только вне реквизита (field.is_none()) — эти теги
                     // платформенно-уникальны и не встречаются внутри <Attribute>.
-                    "Posting" | "RealTimePosting" | "RegisterRecordsDeletion"
+                    "Posting"
+                    | "RealTimePosting"
+                    | "RegisterRecordsDeletion"
                     | "RegisterRecordsWritingOnPost" => {
                         if field.is_none() {
                             cur_posting_prop = Some(local.clone());
@@ -1088,10 +1212,18 @@ pub fn parse_object_structure_xml(content: &str) -> Result<ObjectStructure> {
                     }
                     // W8: скалярные свойства шапки из белого списка — вне
                     // реквизитов и стандартных атрибутов (там одноимённые теги).
-                    "InformationRegisterPeriodicity" | "WriteMode" | "RegisterType"
-                    | "NumberType" | "NumberLength" | "NumberPeriodicity"
-                    | "CheckUnique" | "Autonumbering" | "Hierarchical"
-                    | "CodeLength" | "DescriptionLength" | "Numerator" => {
+                    "InformationRegisterPeriodicity"
+                    | "WriteMode"
+                    | "RegisterType"
+                    | "NumberType"
+                    | "NumberLength"
+                    | "NumberPeriodicity"
+                    | "CheckUnique"
+                    | "Autonumbering"
+                    | "Hierarchical"
+                    | "CodeLength"
+                    | "DescriptionLength"
+                    | "Numerator" => {
                         if field.is_none() && !in_std_attrs {
                             cur_header_prop = Some(local.clone());
                             text_target = TextTarget::HeaderProp;
@@ -1109,7 +1241,10 @@ pub fn parse_object_structure_xml(content: &str) -> Result<ObjectStructure> {
                     }
                     // Регламентное задание: вызываемая процедура и параметры
                     // перезапуска. MethodName даёт связь «задание → код».
-                    "MethodName" | "Use" | "Predefined" | "RestartCountOnFailure"
+                    "MethodName"
+                    | "Use"
+                    | "Predefined"
+                    | "RestartCountOnFailure"
                     | "RestartIntervalOnFailure" => {
                         if field.is_none() && !in_std_attrs && depth == 4 {
                             cur_header_prop = Some(local.clone());
@@ -1154,94 +1289,102 @@ pub fn parse_object_structure_xml(content: &str) -> Result<ObjectStructure> {
                     continue;
                 }
                 let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
-                let txt = txt.trim().to_string();
-                match text_target {
-                    TextTarget::FieldName => {
-                        if let Some(f) = field.as_mut() {
-                            if !txt.is_empty() {
-                                f.name = Some(txt);
-                            }
-                        }
-                    }
-                    TextTarget::TabularName => {
-                        if !txt.is_empty() {
-                            out.tabular_sections.push(StructTabular {
-                                name: txt,
-                                attributes: Vec::new(),
-                            });
-                            cur_tab = Some(out.tabular_sections.len() - 1);
-                            expecting_tabular_name = false;
-                        }
-                    }
-                    TextTarget::TypeValue => {
-                        if let Some(f) = field.as_mut() {
-                            if !txt.is_empty() {
-                                f.types.push(txt);
-                            }
-                        }
-                    }
-                    TextTarget::PostingProp => {
-                        if let Some(prop) = cur_posting_prop.take() {
-                            if !txt.is_empty() {
-                                out.posting.push((prop, txt));
-                            }
-                        }
-                    }
-                    // W6: владелец подчинённого справочника → секция owners.
-                    TextTarget::OwnerRef => {
-                        if !txt.is_empty() {
-                            out.owners.push(txt);
-                        }
-                    }
-                    // W13: тип значения характеристик / тип константы.
-                    TextTarget::RootTypeValue => {
-                        if !txt.is_empty() {
-                            out.value_types.push(pretty_one_type(&txt));
-                        }
-                    }
-                    // W11: синоним поля — ru-приоритет, иначе первый попавшийся.
-                    TextTarget::FieldSynLang => {
-                        syn_lang = Some(txt);
-                    }
-                    TextTarget::FieldSynContent => {
-                        if let Some(f) = field.as_mut() {
-                            if !txt.is_empty()
-                                && (syn_lang.as_deref() == Some("ru") || f.synonym.is_none())
-                            {
-                                f.synonym = Some(txt);
-                            }
-                        }
-                    }
-                    // W9: FillChecking=ShowError → поле обязательно к заполнению.
-                    TextTarget::FieldFillChecking => {
-                        if let Some(f) = field.as_mut() {
-                            f.required = txt == "ShowError";
-                        }
-                    }
-                    // Индексирование: DontIndex (и пустое) не сохраняем.
-                    TextTarget::FieldIndexing => {
-                        if let Some(f) = field.as_mut() {
-                            if !txt.is_empty() && txt != "DontIndex" {
-                                f.indexing = Some(txt);
-                            }
-                        }
-                    }
-                    // W8: скалярное свойство шапки из белого списка.
-                    TextTarget::HeaderProp => {
-                        if let Some(prop) = cur_header_prop.take() {
-                            if !txt.is_empty() {
-                                out.properties.push((prop, txt));
-                            }
-                        }
-                    }
-                    TextTarget::None => {}
-                    // RegisterRef в структурном парсере не возникает
-                    // (RegisterRecords обрабатывает только parse_object_attributes_xml).
-                    TextTarget::RegisterRef => {}
+                acc.push_str(&txt);
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if text_target != TextTarget::None {
+                    acc.push_str(&general_ref_text(&r));
                 }
-                text_target = TextTarget::None;
             }
             Ok(Event::End(e)) => {
+                if text_target != TextTarget::None {
+                    let txt = std::mem::take(&mut acc).trim().to_string();
+                    match text_target {
+                        TextTarget::FieldName => {
+                            if let Some(f) = field.as_mut() {
+                                if !txt.is_empty() {
+                                    f.name = Some(txt);
+                                }
+                            }
+                        }
+                        TextTarget::TabularName => {
+                            if !txt.is_empty() {
+                                out.tabular_sections.push(StructTabular {
+                                    name: txt,
+                                    attributes: Vec::new(),
+                                });
+                                cur_tab = Some(out.tabular_sections.len() - 1);
+                                expecting_tabular_name = false;
+                            }
+                        }
+                        TextTarget::TypeValue => {
+                            if let Some(f) = field.as_mut() {
+                                if !txt.is_empty() {
+                                    f.types.push(txt);
+                                }
+                            }
+                        }
+                        TextTarget::PostingProp => {
+                            if let Some(prop) = cur_posting_prop.take() {
+                                if !txt.is_empty() {
+                                    out.posting.push((prop, txt));
+                                }
+                            }
+                        }
+                        // W6: владелец подчинённого справочника → секция owners.
+                        TextTarget::OwnerRef => {
+                            if !txt.is_empty() {
+                                out.owners.push(txt);
+                            }
+                        }
+                        // W13: тип значения характеристик / тип константы.
+                        TextTarget::RootTypeValue => {
+                            if !txt.is_empty() {
+                                out.value_types.push(pretty_one_type(&txt));
+                            }
+                        }
+                        // W11: синоним поля — ru-приоритет, иначе первый попавшийся.
+                        TextTarget::FieldSynLang => syn_lang = Some(txt),
+                        TextTarget::FieldSynContent => {
+                            if let Some(f) = field.as_mut() {
+                                if !txt.is_empty()
+                                    && (syn_lang.as_deref() == Some("ru") || f.synonym.is_none())
+                                {
+                                    f.synonym = Some(txt);
+                                }
+                            }
+                        }
+                        // W9: FillChecking=ShowError → поле обязательно к заполнению.
+                        TextTarget::FieldFillChecking => {
+                            if let Some(f) = field.as_mut() {
+                                f.required = txt == "ShowError";
+                            }
+                        }
+                        // Индексирование: DontIndex (и пустое) не сохраняем.
+                        TextTarget::FieldIndexing => {
+                            if let Some(f) = field.as_mut() {
+                                if !txt.is_empty() && txt != "DontIndex" {
+                                    f.indexing = Some(txt);
+                                }
+                            }
+                        }
+                        // W8: скалярное свойство шапки из белого списка.
+                        TextTarget::HeaderProp => {
+                            if let Some(prop) = cur_header_prop.take() {
+                                if !txt.is_empty() {
+                                    out.properties.push((prop, txt));
+                                }
+                            }
+                        }
+                        TextTarget::None => {}
+                        // RegisterRef в структурном парсере не возникает.
+                        TextTarget::RegisterRef => {}
+                        // Свойство-ссылку шапки читает парсер связей данных
+                        // (`parse_object_attributes_xml`) — здесь цель не ставится.
+                        TextTarget::PropertyRef => {}
+                    }
+                    text_target = TextTarget::None;
+                }
                 let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 let local = local_name(&raw);
                 depth = depth.saturating_sub(1);
@@ -1261,8 +1404,7 @@ pub fn parse_object_structure_xml(content: &str) -> Result<ObjectStructure> {
                                 } else if fb.kind == "Command" {
                                     // W4: команда объекта — имя + синоним
                                     // (только когда отличается от имени).
-                                    let syn =
-                                        fb.synonym.filter(|s| !s.is_empty() && s != &name);
+                                    let syn = fb.synonym.filter(|s| !s.is_empty() && s != &name);
                                     out.commands.push((name, syn));
                                 } else {
                                     let f = StructField {
@@ -1304,6 +1446,10 @@ pub fn parse_object_structure_xml(content: &str) -> Result<ObjectStructure> {
                         }
                     }
                 }
+            }
+            Ok(Event::Empty(_)) => {
+                text_target = TextTarget::None;
+                acc.clear();
             }
             Ok(Event::Eof) => break,
             Err(e) => {
@@ -1410,6 +1556,18 @@ mod tests {
         assert_eq!(name, "Контрагенты");
         // Синоним именно ОБЪЕКТА, не вложенного реквизита (break на ChildObjects).
         assert_eq!(syn.as_deref(), Some("Контрагенты (партнёры)"));
+    }
+
+    /// Сущность внутри синонима приходит отдельным событием; итоговая строка
+    /// должна сохранить и амперсанд, и пробелы вокруг него.
+    #[test]
+    fn сущность_в_синониме_объекта_сохраняется() {
+        let xml = r#"<MetaDataObject xmlns:v8="v"><Catalog><Properties>
+          <Name>Партнёры</Name><Synonym><v8:item><v8:lang>ru</v8:lang>
+          <v8:content>Отдел &amp; Партнёры</v8:content></v8:item></Synonym>
+        </Properties></Catalog></MetaDataObject>"#;
+        let (_, _, synonym) = parse_object_header_xml(xml).unwrap();
+        assert_eq!(synonym.as_deref(), Some("Отдел & Партнёры"));
     }
 
     #[test]
@@ -1558,7 +1716,10 @@ mod tests {
 
     #[test]
     fn classify_universal_and_defined() {
-        assert_eq!(classify_type("cfg:AnyRef"), Some(("*AnyRef".to_string(), true)));
+        assert_eq!(
+            classify_type("cfg:AnyRef"),
+            Some(("*AnyRef".to_string(), true))
+        );
         assert_eq!(
             classify_type("cfg:CatalogRef"),
             Some(("*CatalogRef".to_string(), true))
@@ -1633,20 +1794,29 @@ mod tests {
         // Поставщик (1) + Контрагент составной (2) = 3 ребра, КодСтроки (примитив) пропущен.
         assert_eq!(edges.len(), 3, "ожидаем 3 ребра, получили {:?}", edges);
 
-        let supplier: Vec<_> = edges.iter().filter(|e| e.from_path == "Поставщик").collect();
+        let supplier: Vec<_> = edges
+            .iter()
+            .filter(|e| e.from_path == "Поставщик")
+            .collect();
         assert_eq!(supplier.len(), 1);
         assert_eq!(supplier[0].to_object, "Catalog.Партнеры");
         assert_eq!(supplier[0].link_kind, "attr");
         assert!(!supplier[0].is_composite);
 
-        let counterparty: Vec<_> = edges.iter().filter(|e| e.from_path == "Контрагент").collect();
+        let counterparty: Vec<_> = edges
+            .iter()
+            .filter(|e| e.from_path == "Контрагент")
+            .collect();
         assert_eq!(counterparty.len(), 2);
         assert!(counterparty.iter().all(|e| e.is_composite));
         let targets: Vec<&str> = counterparty.iter().map(|e| e.to_object.as_str()).collect();
         assert!(targets.contains(&"Catalog.Организации"));
         assert!(targets.contains(&"Catalog.Контрагенты"));
 
-        assert!(edges.iter().all(|e| e.from_path != "КодСтроки"), "примитив не должен давать ребро");
+        assert!(
+            edges.iter().all(|e| e.from_path != "КодСтроки"),
+            "примитив не должен давать ребро"
+        );
     }
 
     #[test]
@@ -1676,9 +1846,17 @@ mod tests {
   </AccumulationRegister>
 </MetaDataObject>"#;
         let edges = parse_object_attributes_xml(xml).unwrap();
-        assert_eq!(edges.len(), 2, "две ссылочные размерности, ресурс числовой пропущен: {:?}", edges);
+        assert_eq!(
+            edges.len(),
+            2,
+            "две ссылочные размерности, ресурс числовой пропущен: {:?}",
+            edges
+        );
         assert!(edges.iter().all(|e| e.link_kind == "register_dim"));
-        let nom = edges.iter().find(|e| e.from_path == "Номенклатура").unwrap();
+        let nom = edges
+            .iter()
+            .find(|e| e.from_path == "Номенклатура")
+            .unwrap();
         assert_eq!(nom.to_object, "Catalog.Номенклатура");
     }
 
@@ -1715,7 +1893,10 @@ mod tests {
         assert_eq!(head.link_kind, "attr");
         assert_eq!(head.to_object, "Catalog.Контрагенты");
 
-        let tab = edges.iter().find(|e| e.from_path == "Товары.Номенклатура").unwrap();
+        let tab = edges
+            .iter()
+            .find(|e| e.from_path == "Товары.Номенклатура")
+            .unwrap();
         assert_eq!(tab.link_kind, "tabular_attr");
         assert_eq!(tab.to_object, "Catalog.Номенклатура");
     }
@@ -1764,6 +1945,67 @@ mod tests {
         assert_eq!(attr.to_object, "Catalog.Контрагенты");
     }
 
+    /// Свойство-ссылка шапки отчёта: `<MainDataCompositionSchema>` даёт ребро
+    /// `metadata_property` (владелец свойства → макет), пустое значение, скаляр
+    /// и неизвестный тип ссылкой не считаются.
+    #[test]
+    fn parses_main_data_composition_schema_property() {
+        let xml = r#"<?xml version="1.0"?>
+<MetaDataObject xmlns:v8="http://v8.1c.ru/8.3/data/core">
+  <Report uuid="root">
+    <Properties>
+      <Name>АнализПравДоступа</Name>
+      <DefaultForm/>
+      <MainDataCompositionSchema>Report.АнализПравДоступа.Template.Макет</MainDataCompositionSchema>
+      <VariantsStorage>SettingsStorage.ХранилищеВариантовОтчетов</VariantsStorage>
+    </Properties>
+    <ChildObjects>
+      <Attribute uuid="a1">
+        <Properties><Name>Организация</Name>
+          <Type><v8:Type>cfg:CatalogRef.Организации</v8:Type></Type>
+        </Properties>
+      </Attribute>
+    </ChildObjects>
+  </Report>
+</MetaDataObject>"#;
+        let edges = parse_object_attributes_xml(xml).unwrap();
+        let props: Vec<_> = edges
+            .iter()
+            .filter(|e| e.link_kind == "metadata_property")
+            .collect();
+        assert_eq!(props.len(), 1, "ровно одно свойство-ссылка: {:?}", edges);
+        assert_eq!(props[0].from_path, "MainDataCompositionSchema");
+        assert_eq!(
+            props[0].to_object,
+            "Report.АнализПравДоступа.Template.Макет"
+        );
+        assert!(!props[0].is_composite && !props[0].is_universal);
+        // Реквизит шапки рядом разбирается как обычно.
+        assert!(edges
+            .iter()
+            .any(|e| e.from_path == "Организация" && e.link_kind == "attr"));
+
+        // Не ссылка: пустое свойство, скаляр, имя без типа, чужой первый сегмент.
+        for value in [
+            "",
+            "true",
+            "SpreadsheetDocument",
+            "ОсновнаяСхемаКомпоновкиДанных",
+            "Unknown.Что-то",
+        ] {
+            let xml = format!(
+                "<MetaDataObject><Report><Properties><Name>Отчет</Name>\
+                 <MainDataCompositionSchema>{value}</MainDataCompositionSchema>\
+                 </Properties><ChildObjects/></Report></MetaDataObject>"
+            );
+            let e = parse_object_attributes_xml(&xml).unwrap();
+            assert!(
+                e.iter().all(|x| x.link_kind != "metadata_property"),
+                "значение {value:?} ссылкой не является: {e:?}"
+            );
+        }
+    }
+
     #[test]
     fn parses_catalog_owners() {
         // W6: <Owners> подчинённого справочника → рёбра owner (подчинённый →
@@ -1804,7 +2046,10 @@ mod tests {
 
         // Структура объекта: секция owners в attributes_json.
         let st = parse_object_structure_xml(xml).unwrap();
-        assert_eq!(st.owners, vec!["Catalog.Претензии", "Catalog.СделкиСКлиентами"]);
+        assert_eq!(
+            st.owners,
+            vec!["Catalog.Претензии", "Catalog.СделкиСКлиентами"]
+        );
         let js = st.to_json();
         let arr: Vec<&str> = js["owners"]
             .as_array()
@@ -1847,7 +2092,10 @@ mod tests {
         let e = edges.iter().find(|e| e.from_path == "ИНН").unwrap();
         assert_eq!(e.to_object, "*DefinedType.ИНН");
         assert!(e.is_universal);
-        let e2 = edges.iter().find(|e| e.from_path == "ДокументОснование").unwrap();
+        let e2 = edges
+            .iter()
+            .find(|e| e.from_path == "ДокументОснование")
+            .unwrap();
         assert_eq!(e2.to_object, "*DefinedType.ОснованиеСчетФактураВыданный");
     }
 
@@ -1909,7 +2157,9 @@ mod tests {
         assert!(st
             .properties
             .contains(&("InformationRegisterPeriodicity".into(), "Second".into())));
-        assert!(st.properties.contains(&("WriteMode".into(), "RecorderSubordinate".into())));
+        assert!(st
+            .properties
+            .contains(&("WriteMode".into(), "RecorderSubordinate".into())));
         // W13: корневой Type → value_types (включая TypeSet/DefinedType).
         assert_eq!(
             st.value_types,
@@ -2048,7 +2298,11 @@ mod tests {
             types
         );
         let edges = parse_object_attributes_xml(&xml).unwrap();
-        assert_eq!(edges.len(), 1, "патологический перечень схлопнут в один узел");
+        assert_eq!(
+            edges.len(),
+            1,
+            "патологический перечень схлопнут в один узел"
+        );
         assert_eq!(edges[0].to_object, "*Multiple");
         assert!(edges[0].is_universal);
     }
@@ -2078,7 +2332,12 @@ mod tests {
         // to_json: базовые секции пусты, но присутствуют; enum_values заполнен.
         let j = st.to_json();
         let obj = j.as_object().unwrap();
-        assert!(obj.get("attributes").unwrap().as_array().unwrap().is_empty());
+        assert!(obj
+            .get("attributes")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .is_empty());
         assert_eq!(obj.get("enum_values").unwrap().as_array().unwrap().len(), 3);
     }
 
@@ -2101,11 +2360,20 @@ mod tests {
         let j = st.to_json();
         let obj = j.as_object().unwrap();
         for key in ["attributes", "dimensions", "resources", "tabular_sections"] {
-            assert!(obj.contains_key(key), "ключ {} должен присутствовать всегда", key);
+            assert!(
+                obj.contains_key(key),
+                "ключ {} должен присутствовать всегда",
+                key
+            );
             assert!(obj.get(key).unwrap().is_array());
         }
         assert_eq!(obj.get("attributes").unwrap().as_array().unwrap().len(), 1);
-        assert!(obj.get("dimensions").unwrap().as_array().unwrap().is_empty());
+        assert!(obj
+            .get("dimensions")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .is_empty());
         // enum_values НЕ эмитится для не-перечисления.
         assert!(!obj.contains_key("enum_values"));
     }
@@ -2237,8 +2505,16 @@ mod tests {
   </Task>
 </MetaDataObject>"#;
         let st = parse_object_structure_xml(xml).unwrap();
-        let get = |k: &str| st.properties.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-        assert_eq!(get("Addressing"), Some("InformationRegister.ИсполнителиЗадач"));
+        let get = |k: &str| {
+            st.properties
+                .iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(
+            get("Addressing"),
+            Some("InformationRegister.ИсполнителиЗадач")
+        );
         assert_eq!(
             get("MainAddressingAttribute"),
             Some("Task.ЗадачаИсполнителя.AddressingAttribute.Исполнитель")
@@ -2269,7 +2545,12 @@ mod tests {
   </ScheduledJob>
 </MetaDataObject>"#;
         let st = parse_object_structure_xml(xml).unwrap();
-        let get = |k: &str| st.properties.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        let get = |k: &str| {
+            st.properties
+                .iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.as_str())
+        };
         assert_eq!(
             get("MethodName"),
             Some("CommonModule.ЗакрытиеМесяца.АвтоматическоеЗакрытиеМесяцаРегламентноеЗадание")

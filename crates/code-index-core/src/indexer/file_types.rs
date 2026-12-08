@@ -45,18 +45,19 @@ const CODE_EXTENSIONS: &[(&str, &str)] = &[
 /// Внимание: `html`/`htm` ушли в CODE_EXTENSIONS (v0.7.1) — для них применяется
 /// AST-парсинг + дополнительная text-индексация (см. `is_dual_indexed_language`).
 const TEXT_EXTENSIONS: &[&str] = &[
-    "md", "txt", "rst",
-    "json", "yaml", "yml", "toml",
-    "xml", "css",
-    "kt",
-    "csv", "env", "ini", "cfg",
-    "sql", "sh", "bat", "ps1",
+    "md", "txt", "rst", "json", "yaml", "yml", "toml", "xml", "css", "kt", "csv", "env", "ini",
+    "cfg", "sql", "sh", "bat", "ps1",
     // Выгрузка 1C:EDT — тот же XML, что у формата Конфигуратора, но с другими
     // расширениями: `.mdo` (описание объекта), `.form` (форма), `.rights`
     // (права роли). Без них файлы считались двоичными: поиска по метаданным
     // EDT не было вовсе, а наблюдатель за файлами не порождал событий —
     // правка конфигурации не доезжала до индекса до полной переиндексации (E-4).
-    "mdo", "form", "rights",
+    //
+    // `.dcs` — схема компоновки данных в выгрузке EDT: обычный XML с текстом
+    // запросов, ровно то, ради чего файл и индексируют. `.mxlx` (табличный
+    // документ) здесь НЕТ: файлов 11 587 на 3 ГБ, крупнейший 79 МБ, а искать
+    // по разметке ячеек нечего.
+    "mdo", "form", "rights", "dcs",
 ];
 
 /// Языки, для которых при индексации делается «двойная вставка»: и
@@ -90,6 +91,13 @@ pub fn is_dual_indexed_language(language: &str) -> bool {
 /// Те же три файла в выгрузке 1C:EDT называются иначе — `Configuration.mdo`,
 /// `Rights.rights`, `Form.form`, — и перерастают лимит ровно так же: описание
 /// конфигурации 1,6 МБ, крупнейшие права 2,7 МБ, крупные формы за мегабайт.
+///
+/// `Template.dcs` (выгрузка 1C:EDT) освобождён как раз потому, что в этом
+/// формате имя `Template.dcs` носит ТОЛЬКО схема компоновки: она ограничена
+/// самой конфигурацией (421 файл, до 2,4 МБ, 48 МБ всего), и её текст
+/// запросов — именно то, ради чего файл индексируют. В формате Конфигуратора
+/// `Template.xml` носят и печатные формы до 78 МБ, поэтому освобождения по
+/// имени там по-прежнему нет.
 const SIZE_EXEMPT_FILES: &[&str] = &[
     "Configuration.xml",
     "Rights.xml",
@@ -97,6 +105,7 @@ const SIZE_EXEMPT_FILES: &[&str] = &[
     "Configuration.mdo",
     "Rights.rights",
     "Form.form",
+    "Template.dcs",
 ];
 
 /// Освобождён ли файл от лимита размера для текстовых файлов.
@@ -107,11 +116,56 @@ pub fn is_size_exempt(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Директории, которые следует исключать при обходе
+/// Проходит ли файл по ограничению размера.
+///
+/// Правило приёма одно на ОБА пути записи в индекс — обход дерева при старте и
+/// слежение за файлами. Расхождение между ними означает, что наблюдатель кладёт
+/// в базу то, что обход считает недопустимым, а этап уборки потом на этих
+/// записях спотыкается: так текстовые файлы в сотни мегабайт попадали в индекс
+/// мимо лимита и валили индексацию папки целиком при попытке их удалить
+/// (разжатие сохранённого текста упирается в защиту от «архивной бомбы»).
+///
+/// Код индексируется независимо от размера; для текста действует
+/// `max_file_size`, кроме файлов выгрузки 1С из [`SIZE_EXEMPT_FILES`].
+pub fn size_allowed(path: &Path, category: &FileCategory, size: u64, max_file_size: usize) -> bool {
+    matches!(category, FileCategory::Code(_))
+        || is_size_exempt(path)
+        || size as usize <= max_file_size
+}
+
+/// Директории, которые следует исключать при обходе.
+///
+/// `obj` — артефакты сборки .NET (в том числе автогенерируемые
+/// `*.AssemblyInfo.cs`), `out`/`publish` — выходные каталоги сборки, `.vs` —
+/// кэш IDE, `.worktrees` — копии рабочих деревьев git: без них репозиторий с
+/// несколькими worktree индексируется в основном своими же копиями (issue #23:
+/// 83 % файлов из `.worktrees`), и выдача поиска по умолчанию идёт по чужим
+/// ветвям.
+///
+/// `bin` в умолчание НЕ входит намеренно: в Rust (`src/bin`), Python и Node
+/// (`bin/cli.js`) это каталог с настоящим кодом — у нас самих под ним лежит
+/// `npm/bin/cli.js`. Репозиторию .NET, где `bin` — только выходной каталог,
+/// дешевле добавить его в `exclude_dirs` своего `.code-index/config.json`.
 pub const EXCLUDE_DIRS: &[&str] = &[
-    "node_modules", ".venv", "__pycache__", ".git",
-    ".code-index", "target", ".mypy_cache", ".pytest_cache",
-    ".tox", "dist", "build", "venv", "env", ".env",
+    "node_modules",
+    ".venv",
+    "__pycache__",
+    ".git",
+    ".code-index",
+    "target",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".tox",
+    "dist",
+    "build",
+    "obj",
+    "out",
+    "publish",
+    ".vs",
+    ".worktrees",
+    "venv",
+    "env",
+    ".env",
 ];
 
 /// Категория файла с учётом языка репозитория и дополнительных текстовых
@@ -220,9 +274,46 @@ mod tests {
     }
 
     #[test]
+    fn правило_размера_одно_для_кода_текста_и_выгрузки() {
+        let limit = 1024;
+        // Код — независимо от размера.
+        assert!(size_allowed(
+            Path::new("huge.py"),
+            &FileCategory::Code("python".to_string()),
+            10 * 1024 * 1024,
+            limit
+        ));
+        // Файлы выгрузки 1С — независимо от размера.
+        assert!(size_allowed(
+            Path::new("Configuration.xml"),
+            &FileCategory::Text,
+            10 * 1024 * 1024,
+            limit
+        ));
+        // Обычный текст в пределах лимита.
+        assert!(size_allowed(
+            Path::new("data.json"),
+            &FileCategory::Text,
+            limit as u64,
+            limit
+        ));
+        // Обычный текст сверх лимита — не берём. Ровно этот случай пропускал
+        // путь слежения, и в индекс попадали файлы в сотни мегабайт.
+        assert!(!size_allowed(
+            Path::new("data.json"),
+            &FileCategory::Text,
+            limit as u64 + 1,
+            limit
+        ));
+    }
+
+    #[test]
     fn test_text_extensions() {
         assert_eq!(categorize_file(Path::new("readme.md")), FileCategory::Text);
-        assert_eq!(categorize_file(Path::new("config.toml")), FileCategory::Text);
+        assert_eq!(
+            categorize_file(Path::new("config.toml")),
+            FileCategory::Text
+        );
         assert_eq!(categorize_file(Path::new("data.json")), FileCategory::Text);
         assert_eq!(categorize_file(Path::new("setup.cfg")), FileCategory::Text);
     }
@@ -378,8 +469,14 @@ mod tests {
 
     #[test]
     fn test_binary_extension() {
-        assert_eq!(categorize_file(Path::new("image.png")), FileCategory::Binary);
-        assert_eq!(categorize_file(Path::new("archive.zip")), FileCategory::Binary);
+        assert_eq!(
+            categorize_file(Path::new("image.png")),
+            FileCategory::Binary
+        );
+        assert_eq!(
+            categorize_file(Path::new("archive.zip")),
+            FileCategory::Binary
+        );
         assert_eq!(categorize_file(Path::new("lib.so")), FileCategory::Binary);
     }
 
@@ -407,6 +504,29 @@ mod tests {
         );
     }
 
+    /// Макеты выгрузки 1C:EDT: схема компоновки данных (`.dcs`) — текст и
+    /// освобождена от лимита размера, табличный документ (`.mxlx`) — ни то,
+    /// ни другое (до 79 МБ на файл, искать по разметке ячеек нечего).
+    #[test]
+    fn edt_template_files_dcs_text_mxlx_not() {
+        assert_eq!(
+            categorize_file(Path::new("src/Reports/Отчет/Templates/Схема/Template.dcs")),
+            FileCategory::Text
+        );
+        assert!(is_size_exempt(Path::new(
+            "src/Reports/Отчет/Templates/Схема/Template.dcs"
+        )));
+        assert_eq!(
+            categorize_file(Path::new(
+                "src/Reports/Отчет/Templates/Печать/Template.mxlx"
+            )),
+            FileCategory::Binary
+        );
+        assert!(!is_size_exempt(Path::new(
+            "src/Reports/Отчет/Templates/Печать/Template.mxlx"
+        )));
+    }
+
     #[test]
     fn test_case_insensitive() {
         assert_eq!(
@@ -424,5 +544,20 @@ mod tests {
         assert!(is_excluded_dir("__pycache__"));
         assert!(!is_excluded_dir("src"));
         assert!(!is_excluded_dir("my_project"));
+    }
+
+    /// issue #23: артефакты сборки .NET и копии рабочих деревьев git не должны
+    /// индексироваться. Без них репозиторий с семью worktree отдавал 83 %
+    /// выдачи из копий, а поиск по умолчанию шёл по чужим ветвям.
+    #[test]
+    fn test_build_artifacts_and_worktrees_are_excluded() {
+        for dir in ["obj", "out", "publish", ".vs", ".worktrees"] {
+            assert!(is_excluded_dir(dir), "должна исключаться: {dir}");
+        }
+        // Имена, которые НЕ должны попасть под исключение: в них живёт код
+        // (Rust `src/bin`, `bin/cli.js` у npm-пакетов, `bin/` со скриптами).
+        assert!(!is_excluded_dir("bin"));
+        assert!(!is_excluded_dir("builders"));
+        assert!(!is_excluded_dir("objects"));
     }
 }

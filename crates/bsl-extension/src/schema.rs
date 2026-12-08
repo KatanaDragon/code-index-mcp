@@ -10,9 +10,24 @@
 // `LanguageProcessor::schema_extensions()` при первом открытии БД
 // репозитория с `language = "bsl"`.
 
-/// DDL таблицы `metadata_modules` — отдельной константой, потому что
-/// используется и в SCHEMA_EXTENSIONS, и в миграции `index_metadata_modules`
-/// (пересоздание таблицы при старом UNIQUE-ключе без extension_name).
+/// DDL подписок, общий для новой базы и миграции ключа владельца.
+pub const EVENT_SUBSCRIPTIONS_DDL: &str = "
+    CREATE TABLE IF NOT EXISTS event_subscriptions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        repo TEXT NOT NULL,
+        name TEXT NOT NULL,
+        event TEXT NOT NULL,
+        handler_module TEXT NOT NULL,
+        handler_proc TEXT NOT NULL,
+        sources_json TEXT,
+        owner TEXT NOT NULL DEFAULT '',
+        source_path TEXT NOT NULL DEFAULT '',
+        type_sets_json TEXT NOT NULL DEFAULT '[]',
+        warnings_json TEXT NOT NULL DEFAULT '[]',
+        UNIQUE(repo, owner, name)
+    );";
+
+/// DDL модулей, общий для новой базы и миграции ключа расширения.
 pub const METADATA_MODULES_DDL: &str = "
     CREATE TABLE IF NOT EXISTS metadata_modules (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -187,20 +202,17 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
     // Подписка на события — связь «событие → процедура общего модуля».
     // Используется при построении графа вызовов: edge типа `subscription`
     // соединяет триггер платформы с реальным обработчиком.
-    "
-    CREATE TABLE IF NOT EXISTS event_subscriptions (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        repo TEXT NOT NULL,
-        name TEXT NOT NULL,
-        event TEXT NOT NULL,
-        handler_module TEXT NOT NULL,
-        handler_proc TEXT NOT NULL,
-        sources_json TEXT,
-        UNIQUE(repo, name)
-    );
-    ",
+    EVENT_SUBSCRIPTIONS_DDL,
     "CREATE INDEX IF NOT EXISTS idx_event_subscriptions_repo ON event_subscriptions(repo);",
     "CREATE INDEX IF NOT EXISTS idx_event_subscriptions_handler ON event_subscriptions(repo, handler_module, handler_proc);",
+    "CREATE INDEX IF NOT EXISTS idx_event_subscriptions_path ON event_subscriptions(repo, source_path);",
+    "CREATE TABLE IF NOT EXISTS subscription_defined_types (
+        repo TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        name TEXT NOT NULL,
+        types_json TEXT NOT NULL,
+        PRIMARY KEY(repo, owner, name)
+    );",
 
     // ── proc_call_graph ───────────────────────────────────────────────────
     // Граф вызовов процедур/функций. Ребро — `(caller_proc_key, callee_*) +
@@ -243,10 +255,22 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
         UNIQUE(repo, caller_proc_key, callee_proc_name, call_type)
     );
     ",
-    "CREATE INDEX IF NOT EXISTS idx_pcg_repo ON proc_call_graph(repo);",
+    // Отдельные индексы по `repo` и по `callee_proc_name` не заводим:
+    // первый — префикс idx_pcg_caller, второй обслуживал только произвольные
+    // запросы bsl_sql (именованные инструменты ищут по caller/callee_key;
+    // реверс «кто вызывает» закрывает core-таблица calls). Лишние деревья на
+    // миллионе рёбер стоят секунды на каждом пересборе.
     "CREATE INDEX IF NOT EXISTS idx_pcg_caller ON proc_call_graph(repo, caller_proc_key);",
-    "CREATE INDEX IF NOT EXISTS idx_pcg_callee_name ON proc_call_graph(repo, callee_proc_name);",
-    "CREATE INDEX IF NOT EXISTS idx_pcg_call_type ON proc_call_graph(repo, call_type);",
+    // Тип ребра нужен только НЕ-direct слоям: их срезают и пересобирают по
+    // `call_type` (subscription/form_event/extension_override). Сами direct-рёбра
+    // (миллионы) в этот индекс не попадают — он в разы меньше и строится за
+    // миллисекунды; запросы по direct идут через idx_pcg_caller/callee.
+    "CREATE INDEX IF NOT EXISTS idx_pcg_call_type_nd ON proc_call_graph(repo, call_type) WHERE call_type <> 'direct';",
+    // Индекс по адресу цели — частичный: рёбер с пустым адресом в типовой
+    // торговой конфигурации ~112 тыс. при статистике «5 строк на значение», и
+    // полный индекс планировщик брал для условия `callee_proc_key IS NULL`
+    // точечного обновления — 108–144 мс на запрос вместо 0,1 мс.
+    "CREATE INDEX IF NOT EXISTS idx_pcg_callee_key ON proc_call_graph(repo, callee_proc_key) WHERE callee_proc_key IS NOT NULL;",
 
     // ── metadata_modules ──────────────────────────────────────────────────
     // Модули BSL (`Module.bsl`, `ManagerModule.bsl`, `ObjectModule.bsl`,
@@ -460,7 +484,8 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
     //     (например `Document.РеализацияТоваровУслуг`).
     //   * `from_path`   — путь к реквизиту: имя реквизита шапки
     //     (`Контрагент`) либо `<ТабЧасть>.<Реквизит>` (`Товары.Номенклатура`),
-    //     для измерения регистра — имя измерения.
+    //     для измерения регистра — имя измерения, для свойства-ссылки —
+    //     каноническое имя свойства (`MainDataCompositionSchema`).
     //   * `to_object`   — цель. Для конкретного типа — `<MetaType>.<Name>`
     //     (`Catalog.Контрагенты`). Для обобщённого («вся категория») —
     //     служебный *-узел: `*CatalogRef` / `*DocumentRef` / `*AnyRef`.
@@ -472,6 +497,15 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
     //   * `recorder`      — движение: документ → регистр (этап 2).
     //   * `owner`         — подчинённый справочник → владелец (W6, 0.32):
     //     `from_object` = подчинённый, `to_object` = владелец, from_path пуст.
+    //   * `metadata_property` — ссылка из СВОЙСТВА метаданных (C2):
+    //     основная схема компоновки данных отчёта
+    //     (`<MainDataCompositionSchema>Report.X.Template.Y</...>` в формате
+    //     Конфигуратора, `<mainDataCompositionSchema>` в EDT) → его макет.
+    //     `from_object` = владелец свойства (`Report.X`), `from_path` =
+    //     каноническое имя свойства (`MainDataCompositionSchema`), `to_object` =
+    //     цель ссылки из XML. Из кода такой макет не берут — его открывает
+    //     платформа по свойству, — и без ребра он попадал в список
+    //     неиспользуемых объектов.
     //   ── связи конфигурационного уровня (xml::metadata_refs, этап 3.1) ──
     //   * `subsystem_content`          — подсистема → объект её состава.
     //     `from_object` = `Subsystem.<Имя>` (листовое имя подсистемы).
@@ -551,6 +585,34 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
     // Прежние рёбра файла + per-file DELETE при обновлении/удалении файла.
     "CREATE INDEX IF NOT EXISTS idx_def_source ON direct_edge_files(repo, source_file);",
 
+    // ── module_variable_users / module_variable_state ─────────────────────
+    // Правило (е): вызовы фабрики `Квалификатор.ОбщийМодуль("Имя")` (или `"Вид.Имя"`) по
+    // процедурам (ключи квалификатора, литерала-аргумента и переменной, в которую
+    // кладётся результат; `*` — не разобрано) и то, от чего адрес зависит
+    // вне файла вызывающего: модули-фабрики и глобальные переменные. По ним
+    // пакет находит процедуры других файлов, адрес которых изменила правка
+    // общего модуля или модуля менеджера, без чтения их тел. Заполняются при полном построении,
+    // пакет обновляет строки своих файлов.
+    "
+    CREATE TABLE IF NOT EXISTS module_variable_users (
+        repo TEXT NOT NULL,
+        file TEXT NOT NULL,
+        caller TEXT NOT NULL,
+        qualifier TEXT NOT NULL,
+        literal TEXT NOT NULL,
+        variable TEXT NOT NULL,
+        UNIQUE(repo, file, caller, qualifier, literal, variable)
+    );
+    ",
+    "
+    CREATE TABLE IF NOT EXISTS module_variable_state (
+        repo TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        key TEXT NOT NULL,
+        PRIMARY KEY (repo, kind, key)
+    );
+    ",
+
     // ── role_rights ───────────────────────────────────────────────────────
     // Права ролей конфигурации: одна строка = одно granted-право пары
     // роль↔объект. Источник — `Roles/<Имя>/Ext/Rights.xml` (парсит
@@ -585,6 +647,24 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_rr_object_key ON role_rights(repo, object_name_key);",
     // idx_rr_role — «что разрешает роль X».
     "CREATE INDEX IF NOT EXISTS idx_rr_role ON role_rights(repo, role_name);",
+    "CREATE TABLE IF NOT EXISTS role_rights_flags (
+        repo TEXT NOT NULL,
+        role_name TEXT NOT NULL,
+        set_for_new_objects INTEGER NOT NULL,
+        set_for_attributes_by_default INTEGER NOT NULL,
+        independent_rights_of_child_objects INTEGER NOT NULL,
+        PRIMARY KEY (repo, role_name)
+    );",
+    "CREATE TABLE IF NOT EXISTS role_rights_details (
+        repo TEXT NOT NULL,
+        role_name TEXT NOT NULL,
+        object_name TEXT NOT NULL,
+        object_name_key TEXT NOT NULL,
+        right_name TEXT NOT NULL,
+        granted INTEGER NOT NULL,
+        PRIMARY KEY (repo, role_name, object_name, right_name, granted)
+    );",
+    "CREATE INDEX IF NOT EXISTS idx_rrd_object ON role_rights_details(repo, object_name_key);",
 
     // ── metadata_code_usages ──────────────────────────────────────────────
     // Обратный индекс использований объектов метаданных В КОДЕ (.bsl). Одна
@@ -595,12 +675,21 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
     //   * `object_ref`     — канонический объект (`Document.РеализацияТоваровУслуг`).
     //   * `object_ref_key` — `lower(object_ref)` для индексного поиска без UDF
     //     (точное сравнение по кириллице).
-    //   * `member_path`    — имя ТЧ для `query` (3-й сегмент пути), иначе NULL.
+    //   * `member_path`    — имя ТЧ для `query` (3-й сегмент пути), имя макета
+    //     для `template_call`/`common_template_call`, иначе NULL.
     //   * `usage_kind`     — `manager` (Документы.X) | `ref_type` ("ДокументСсылка.X")
     //     | `query` (путь метаданных в тексте запроса) | `dcs_query` (запрос
     //     набора данных СКД в Template.xml) | `form_query` (ручной запрос
-    //     динамического списка в Form.xml). У двух последних `file_path` —
-    //     путь XML, а не модуля.
+    //     динамического списка в Form.xml) — у этих двух `file_path` — путь XML,
+    //     а не модуля | `template_call`
+    //     (`ПолучитьМакет("X")`, object_ref = "Template") | `common_template_call`
+    //     (`ПолучитьОбщийМакет("X")`, object_ref = "CommonTemplate") |
+    //     `template_call_via_manager` (`Справочники.X.ПолучитьМакет("Y")`,
+    //     object_ref = владелец `Catalog.X`) | `template_call_via_receiver`
+    //     (метод-форма с нераспознанным приёмником — счётчик непокрытой формы) |
+    //     `common_picture`/`style_item` (общие картинки и элементы стиля) |
+    //     `common_module_via_literal` (`ОбщийМодуль("X")`/`CommonModule("X")`,
+    //     object_ref = "CommonModule.X").
     //   * `file_path`      — путь модуля относительно корня репо (forward slash).
     //   * `line`           — номер строки (1-based).
     //
@@ -623,6 +712,110 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_mcu_ref ON metadata_code_usages(repo, object_ref_key);",
     // idx_mcu_file — per-file DELETE при инкрементальном обновлении модуля.
     "CREATE INDEX IF NOT EXISTS idx_mcu_file ON metadata_code_usages(repo, file_path);",
+
+    // ── dcs_schemas ───────────────────────────────────────────────────────
+    // Макеты «Схема компоновки данных» (СКД) — по одной строке на макет.
+    // Источник — файл содержимого макета (`Templates/<Имя>/Ext/Template.xml`
+    // формата Конфигуратора, `Templates/<Имя>/Template.dcs` выгрузки 1C:EDT,
+    // `CommonTemplates/<Имя>/Ext/Template.xml` и `CommonTemplates/<Имя>/Template.dcs`
+    // общих макетов), который разбирает `xml::dcs::parse_dcs`.
+    //
+    // Зачем отдельная таблица: без неё вопрос «что считает отчёт и какие поля
+    // он отдаёт» решается чтением Template.xml по кускам — файл на десятки
+    // килобайт и с десятком секций. Здесь схема лежит разобранной, а рёбра
+    // `dcs_query` (link_kind в `data_links`) связывают макет с объектами,
+    // которые он читает в текстах запросов.
+    //
+    //   * `template_full_name` — полное имя макета как строка перечня объектов:
+    //     `<Владелец>.Template.<Имя>` для макета объекта и `CommonTemplate.<Имя>`
+    //     для общего макета (у общих макетов своего объекта-владельца в
+    //     выгрузке нет — путь `CommonTemplates/<Имя>` не привязан к объекту).
+    //   * `owner_full_name` — владелец: `<MetaType>.<Имя>` для макета объекта.
+    //     У общего макета владельцем записан ОН САМ (`CommonTemplate.<Имя>`):
+    //     так же пишется `from_object` его рёбер `dcs_query`, поэтому владелец
+    //     макета и источник рёбер совпадают и удаление по владельцу работает
+    //     единообразно (решение зафиксировано здесь, чтобы не расходилось).
+    //   * `content_file` — путь файла содержимого относительно корня репо
+    //     (`files.path`); NULL, если файла в выгрузке нет.
+    //   * `data_sets_json` … `variants_json` — разобранные секции схемы в JSON.
+    //     В `data_sets_json` текстов запросов НЕТ (`query: null` у всех наборов):
+    //     текст живёт только в `dcs_datasets.query_text`, чтобы не дублировать
+    //     десятки килобайт. `*_count` — размеры секций ДО сериализации, по ним
+    //     инструмент отвечает счётчиками, не разбирая JSON.
+    //   * `templates_count` — сколько макетов оформления объявлено в схеме
+    //     (их содержимое `.mxlx`/`.mxl` в индекс не берётся).
+    //
+    // UNIQUE(repo, template_full_name): полное имя макета — его канонический
+    // идентификатор в перечне (`metadata_objects.full_name`), и повторный
+    // проход обязан пере-собирать ту же схему, а не плодить дубли.
+    "
+    CREATE TABLE IF NOT EXISTS dcs_schemas (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        repo TEXT NOT NULL,
+        template_full_name TEXT NOT NULL,
+        owner_full_name TEXT NOT NULL,
+        title TEXT,
+        content_file TEXT,
+        data_sets_json TEXT,
+        links_json TEXT,
+        calculated_fields_json TEXT,
+        totals_json TEXT,
+        parameters_json TEXT,
+        variants_json TEXT,
+        templates_count INTEGER NOT NULL DEFAULT 0,
+        data_sets_count INTEGER NOT NULL DEFAULT 0,
+        fields_count INTEGER NOT NULL DEFAULT 0,
+        links_count INTEGER NOT NULL DEFAULT 0,
+        calculated_fields_count INTEGER NOT NULL DEFAULT 0,
+        totals_count INTEGER NOT NULL DEFAULT 0,
+        parameters_count INTEGER NOT NULL DEFAULT 0,
+        variants_count INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(repo, template_full_name)
+    );
+    ",
+    // idx_dcs_owner — «какие СКД у объекта» (вход инструмента по владельцу).
+    "CREATE INDEX IF NOT EXISTS idx_dcs_owner ON dcs_schemas(repo, owner_full_name);",
+
+    // ── dcs_datasets ──────────────────────────────────────────────────────
+    // Наборы данных схемы компоновки — по строке на набор. Плоский список:
+    // вложенные наборы объединения (`items`) лежат тут же и ссылаются на
+    // родителя через `parent_set`. Нужны отдельно от `dcs_schemas`, потому
+    // что по ним ведётся поиск текстов запросов и строится дерево наборов
+    // в ответе `get_dcs_schema` (порядок — по rowid, т.е. по файлу).
+    //
+    //   * `data_set_name` — имя набора (`<name>`).
+    //   * `kind` — вид набора по `xsi:type`: `query` | `object` | `union`.
+    //   * `data_source` / `object_name` — источник данных и имя объекта
+    //     метаданных (у набора-объекта).
+    //   * `query_text` — текст запроса набора как есть. ЕДИНСТВЕННОЕ место,
+    //     где он хранится (в `dcs_schemas.data_sets_json` его нет).
+    //   * `fields_json` — поля набора (имя, представление, тип, роль, папка);
+    //     поля из папок лежат в том же плоском списке с `is_folder`.
+    //   * `parent_set` — имя набора-родителя для вложенного набора объединения.
+    //     ПУСТАЯ СТРОКА (а не NULL) у наборов верхнего уровня: в SQLite NULL-ы
+    //     в UNIQUE считаются различными, и с NULL заявленный
+    //     `UNIQUE(repo, template_full_name, data_set_name, parent_set)` не
+    //     защищал бы от дублей наборов верхнего уровня.
+    //
+    // UNIQUE защищает от дублей при повторном проходе; строки макета
+    // сносятся по `template_full_name` перед вставкой.
+    "
+    CREATE TABLE IF NOT EXISTS dcs_datasets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        repo TEXT NOT NULL,
+        template_full_name TEXT NOT NULL,
+        data_set_name TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'query',
+        data_source TEXT,
+        object_name TEXT,
+        query_text TEXT,
+        fields_json TEXT,
+        parent_set TEXT NOT NULL DEFAULT '',
+        UNIQUE(repo, template_full_name, data_set_name, parent_set)
+    );
+    ",
+    // idx_dcs_ds_template — выборка наборов одной схемы (дерево ответа инструмента).
+    "CREATE INDEX IF NOT EXISTS idx_dcs_ds_template ON dcs_datasets(repo, template_full_name);",
 ];
 
 /// Идемпотентная миграция существующей БД до текущей схемы расширений.
@@ -632,21 +825,99 @@ pub const SCHEMA_EXTENSIONS: &[&str] = &[
 /// `apply_schema_extensions`. Вызывать ДО применения `SCHEMA_EXTENSIONS`.
 /// Безопасно на свежей БД (таблиц ещё нет — ALTER пропускается) и при повторе.
 pub fn migrate_extensions(conn: &rusqlite::Connection) -> anyhow::Result<()> {
-    ensure_column(conn, "data_links", "to_object_key", "TEXT NOT NULL DEFAULT ''")?;
-    ensure_column(conn, "role_rights", "object_name_key", "TEXT NOT NULL DEFAULT ''")?;
+    migrate_event_subscriptions(conn)?;
+    ensure_column(
+        conn,
+        "data_links",
+        "to_object_key",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        conn,
+        "role_rights",
+        "object_name_key",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
     // Владелец объекта (base '' / Extensions/<EF_X>) для diff-удаления перечня.
-    ensure_column(conn, "metadata_objects", "sub_config", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(
+        conn,
+        "metadata_objects",
+        "sub_config",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
     // Ключ имени объекта для регистронезависимого резолва на входе инструментов.
-    ensure_column(conn, "metadata_objects", "full_name_key", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(
+        conn,
+        "metadata_objects",
+        "full_name_key",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
     // Разбор описания процедуры: метатеги, первая строка, длина описания.
     // Порядок важен: колонки должны появиться ДО пересоздания FTS и триггеров
     // (они читают `new.tags`) и до терм-прохода, который в них пишет.
-    ensure_column(conn, "procedure_enrichment", "tags", "TEXT NOT NULL DEFAULT ''")?;
-    ensure_column(conn, "procedure_enrichment", "comment_head", "TEXT NOT NULL DEFAULT ''")?;
-    ensure_column(conn, "procedure_enrichment", "comment_len", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(
+        conn,
+        "procedure_enrichment",
+        "tags",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        conn,
+        "procedure_enrichment",
+        "comment_head",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        conn,
+        "procedure_enrichment",
+        "comment_len",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     backfill_metadata_object_keys(conn)?;
     ensure_trigram_tokenizer(conn)?;
     ensure_fts_tags_column(conn)?;
+    // Индекс по `call_type` раньше покрывал ВСЕ рёбра (миллионы на большой
+    // конфигурации) и строился секунды на каждом пересборе графа. Он нужен
+    // только НЕ-direct слоям — те удаляются и пересобираются по `call_type`.
+    // Заменяем частичным индексом; старый (база прежней версии) убираем.
+    // Таблицы может не быть (тесты на частичную схему) — тогда пропускаем.
+    let pcg_exists: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='proc_call_graph'",
+        [],
+        |r| r.get(0),
+    )?;
+    if pcg_exists > 0 {
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_pcg_call_type;
+             DROP INDEX IF EXISTS idx_pcg_repo;
+             DROP INDEX IF EXISTS idx_pcg_callee_name;
+             CREATE INDEX IF NOT EXISTS idx_pcg_call_type_nd ON proc_call_graph(repo, call_type) \
+               WHERE call_type <> 'direct';",
+        )?;
+    }
+    // Индекс перехватчиков расширений живёт здесь, а не в `SCHEMA_EXTENSIONS`:
+    // тот DDL-батч применяется и на голой in-memory БД тестов, где ядровой
+    // таблицы `functions` ещё нет (как и у блока выше — см. комментарий про
+    // частичную схему). Продовый путь `daemon_core/worker.rs` и `cli.rs` зовёт
+    // `migrate_schema` непосредственно перед `apply_schema_extensions`, так что
+    // индекс на боевой БД появляется при том же открытии.
+    //
+    // Функции, перекрывающие процедуры основной конфигурации (расширения): их
+    // единицы на сотни тысяч функций, а слой `extension_override` графа
+    // пересобирается на каждой правке модуля. Без индекса — просмотр всех
+    // функций (замер: 1,9 с на холодной базе, 0,3 с на горячей). Массовая
+    // загрузка ядра индекс не снимает (удаляет свои индексы по списку имён).
+    let functions_exists: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='functions'",
+        [],
+        |r| r.get(0),
+    )?;
+    if functions_exists > 0 {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_functions_override ON functions(override_target, name) \
+               WHERE override_type IS NOT NULL;",
+        )?;
+    }
     rebuild_terms_on_signature_change(conn)?;
     Ok(())
 }
@@ -717,6 +988,37 @@ fn rebuild_terms_on_signature_change(conn: &rusqlite::Connection) -> anyhow::Res
     Ok(())
 }
 
+/// Preserve the old rows while changing the uniqueness scope. The new data
+/// version marks indexes that still need sets and configuration owners rebuilt.
+fn migrate_event_subscriptions(conn: &rusqlite::Connection) -> anyhow::Result<()> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='event_subscriptions' AND type='table')",
+        [], |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(());
+    }
+    let mut columns = conn.prepare("PRAGMA table_info(event_subscriptions)")?;
+    let has_owner = columns
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .any(|s| s == "owner");
+    drop(columns);
+    if has_owner {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch("ALTER TABLE event_subscriptions RENAME TO event_subscriptions_legacy;")?;
+    tx.execute_batch(EVENT_SUBSCRIPTIONS_DDL)?;
+    tx.execute_batch("INSERT INTO event_subscriptions
+        (id,repo,name,event,handler_module,handler_proc,sources_json)
+        SELECT id,repo,name,event,handler_module,handler_proc,sources_json FROM event_subscriptions_legacy;
+        DROP TABLE event_subscriptions_legacy;")?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// Заполнить `metadata_objects.full_name_key = lower(full_name)` там, где он
 /// пуст. Вызывается и из миграции, и после наполнения перечня объектов при
 /// индексации. SQLite `lower()` кириллицу не сворачивает — считаем в Rust
@@ -740,9 +1042,7 @@ pub fn backfill_metadata_object_keys(conn: &rusqlite::Connection) -> rusqlite::R
             "SELECT id, full_name FROM metadata_objects \
              WHERE full_name_key = '' AND full_name <> ''",
         )?;
-        let rows = sel.query_map([], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })?;
+        let rows = sel.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     if pending.is_empty() {
@@ -840,9 +1140,7 @@ fn ensure_fts_tags_column(conn: &rusqlite::Connection) -> anyhow::Result<()> {
              );
              INSERT INTO fts_procedure_enrichment(fts_procedure_enrichment) VALUES('rebuild');",
         )?;
-        tracing::info!(
-            "fts_procedure_enrichment: добавлена колонка tags, индекс перестроен"
-        );
+        tracing::info!("fts_procedure_enrichment: добавлена колонка tags, индекс перестроен");
     }
     let trigger_ddl: Option<String> = conn
         .query_row(
@@ -1048,7 +1346,10 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(owner, "", "новая строка без sub_config → владелец база ('')");
+        assert_eq!(
+            owner, "",
+            "новая строка без sub_config → владелец база ('')"
+        );
 
         // Идемпотентность: повтор миграции — no-op, не падает.
         super::migrate_extensions(&conn).unwrap();
@@ -1073,7 +1374,8 @@ mod tests {
         }
         // Идемпотентность — повторный execute не должен валиться.
         for ddl in SCHEMA_EXTENSIONS {
-            conn.execute_batch(ddl).expect("DDL должен быть идемпотентным");
+            conn.execute_batch(ddl)
+                .expect("DDL должен быть идемпотентным");
         }
     }
 
@@ -1087,21 +1389,36 @@ mod tests {
         conn.execute(
             "INSERT INTO proc_call_graph (repo, caller_proc_key, callee_proc_name, call_type) \
              VALUES (?, ?, ?, ?)",
-            rusqlite::params!["ut", "ОбщегоНазначенияСервер.Старт", "Логирование.Записать", "direct"],
+            rusqlite::params![
+                "ut",
+                "ОбщегоНазначенияСервер.Старт",
+                "Логирование.Записать",
+                "direct"
+            ],
         )
         .unwrap();
         // Повтор — должен сломаться по UNIQUE(repo, caller, callee_name, call_type).
         let dup = conn.execute(
             "INSERT INTO proc_call_graph (repo, caller_proc_key, callee_proc_name, call_type) \
              VALUES (?, ?, ?, ?)",
-            rusqlite::params!["ut", "ОбщегоНазначенияСервер.Старт", "Логирование.Записать", "direct"],
+            rusqlite::params![
+                "ut",
+                "ОбщегоНазначенияСервер.Старт",
+                "Логирование.Записать",
+                "direct"
+            ],
         );
         assert!(dup.is_err());
         // А вот другой call_type на ту же пару — допустим (нет конфликта).
         conn.execute(
             "INSERT INTO proc_call_graph (repo, caller_proc_key, callee_proc_name, call_type) \
              VALUES (?, ?, ?, ?)",
-            rusqlite::params!["ut", "ОбщегоНазначенияСервер.Старт", "Логирование.Записать", "subscription"],
+            rusqlite::params![
+                "ut",
+                "ОбщегоНазначенияСервер.Старт",
+                "Логирование.Записать",
+                "subscription"
+            ],
         )
         .unwrap();
     }
@@ -1136,7 +1453,10 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(count, 1, "FTS должна найти запись после insert через триггер");
+        assert_eq!(
+            count, 1,
+            "FTS должна найти запись после insert через триггер"
+        );
 
         // Совместный JOIN — типичный запрос tool'а search_terms.
         let row: (String, String, String) = conn
@@ -1182,7 +1502,10 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(old_hits, 0, "старое значение FTS должна удалить через триггер update");
+        assert_eq!(
+            old_hits, 0,
+            "старое значение FTS должна удалить через триггер update"
+        );
         let new_hits: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM fts_procedure_enrichment WHERE terms MATCH 'обновлено'",
@@ -1245,8 +1568,14 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(ddl.contains("trigram"), "после миграции токенайзер trigram: {ddl}");
-        assert!(ddl.contains("tags"), "после миграции в FTS две колонки: {ddl}");
+        assert!(
+            ddl.contains("trigram"),
+            "после миграции токенайзер trigram: {ddl}"
+        );
+        assert!(
+            ddl.contains("tags"),
+            "после миграции в FTS две колонки: {ddl}"
+        );
         // Substring и словоформа находятся; индекс пересобран из content-таблицы.
         for q in ["трихкод", "штрихкоду", "УТОЧНИТЬ"] {
             let hits: i64 = conn
@@ -1291,7 +1620,10 @@ mod tests {
         migrate_extensions(&conn).unwrap();
         // Колонки разбора описания добавлены ALTER'ом, значения по умолчанию.
         for col in ["tags", "comment_head", "comment_len"] {
-            assert!(column_exists(&conn, "procedure_enrichment", col), "нет колонки {col}");
+            assert!(
+                column_exists(&conn, "procedure_enrichment", col),
+                "нет колонки {col}"
+            );
         }
         // Таблица шапок модулей заводится DDL расширений (здесь его нет), а
         // FTS и триггеры мигрированы на две колонки.
@@ -1405,5 +1737,38 @@ mod tests {
             rusqlite::params!["ut", "Catalog.Контрагенты", "Catalog", "Контрагенты"],
         );
         assert!(dup.is_err(), "UNIQUE-ограничение должно сработать");
+    }
+
+    #[test]
+    fn subscription_migration_preserves_rows_and_separates_owners() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE event_subscriptions (
+            id INTEGER PRIMARY KEY, repo TEXT NOT NULL, name TEXT NOT NULL,
+            event TEXT NOT NULL, handler_module TEXT NOT NULL, handler_proc TEXT NOT NULL,
+            sources_json TEXT, UNIQUE(repo,name));
+            INSERT INTO event_subscriptions VALUES(7,'default','Same','OnWrite','Base','Proc','[]');").unwrap();
+        super::migrate_event_subscriptions(&conn).unwrap();
+        super::migrate_event_subscriptions(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO event_subscriptions(repo,name,event,handler_module,handler_proc,owner)
+            VALUES('default','Same','OnWrite','Extension','Proc','src/cfe/Test')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM event_subscriptions", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT handler_module FROM event_subscriptions WHERE id=7",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "Base"
+        );
     }
 }

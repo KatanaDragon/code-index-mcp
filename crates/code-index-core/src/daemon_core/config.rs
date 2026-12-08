@@ -227,6 +227,47 @@ pub struct McpSection {
     /// ```
     #[serde(default = "default_dedup_enabled")]
     pub dedup_enabled: bool,
+    /// Алиас репозитория, подставляемый в вызов инструмента без `repo`.
+    /// Отсутствует → работает единственный репозиторий, когда он один;
+    /// при нескольких репозиториях вызов без `repo` отклоняется с перечнем
+    /// доступных алиасов (первый по списку не берётся — угадывания нет).
+    /// Алиас, которого нет среди `[[paths]]`, не подставляется; сервер
+    /// пишет warning при старте (таблица репозиториев перечитывается на лету).
+    ///
+    /// ```toml
+    /// [mcp]
+    /// default_repo = "ut"
+    /// ```
+    #[serde(default)]
+    pub default_repo: Option<String>,
+    /// Предел времени одного вызова инструмента в секундах. Зависший вызов
+    /// держит соединение из пула serve, а соединение — открытое чтение базы,
+    /// из-за чего демон не может схлопнуть журнал WAL и журнал растёт без
+    /// предела. По истечении предела вызов прерывается, клиент получает
+    /// внятную ошибку, а соединение возвращается в пул (там его чистит
+    /// существующая проверка в `Drop for PooledStorage`).
+    /// Отсутствует → 120; `0` → предел выключен. На слабой машине с базой на
+    /// медленном диске (полный `grep_code`, обход графа) можно поднять.
+    ///
+    /// ```toml
+    /// [mcp]
+    /// tool_timeout_sec = 300
+    /// ```
+    #[serde(default = "default_tool_timeout_sec")]
+    pub tool_timeout_sec: u64,
+    /// Сколько serve ждёт окончания пачки изменений папки (`ReindexingBatch`),
+    /// прежде чем ответить «Применяется батч изменений». Пачка одного файла
+    /// применяется за 5–25 мс, поэтому короткое ожидание экономит модели целый
+    /// ход на повторном вызове. Отсутствует → 5000; `0` → не ждать (прежнее
+    /// поведение). На медленной машине с папками 1С (пачка 0,3–0,8 с) можно
+    /// поднять. Первичную индексацию serve не ждёт никогда.
+    ///
+    /// ```toml
+    /// [mcp]
+    /// batch_wait_ms = 5000
+    /// ```
+    #[serde(default = "default_batch_wait_ms")]
+    pub batch_wait_ms: u64,
 }
 
 impl Default for McpSection {
@@ -234,12 +275,23 @@ impl Default for McpSection {
         Self {
             mass_mode_tools: Vec::new(),
             dedup_enabled: default_dedup_enabled(),
+            default_repo: None,
+            tool_timeout_sec: default_tool_timeout_sec(),
+            batch_wait_ms: default_batch_wait_ms(),
         }
     }
 }
 
 fn default_dedup_enabled() -> bool {
     true
+}
+
+fn default_tool_timeout_sec() -> u64 {
+    120
+}
+
+fn default_batch_wait_ms() -> u64 {
+    5000
 }
 
 /// Секция `[cap]` из конфига демона — параметры стража размера выдачи
@@ -479,6 +531,11 @@ pub struct PathEntry {
     #[serde(default)]
     pub debounce_ms: Option<u64>,
 
+    /// Переопределение окна одиночной правки для этой папки. `None` —
+    /// использовать значение из `.code-index/config.json` проекта.
+    #[serde(default)]
+    pub quick_window_ms: Option<u64>,
+
     /// Переопределение batch_ms для этой папки.
     #[serde(default)]
     pub batch_ms: Option<u64>,
@@ -512,6 +569,19 @@ pub struct PathEntry {
     /// либо hardcoded дефолт 8000 файлов.
     #[serde(default)]
     pub bulk_batch_threshold: Option<usize>,
+
+    /// Признак включения git-слоя для этой папки. Эффективное включение —
+    /// только `Some(true)`; `None` и `Some(false)` оставляют git-инструменты
+    /// для репозитория выключенными.
+    #[serde(default)]
+    pub git: Option<bool>,
+
+    /// Путь к git-репозиторию, если он не совпадает с `path` (например,
+    /// индекс собирается из подкаталога выгрузки, а корень рабочего дерева
+    /// лежит выше). Учитывается только вместе с `git = true`; без включения
+    /// путь игнорируется с предупреждением в журнале.
+    #[serde(default)]
+    pub git_path: Option<PathBuf>,
 }
 
 impl PathEntry {
@@ -555,8 +625,8 @@ pub fn load_from(path: &Path) -> anyhow::Result<DaemonFileConfig> {
 
 /// Разобрать конфиг из строки. Используется в тестах.
 pub fn parse_str(text: &str) -> anyhow::Result<DaemonFileConfig> {
-    let cfg: DaemonFileConfig = toml::from_str(text)
-        .map_err(|e| anyhow::anyhow!("Ошибка парсинга daemon.toml: {}", e))?;
+    let cfg: DaemonFileConfig =
+        toml::from_str(text).map_err(|e| anyhow::anyhow!("Ошибка парсинга daemon.toml: {}", e))?;
     crate::index_location::validate_entries(&cfg.paths)?;
     Ok(cfg)
 }
@@ -609,6 +679,22 @@ mod tests {
     }
 
     #[test]
+    fn parses_quick_window_override() {
+        let text = r#"
+            [[paths]]
+            path = "/tmp/a"
+
+            [[paths]]
+            path = "/tmp/b"
+            quick_window_ms = 0
+        "#;
+        let cfg = parse_str(text).unwrap();
+        // Без поля — переопределения нет, берётся значение проекта.
+        assert_eq!(cfg.paths[0].quick_window_ms, None);
+        assert_eq!(cfg.paths[1].quick_window_ms, Some(0));
+    }
+
+    #[test]
     fn parses_explicit_alias() {
         let text = r#"
             [[paths]]
@@ -633,11 +719,14 @@ mod tests {
             path: PathBuf::from("C:/Some Folder Name"),
             index_dir: None,
             debounce_ms: None,
+            quick_window_ms: None,
             batch_ms: None,
             alias: None,
             language: None,
             max_code_file_size_bytes: None,
             bulk_batch_threshold: None,
+            git: None,
+            git_path: None,
         };
         assert_eq!(entry.effective_alias(), "some_folder_name");
     }
@@ -677,8 +766,8 @@ mod tests {
         let cfg = parse_str(text).unwrap();
         let e = cfg.enrichment.expect("секция [enrichment] разобралась");
         assert!(e.enabled);
-        assert_eq!(e.provider, "openai_compatible");        // default
-        assert_eq!(e.batch_size, 20);                       // default
+        assert_eq!(e.provider, "openai_compatible"); // default
+        assert_eq!(e.batch_size, 20); // default
         assert!(!e.prompt_template.is_empty(), "default-промпт не пуст");
         assert_eq!(e.url, "https://openrouter.ai/api/v1/chat/completions");
         assert_eq!(e.model, "anthropic/claude-haiku-4.5");
@@ -728,11 +817,14 @@ mod tests {
             path: PathBuf::from("/x"),
             index_dir: None,
             debounce_ms: None,
+            quick_window_ms: None,
             batch_ms: None,
             alias: None,
             language: None,
             max_code_file_size_bytes: Some(1024),
             bulk_batch_threshold: None,
+            git: None,
+            git_path: None,
         };
         let indexer_with_global = IndexerSection {
             max_code_file_size_bytes: Some(2048),
@@ -750,11 +842,14 @@ mod tests {
             path: PathBuf::from("/x"),
             index_dir: None,
             debounce_ms: None,
+            quick_window_ms: None,
             batch_ms: None,
             alias: None,
             language: None,
             max_code_file_size_bytes: None,
             bulk_batch_threshold: None,
+            git: None,
+            git_path: None,
         };
         assert_eq!(
             entry_no_override.effective_max_code_file_size(&indexer_with_global),
@@ -909,6 +1004,53 @@ mod tests {
     }
 
     #[test]
+    fn mcp_tool_timeout_default_120() {
+        // Нет секции [mcp] → предел времени вызова инструмента 120 секунд.
+        let cfg: DaemonFileConfig = parse_str("").unwrap();
+        assert_eq!(cfg.mcp.tool_timeout_sec, 120);
+    }
+
+    #[test]
+    fn parses_mcp_tool_timeout_sec() {
+        // Предел задан явно — на слабой машине его поднимают.
+        let text = r#"
+            [mcp]
+            tool_timeout_sec = 300
+        "#;
+        let cfg = parse_str(text).unwrap();
+        assert_eq!(cfg.mcp.tool_timeout_sec, 300);
+    }
+
+    #[test]
+    fn parses_mcp_tool_timeout_sec_zero_disables() {
+        // 0 — предел выключен: вызов по времени не прерывается.
+        let text = r#"
+            [mcp]
+            tool_timeout_sec = 0
+        "#;
+        let cfg = parse_str(text).unwrap();
+        assert_eq!(cfg.mcp.tool_timeout_sec, 0);
+    }
+
+    #[test]
+    fn mcp_batch_wait_default_5000() {
+        // Нет секции [mcp] → serve ждёт окончания пачки изменений до 5000 мс.
+        let cfg: DaemonFileConfig = parse_str("").unwrap();
+        assert_eq!(cfg.mcp.batch_wait_ms, 5000);
+    }
+
+    #[test]
+    fn parses_mcp_batch_wait_ms() {
+        // 0 — ожидание выключено: сразу прежний ответ «Применяется батч изменений».
+        let text = r#"
+            [mcp]
+            batch_wait_ms = 0
+        "#;
+        let cfg = parse_str(text).unwrap();
+        assert_eq!(cfg.mcp.batch_wait_ms, 0);
+    }
+
+    #[test]
     fn cap_section_default_empty() {
         // Нет секции [cap] → все cap-параметры None/пусто (действуют дефолты кода).
         let cfg: DaemonFileConfig = parse_str("").unwrap();
@@ -931,7 +1073,10 @@ mod tests {
         let cfg = parse_str(text).unwrap();
         assert_eq!(cfg.cap.max_response_bytes, Some(32000));
         assert_eq!(cfg.cap.max_function_body_chars, Some(9000));
-        assert_eq!(cfg.cap.cap_tools, vec!["get_event_subscriptions", "bsl_sql"]);
+        assert_eq!(
+            cfg.cap.cap_tools,
+            vec!["get_event_subscriptions", "bsl_sql"]
+        );
         assert_eq!(cfg.cap.cap_enabled, Some(false));
         // [mcp] и [cap] не пересекаются: mass_mode пуст.
         assert!(cfg.mcp.mass_mode_tools.is_empty());
@@ -947,6 +1092,67 @@ mod tests {
         assert_eq!(
             cfg.mcp.mass_mode_tools,
             vec!["get_object_structure".to_string()]
+        );
+    }
+
+    #[test]
+    fn parses_mcp_default_repo() {
+        // Секция задана только под default_repo — mass_mode остаётся дефолтным.
+        let text = r#"
+            [mcp]
+            default_repo = "x"
+        "#;
+        let cfg = parse_str(text).unwrap();
+        assert_eq!(cfg.mcp.default_repo.as_deref(), Some("x"));
+        assert!(cfg.mcp.mass_mode_tools.is_empty());
+    }
+
+    #[test]
+    fn mcp_default_repo_absent_is_none() {
+        let cfg: DaemonFileConfig = parse_str("").unwrap();
+        assert!(cfg.mcp.default_repo.is_none());
+    }
+
+    #[test]
+    fn config_git_defaults() {
+        // Ни `git`, ни `git_path` не заданы — слой выключен.
+        let cfg: DaemonFileConfig = parse_str("[[paths]]\npath = '/srv/export'\n").unwrap();
+        assert_eq!(cfg.paths.len(), 1);
+        assert_eq!(cfg.paths[0].git, None);
+        assert_eq!(cfg.paths[0].git_path, None);
+    }
+
+    #[test]
+    fn config_git_enabled() {
+        let cfg: DaemonFileConfig =
+            parse_str("[[paths]]\npath = '/srv/export'\ngit = true\n").unwrap();
+        assert_eq!(cfg.paths[0].git, Some(true));
+        assert_eq!(cfg.paths[0].git_path, None);
+    }
+
+    #[test]
+    fn config_git_path_override() {
+        let cfg: DaemonFileConfig = parse_str(
+            "[[paths]]\npath = '/srv/export/base'\ngit = true\ngit_path = '/srv/export'\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.paths[0].git, Some(true));
+        assert_eq!(
+            cfg.paths[0].git_path.as_deref(),
+            Some(std::path::Path::new("/srv/export"))
+        );
+    }
+
+    #[test]
+    fn config_git_path_without_enable_warn() {
+        // Путь без бита разбор сохраняет, но эффективно он не применяется:
+        // это делает `path_git_configs` (с предупреждением в журнал).
+        let cfg: DaemonFileConfig =
+            parse_str("[[paths]]\npath = '/srv/export/base'\ngit_path = '/srv/export'\n").unwrap();
+        assert_eq!(cfg.paths[0].git, None);
+        assert_eq!(
+            cfg.paths[0].git_path.as_deref(),
+            Some(std::path::Path::new("/srv/export"))
         );
     }
 }

@@ -62,6 +62,10 @@ impl IndexTool for BslSqlTool {
          + проверка Statement::readonly()). \
          Параметры: repo (alias репо), sql (текст запроса), limit (потолок строк, \
          default 500, max 5000), params (опц. массив скаляров для ?1,?2,…). \
+         Русский тип в начале литерала ('Документ.X', 'Документы.X') приводится к \
+         английскому. Замены перечислены в normalized_literals. Для сравнения с \
+         текстом как он записан в коде (например calls.callee) передавай значение \
+         через params или задай normalize_object_literals=false для всего запроса. \
          ВАЖНО: каждый репо — отдельная БД, колонка repo во всех BSL-таблицах всегда \
          'default' — фильтровать по repo НЕ нужно. \
          Ключевые таблицы: metadata_objects(full_name, meta_type, name, synonym, \
@@ -77,14 +81,43 @@ impl IndexTool for BslSqlTool {
          to_object, link_kind, is_composite, is_universal), role_rights(role_name, object_name, right_name), \
          metadata_code_usages(object_ref, object_ref_key, member_path, usage_kind, file_path, line; \
          фильтровать по точному object_ref='Document.X' — SQLite lower() НЕ лоуэркейсит кириллицу, \
-         object_ref_key уже в нижнем регистре для поиска из приложения), procedure_enrichment(proc_key, \
+         object_ref_key уже в нижнем регистре для поиска из приложения; \
+         usage_kind: manager | ref_type | query | form_query | \
+         common_picture | style_item | template_call | \
+         common_template_call | template_call_via_manager | template_call_via_receiver | \
+         common_module_via_literal | template_call_non_literal; \
+         form_query — ручной запрос динамического списка в Form.xml (file_path — путь XML); \
+         common_picture — обращение к общей картинке (object_ref = 'CommonPicture.X': \
+         'БиблиотекаКартинок.X'/'CommonPicture.X' из кода и CommonPicture.X из XML выгрузки); \
+         style_item — обращение к элементу стиля (object_ref = 'StyleItem.X': \
+         'ЦветаСтиля.X'/'ШрифтыСтиля.X' из кода и style:X из XML); \
+         common_module_via_literal — строковый доступ к общему модулю \
+         (object_ref = 'CommonModule.X': ОбщийМодуль(\"X\")/CommonModule(\"X\")); ВНИМАНИЕ про макеты: \
+         голая форма ПолучитьМакет(\"Y\"), приёмник-сам-объект (ЭтотОбъект/Объект) и \
+         приёмник-выражение (ПолучитьМакетОбъекта(Ссылка).ПолучитьМакет(\"Y\")) пишутся \
+         РАЗРЕШЁННОЙ ссылкой object_ref = '<Владелец>.Template.<Y>' (владелец — по пути \
+         модуля), ПолучитьОбщийМакет — 'CommonTemplate.<Y>'; метод-форма \
+         Справочники.X.ПолучитьМакет(\"Y\") пишет object_ref = 'Catalog.X' (владелец) и \
+         member_path = 'Y'; без владельца модуля (общие модули) остаётся \
+         object_ref = 'Template'/'CommonTemplate'), procedure_enrichment(proc_key, \
          terms, tags, comment_head, comment_len, signature; tags/comment_* — механический разбор \
          описания над процедурой, заполнены только у строк signature LIKE 'mech:%'; comment_len = 0 \
          значит описания над объявлением нет), module_enrichment(path, header, tags, depends; шапка \
          модуля — комментарий в начале .bsl, path как files.path), \
-         direct_edge_files(caller, callee, source_file). \
+         direct_edge_files(caller, callee, source_file), \
+         dcs_schemas(template_full_name, owner_full_name, content_file, data_sets_json, \
+         links_json, calculated_fields_json, totals_json, parameters_json, variants_json, \
+         templates_count, *_count), dcs_datasets(template_full_name, data_set_name, kind, \
+         data_source, object_name, query_text, fields_json, parent_set). \
          link_kind в data_links: объектные attr/tabular_attr/register_dim/recorder/owner \
-         (owner: подчинённый справочник → владелец); \
+         (owner: подчинённый справочник → владелец); metadata_property — ссылка из \
+         СВОЙСТВА метаданных (from_object — владелец свойства, from_path — имя свойства, \
+         to_object — цель; сегодня это <MainDataCompositionSchema> отчёта → его макет); \
+         dcs_query — макет СКД читает объект \
+         (from_object — владелец макета, from_path — «<Макет>.<Набор>»); \
+         form_attr/form_param/form_main_table — тип реквизита или параметра формы и \
+         основная таблица динамического списка (from_object — владелец формы, \
+         from_path — «Form.<Имя>.<путь>»); \
          конфиг-уровень subsystem_content/exchange_plan_content/defined_type_content/\
          functional_option_location/functional_option_content/common_attribute_content \
          (from_object соответственно Subsystem.X/ExchangePlan.X/DefinedType.X/\
@@ -97,6 +130,32 @@ impl IndexTool for BslSqlTool {
          (без колонки repo): files(path, language, lines_total, mtime, file_size), \
          functions(file_id, name, qualified_name, line_start, line_end, args, return_type, \
          body, override_type, override_target), classes, imports, calls, variables. \
+         ВОПРОС «ЧТО В КОНФИГУРАЦИИ НЕ ИСПОЛЬЗУЕТСЯ» (объекты без ссылок) отвечается рецептом, \
+         без отдельного инструмента: WITH used AS (SELECT object_ref_key AS k FROM \
+         metadata_code_usages UNION SELECT object_ref || '.Template.' || member_path FROM \
+         metadata_code_usages WHERE member_path IS NOT NULL AND usage_kind = 'query' UNION \
+         SELECT object_ref || '.Template.' || lower(member_path) FROM metadata_code_usages \
+         WHERE member_path IS NOT NULL AND usage_kind = 'template_call_via_manager'), \
+         owners AS (SELECT DISTINCT object_ref_key AS ok FROM metadata_code_usages \
+         WHERE usage_kind = 'template_call_non_literal'), \
+         computed_refs AS (SELECT o.full_name_key AS k FROM metadata_objects o, owners m \
+         WHERE o.meta_type = 'Template' AND substr(o.full_name_key, 1, length(m.ok)) = m.ok \
+         AND substr(o.full_name_key, length(m.ok) + 1, 10) = '.template.') \
+         SELECT o.meta_type, COUNT(*) FROM metadata_objects o WHERE o.meta_type NOT IN \
+         ('Subsystem','Language') AND NOT EXISTS (SELECT 1 FROM data_links l WHERE \
+         l.to_object_key = o.full_name_key) AND NOT EXISTS (SELECT 1 FROM role_rights r WHERE \
+         r.object_name_key = o.full_name_key) AND o.full_name_key NOT IN (SELECT k FROM used) \
+         AND o.full_name NOT IN (SELECT k FROM used) \
+         AND o.full_name_key NOT IN (SELECT k FROM computed_refs) GROUP BY o.meta_type ORDER BY 2 DESC; \
+         имена объектов — тот же набор условий плюс SELECT o.full_name с LIMIT/OFFSET. \
+         Третья корзина — «ВЫЧИСЛЯЕМЫЕ»: строки template_call_non_literal помечают \
+         владельца, у которого имя макета собирается в рантайме (движок регламентированных \
+         отчётов); его макеты в список не попадают — на типовой конфигурации \
+         это 87 % остатка; запрос с ним считается ~1,5 с на индексе 7,9 ГБ, без него ~0,8 с — \
+         оба укладываются в лимит 8 с. Ответ — КАНДИДАТЫ, не доказательство. Не индексируются: EN-формы \
+         GetTemplate/GetCommonTemplate, вызов с переносом строки до литерала, \
+         ОбщийМодуль(Выражение). Ссылки из свойства <MainDataCompositionSchema> \
+         индексируются ребром data_links вида metadata_property (см. link_kind). \
          Схему можно интроспектировать: SELECT name, sql FROM sqlite_master WHERE type='table'. \
          Пример (перехваты расширений): SELECT f.name, f.override_type, f.override_target, \
          fl.path FROM functions f JOIN files fl ON fl.id=f.file_id WHERE f.override_type \
@@ -122,6 +181,11 @@ impl IndexTool for BslSqlTool {
                     "type": "array",
                     "description": "Опциональные позиционные параметры для ?1, ?2, … Только скаляры: null/bool/number/string.",
                     "items": {}
+                },
+                "normalize_object_literals": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Приводить русские типы в начале SQL-литералов к английским. false сохраняет SQL как введён. Параметры params сохраняются в обоих режимах."
                 }
             },
             "required": ["repo", "sql"]
@@ -147,10 +211,18 @@ impl IndexTool for BslSqlTool {
                     }));
                 }
             };
-            // 'Документ.X' → 'Document.X' в строковых литералах: типы в индексе
-            // хранятся только по-английски, иначе литерал с русским префиксом не находит.
-            let sql_norm = crate::code_usages::normalize_sql_object_refs(sql_raw.trim());
-            let sql = sql_norm.as_str();
+            let normalize = args
+                .get("normalize_object_literals")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let sql_raw = sql_raw.trim();
+            let (sql_normalized, normalized_literals) = if normalize {
+                let (sql, literals) = crate::code_usages::normalize_sql_object_refs(sql_raw);
+                (Some(sql), literals)
+            } else {
+                (None, Vec::new())
+            };
+            let sql = sql_normalized.as_deref().unwrap_or(sql_raw);
 
             // Префикс-guard: только SELECT/WITH (после пропуска ведущих комментариев).
             if !starts_with_select_or_with(sql) {
@@ -237,6 +309,12 @@ impl IndexTool for BslSqlTool {
                         "truncated": truncated,
                         "limit": limit,
                     });
+                    if !normalized_literals.is_empty() {
+                        payload["normalized_literals"] = normalized_literals
+                            .iter()
+                            .map(|(from, to)| json!({ "from": from, "to": to }))
+                            .collect();
+                    }
                     // W5 (0.32): SQL `LIMIT N` в тексте запроса обрезает молча —
                     // `truncated` считается только от лимита инструмента. Если
                     // строк ровно N, предупреждаем: возможно, есть ещё.
@@ -283,7 +361,10 @@ impl IndexTool for BslSqlTool {
                             if err.code == ErrorCode::OperationInterrupted
                     );
                     let msg = if interrupted {
-                        format!("query timed out after {}s and was interrupted", QUERY_TIMEOUT_SECS)
+                        format!(
+                            "query timed out after {}s and was interrupted",
+                            QUERY_TIMEOUT_SECS
+                        )
                     } else {
                         format!("SQL execution error: {}", e)
                     };
@@ -302,9 +383,17 @@ impl IndexTool for BslSqlTool {
 fn starts_with_select_or_with(sql: &str) -> bool {
     let rest = skip_leading_comments(sql);
     let upper = rest.trim_start();
-    let head: String = upper.chars().take(6).collect::<String>().to_ascii_uppercase();
-    head.starts_with("SELECT") || head.starts_with("WITH ") || head.starts_with("WITH\t")
-        || head.starts_with("WITH\n") || head == "WITH" || head.starts_with("WITH(")
+    let head: String = upper
+        .chars()
+        .take(6)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    head.starts_with("SELECT")
+        || head.starts_with("WITH ")
+        || head.starts_with("WITH\t")
+        || head.starts_with("WITH\n")
+        || head == "WITH"
+        || head.starts_with("WITH(")
 }
 
 /// Срезать ведущие пробелы и SQL-комментарии, вернуть остаток.
@@ -448,8 +537,11 @@ fn terms_fallback_for_sql(
     if words.is_empty() {
         return None;
     }
-    let fts_query =
-        words.iter().map(|w| format!("\"{}\"", w)).collect::<Vec<_>>().join(" OR ");
+    let fts_query = words
+        .iter()
+        .map(|w| format!("\"{}\"", w))
+        .collect::<Vec<_>>()
+        .join(" OR ");
     let mut stmt = conn
         .prepare(
             // MATCH по таблице (а не по колонке `terms`) ищет и по прозе,
@@ -539,8 +631,10 @@ fn tables_in_query(sql: &str) -> Vec<String> {
     for w in toks.windows(2) {
         let kw = w[0].to_ascii_lowercase();
         if kw == "from" || kw == "join" {
-            let ident: String =
-                w[1].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            let ident: String = w[1]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
             if !ident.is_empty() && !out.contains(&ident) {
                 out.push(ident);
             }
@@ -590,8 +684,10 @@ fn enrich_prepare_error(conn: &rusqlite::Connection, sql: &str, err: &str) -> Va
 
     if err.contains("no such table") {
         // Подсказка по таблицам: ближайшие имена из всей БД.
-        let mut cand: Vec<(usize, &String)> =
-            all_tables.iter().map(|t| (levenshtein(&missing, t), t)).collect();
+        let mut cand: Vec<(usize, &String)> = all_tables
+            .iter()
+            .map(|t| (levenshtein(&missing, t), t))
+            .collect();
         cand.sort();
         let dym: Vec<&String> = cand.iter().take(3).map(|(_, t)| *t).collect();
         return json!({ "error": base, "did_you_mean": dym, "tables": all_tables });
@@ -613,10 +709,17 @@ fn enrich_prepare_error(conn: &rusqlite::Connection, sql: &str, err: &str) -> Va
         .collect();
     candidates.sort();
     candidates.dedup();
-    let mut cand: Vec<(usize, &String)> =
-        candidates.iter().map(|c| (levenshtein(&missing, c), c)).collect();
+    let mut cand: Vec<(usize, &String)> = candidates
+        .iter()
+        .map(|c| (levenshtein(&missing, c), c))
+        .collect();
     cand.sort();
-    let dym: Vec<&String> = cand.iter().filter(|(d, _)| *d <= 6).take(3).map(|(_, c)| *c).collect();
+    let dym: Vec<&String> = cand
+        .iter()
+        .filter(|(d, _)| *d <= 6)
+        .take(3)
+        .map(|(_, c)| *c)
+        .collect();
     json!({
         "error": base,
         "did_you_mean": dym,
@@ -634,7 +737,7 @@ fn collect_rows(
     bound: Vec<SqlValue>,
     limit: u64,
 ) -> rusqlite::Result<(Vec<String>, Vec<Value>, bool)> {
-    let columns: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+    let columns: Vec<String> = stmt.column_names().map(str::to_owned).collect();
     let col_count = columns.len();
 
     let mut rows = stmt.query(params_from_iter(bound.iter()))?;
@@ -700,7 +803,9 @@ mod tests {
     fn prefix_guard_accepts_select_and_with() {
         assert!(starts_with_select_or_with("SELECT 1"));
         assert!(starts_with_select_or_with("  select * from x"));
-        assert!(starts_with_select_or_with("WITH cte AS (SELECT 1) SELECT * FROM cte"));
+        assert!(starts_with_select_or_with(
+            "WITH cte AS (SELECT 1) SELECT * FROM cte"
+        ));
         assert!(starts_with_select_or_with("with(1)")); // редкий, но валидный синтаксис
     }
 
@@ -708,7 +813,9 @@ mod tests {
     fn prefix_guard_skips_leading_comments() {
         assert!(starts_with_select_or_with("-- комментарий\nSELECT 1"));
         assert!(starts_with_select_or_with("/* блок */ SELECT 1"));
-        assert!(starts_with_select_or_with("/* a */ -- b\n  WITH cte AS (SELECT 1) SELECT 1"));
+        assert!(starts_with_select_or_with(
+            "/* a */ -- b\n  WITH cte AS (SELECT 1) SELECT 1"
+        ));
     }
 
     #[test]
@@ -726,7 +833,10 @@ mod tests {
         let conn = mem_db();
         let sql = "WITH c AS (SELECT id FROM metadata_objects) DELETE FROM metadata_objects WHERE id IN (SELECT id FROM c)";
         let stmt = conn.prepare(sql).unwrap();
-        assert!(!stmt.readonly(), "WITH ... DELETE не должен считаться read-only");
+        assert!(
+            !stmt.readonly(),
+            "WITH ... DELETE не должен считаться read-only"
+        );
     }
 
     #[test]
@@ -736,8 +846,12 @@ mod tests {
         let sql = "SELECT mm.meta_type FROM metadata_modules mm";
         let err = conn.prepare(sql).unwrap_err().to_string();
         let v = enrich_prepare_error(&conn, sql, &err);
-        let dym: Vec<&str> =
-            v["did_you_mean"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+        let dym: Vec<&str> = v["did_you_mean"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect();
         assert!(dym.contains(&"module_type"), "did_you_mean: {dym:?}");
         // Колонка meta_type реально живёт в metadata_objects.
         let hosts: Vec<&str> = v["column_exists_in_tables"]
@@ -754,8 +868,12 @@ mod tests {
         let sql2 = "SELECT * FROM metadata_object";
         let err2 = conn.prepare(sql2).unwrap_err().to_string();
         let v2 = enrich_prepare_error(&conn, sql2, &err2);
-        let dym2: Vec<&str> =
-            v2["did_you_mean"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+        let dym2: Vec<&str> = v2["did_you_mean"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect();
         assert!(dym2.contains(&"metadata_objects"), "did_you_mean: {dym2:?}");
     }
 
@@ -778,10 +896,15 @@ mod tests {
     #[test]
     fn collect_rows_enforces_limit_and_sets_truncated() {
         let conn = mem_db();
-        let mut stmt = conn.prepare("SELECT full_name FROM metadata_objects").unwrap();
+        let mut stmt = conn
+            .prepare("SELECT full_name FROM metadata_objects")
+            .unwrap();
         let (_, rows, truncated) = collect_rows(&mut stmt, Vec::new(), 1).unwrap();
         assert_eq!(rows.len(), 1);
-        assert!(truncated, "при лимите 1 и двух строках должно быть truncated=true");
+        assert!(
+            truncated,
+            "при лимите 1 и двух строках должно быть truncated=true"
+        );
     }
 
     #[test]
@@ -805,8 +928,14 @@ mod tests {
             "SELECT terms FROM procedure_enrichment WHERE proc_key='y'",
         ] {
             let h = empty_result_hint(q);
-            assert!(h.contains("search_terms"), "proc-запрос должен звать в search_terms");
-            assert!(h.contains("триграмм"), "должна быть триграммная аргументация (выгода)");
+            assert!(
+                h.contains("search_terms"),
+                "proc-запрос должен звать в search_terms"
+            );
+            assert!(
+                h.contains("триграмм"),
+                "должна быть триграммная аргументация (выгода)"
+            );
         }
         // Запрос к метаданным/связям → общий hint (тоже упоминает search_terms,
         // но как «если искали процедуру», а не как основной совет).
@@ -820,7 +949,10 @@ mod tests {
         // W5: простые формы.
         assert_eq!(sql_limit_value("SELECT 1 FROM t LIMIT 30"), Some(30));
         assert_eq!(sql_limit_value("select 1 from t limit 30;"), Some(30));
-        assert_eq!(sql_limit_value("SELECT 1 FROM t LIMIT 10 OFFSET 5"), Some(10));
+        assert_eq!(
+            sql_limit_value("SELECT 1 FROM t LIMIT 10 OFFSET 5"),
+            Some(10)
+        );
         // Подзапрос: берём последний LIMIT (внешний).
         assert_eq!(
             sql_limit_value("SELECT * FROM (SELECT 1 FROM t LIMIT 100) LIMIT 7"),
@@ -865,9 +997,13 @@ mod tests {
 
     #[test]
     fn searched_proc_tables_detects_procedure_queries() {
-        assert!(searched_proc_tables("SELECT * FROM functions WHERE name LIKE '%X%'"));
+        assert!(searched_proc_tables(
+            "SELECT * FROM functions WHERE name LIKE '%X%'"
+        ));
         assert!(searched_proc_tables("select count(*) from PROC_CALL_GRAPH"));
-        assert!(searched_proc_tables("SELECT terms FROM procedure_enrichment"));
+        assert!(searched_proc_tables(
+            "SELECT terms FROM procedure_enrichment"
+        ));
         assert!(!searched_proc_tables("SELECT * FROM metadata_objects"));
         assert!(!searched_proc_tables("SELECT * FROM data_links"));
     }
@@ -891,7 +1027,10 @@ mod tests {
         .expect("fallback должен вернуть выдачу");
         let results = fb["results"].as_array().unwrap();
         assert!(!results.is_empty());
-        assert!(results[0]["proc_key"].as_str().unwrap().contains("НайтиПоШтрихкоду"));
+        assert!(results[0]["proc_key"]
+            .as_str()
+            .unwrap()
+            .contains("НайтиПоШтрихкоду"));
         // Текстовые params тоже участвуют в термах.
         let fb2 = terms_fallback_for_sql(
             &conn,
@@ -912,7 +1051,8 @@ mod tests {
         )
         .is_none());
         // Слов ≥3 символов не нашлось → None ещё до запроса.
-        assert!(terms_fallback_for_sql(&conn, "SELECT name FROM functions WHERE id = 5", &[])
-            .is_none());
+        assert!(
+            terms_fallback_for_sql(&conn, "SELECT name FROM functions WHERE id = 5", &[]).is_none()
+        );
     }
 }

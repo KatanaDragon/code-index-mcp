@@ -12,11 +12,14 @@
 // ограничивает число одновременно выданных соединений. Возврат соединения в
 // пул — по Drop guard'а (`PooledStorage`).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 
 use super::Storage;
 
@@ -29,6 +32,23 @@ pub const DEFAULT_PER_CONN_CACHE_KIB: usize = 16_384;
 /// а не превратится в `SQLITE_BUSY` (по умолчанию busy_timeout=0 — без ожидания).
 pub const DEFAULT_BUSY_TIMEOUT_MS: u32 = 5_000;
 
+tokio::task_local! {
+    /// Метка текущей выдачи соединения — «инструмент|репо».
+    ///
+    /// Ставит обработчик вызова инструмента (`CodeIndexServer::call_tool`), чтобы
+    /// предупреждение о затянувшейся выдаче называло виновника по имени, а не
+    /// оставалось безымянным. Вне области видимости (тесты, служебные пути) метки
+    /// нет — учёт покажет «без метки».
+    pub static CHECKOUT_LABEL: String;
+}
+
+/// Порог, после которого выдача соединения считается затянувшейся, — 60 секунд.
+///
+/// Самые долгие законные запросы ограничены 8 секундами (`bsl_sql`,
+/// `find_references`, `get_data_links`, `get_object_profile`) — порог взят с
+/// большим запасом.
+pub const LONG_CHECKOUT_WARN: Duration = Duration::from_secs(60);
+
 /// Параметры пула на репозиторий.
 #[derive(Debug, Clone, Copy)]
 pub struct PoolConfig {
@@ -38,6 +58,8 @@ pub struct PoolConfig {
     pub cache_kib: usize,
     /// busy_timeout соединения, мс.
     pub busy_timeout_ms: u32,
+    /// Оставлять одно соединение вне лимита широких поисков.
+    pub reserve_for_short_requests: bool,
 }
 
 impl Default for PoolConfig {
@@ -46,6 +68,7 @@ impl Default for PoolConfig {
             max_size: DEFAULT_POOL_SIZE,
             cache_kib: DEFAULT_PER_CONN_CACHE_KIB,
             busy_timeout_ms: DEFAULT_BUSY_TIMEOUT_MS,
+            reserve_for_short_requests: false,
         }
     }
 }
@@ -64,6 +87,16 @@ impl PoolConfig {
     }
 }
 
+/// Учёт одной выдачи соединения: кто держит и с какого момента.
+struct Checkout {
+    /// Метка вызова — «инструмент|репо» (см. [`CHECKOUT_LABEL`]).
+    label: String,
+    /// Момент, когда соединение выдали.
+    since: Instant,
+    /// Предупреждение о затянувшейся выдаче уже записано (пишем один раз на выдачу).
+    reported: bool,
+}
+
 /// Пул соединений к одной БД индекса.
 pub struct StoragePool {
     /// Путь к `index.db`. `None` — режим единственного предзагруженного
@@ -72,8 +105,17 @@ pub struct StoragePool {
     /// Свободные соединения. `std::sync::Mutex` — держим микросекунды (pop/push),
     /// across-await не блокируется.
     idle: Mutex<Vec<Storage>>,
+    /// Учёт выданных соединений: номер выдачи → кто и когда держит.
+    checkouts: Mutex<HashMap<u64, Checkout>>,
+    /// Источник номеров выдач (ключи `checkouts`).
+    next_checkout: AtomicU64,
     /// Ограничивает число одновременно выданных соединений = `cfg.max_size`.
     sem: Arc<Semaphore>,
+    /// Широкие поиски могут занять на одно соединение меньше размера пула.
+    heavy_searches: Option<Arc<Semaphore>>,
+    /// Соединение для чтений состояния индекса ([`read_state`](Self::read_state)),
+    /// вне `sem`.
+    state_conn: AsyncMutex<Option<Storage>>,
     cfg: PoolConfig,
 }
 
@@ -87,7 +129,12 @@ impl StoragePool {
         Ok(Arc::new(Self {
             db_path: Some(db_path.to_path_buf()),
             idle: Mutex::new(vec![first]),
+            checkouts: Mutex::new(HashMap::new()),
+            next_checkout: AtomicU64::new(0),
             sem: Arc::new(Semaphore::new(cfg.max_size)),
+            heavy_searches: (cfg.reserve_for_short_requests && cfg.max_size > 1)
+                .then(|| Arc::new(Semaphore::new(cfg.max_size - 1))),
+            state_conn: AsyncMutex::new(None),
             cfg,
         }))
     }
@@ -99,7 +146,11 @@ impl StoragePool {
         Arc::new(Self {
             db_path: None,
             idle: Mutex::new(vec![storage]),
+            checkouts: Mutex::new(HashMap::new()),
+            next_checkout: AtomicU64::new(0),
             sem: Arc::new(Semaphore::new(1)),
+            heavy_searches: None,
+            state_conn: AsyncMutex::new(None),
             cfg: PoolConfig {
                 max_size: 1,
                 ..PoolConfig::default()
@@ -124,10 +175,54 @@ impl StoragePool {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Захватить замок учёта выданных соединений — той же политикой, что
+    /// `lock_idle` (отравление переживаем).
+    fn lock_checkouts(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Checkout>> {
+        self.checkouts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// База для сообщений журнала: путь к `index.db` либо «в памяти».
+    fn db_label(&self) -> String {
+        match &self.db_path {
+            Some(p) => p.display().to_string(),
+            None => "в памяти".to_string(),
+        }
+    }
+
     /// Взять соединение. Ждёт свободный permit (одновременно не более
     /// `max_size`), переиспользует idle-соединение либо лениво открывает новое
     /// (только если задан `db_path`). Гость возвращает соединение в пул по Drop.
     pub async fn get(self: &Arc<Self>) -> Result<PooledStorage> {
+        self.checkout(None).await
+    }
+
+    pub(crate) fn reserves_connection_for_short_reads(&self) -> bool {
+        self.heavy_searches.is_some()
+    }
+
+    /// Тяжёлый поиск ждёт своей очереди до обращения к общему пулу.
+    pub(crate) async fn get_heavy(self: &Arc<Self>) -> Result<PooledStorage> {
+        self.checkout(self.heavy_searches.as_ref()).await
+    }
+
+    async fn checkout(
+        self: &Arc<Self>,
+        heavy_searches: Option<&Arc<Semaphore>>,
+    ) -> Result<PooledStorage> {
+        // Долгие выдачи проверяем ДО ожидания семафора: если все соединения
+        // выданы и зависли, ожидание здесь бесконечно, и предупреждение должно
+        // прозвучать раньше.
+        self.report_long_checkouts();
+
+        let heavy_permit = match heavy_searches {
+            Some(limit) => Some(Arc::clone(limit).acquire_owned().await.map_err(|_| {
+                anyhow!("очередь тяжёлых поисков закрыта — сервер выдачи останавливается")
+            })?),
+            None => None,
+        };
+
         // Семафор закрывается только при остановке сервера выдачи. Это штатное
         // завершение, а не нарушенный инвариант: отдаём ошибку вызывающему,
         // паника здесь маскировала бы настоящие аварии в журнале.
@@ -148,11 +243,116 @@ impl StoragePool {
             }
         };
 
+        // Номер выдачи — ключ учёта «кто держит соединение».
+        let checkout_id = self.next_checkout.fetch_add(1, Ordering::Relaxed);
+        let label = CHECKOUT_LABEL
+            .try_with(|l| l.clone())
+            .unwrap_or_else(|_| "без метки".to_string());
+        self.lock_checkouts().insert(
+            checkout_id,
+            Checkout {
+                label,
+                since: Instant::now(),
+                reported: false,
+            },
+        );
+
         Ok(PooledStorage {
             storage: Some(storage),
             pool: Arc::clone(self),
+            checkout_id,
             _permit: permit,
+            _heavy_permit: heavy_permit,
         })
+    }
+
+    /// Короткое чтение состояния индекса (версия данных, пуст ли индекс, готов ли
+    /// слой надстройки) на отдельном соединении, без ожидания [`get`](Self::get):
+    /// иначе отметка на готовом ответе, в том числе из кэша, и `health` стоят в
+    /// очереди за тяжёлыми поисками, которые заняли все `max_size` соединений.
+    ///
+    /// Соединение одно на пул, открывается при первом вызове, вызовы идут по
+    /// одному; кэш страниц у него маленький - читаются единицы строк. Соединение
+    /// с незакрытым чтением или транзакцией не возвращается в слот, как и в
+    /// [`PooledStorage`]: следующий вызов откроет новое. Если открыть не удалось,
+    /// чтение идёт через обычную выдачу - не хуже, чем раньше. Пул одного
+    /// предзагруженного соединения (`db_path` нет) тоже читает через выдачу.
+    pub(crate) async fn read_state<T>(
+        self: &Arc<Self>,
+        read: impl FnOnce(&Storage) -> T,
+    ) -> Result<T> {
+        self.report_long_checkouts();
+        let Some(path) = &self.db_path else {
+            let storage = self.get().await?;
+            return Ok(read(&storage));
+        };
+        let mut slot = self.state_conn.lock().await;
+        let storage = match slot.take() {
+            Some(storage) => storage,
+            None => match open_state_conn(path, &self.cfg) {
+                Ok(storage) => storage,
+                Err(e) => {
+                    drop(slot);
+                    tracing::warn!(
+                        "соединение для чтения состояния не открылось (база: {}): {:#}; \
+                         читаю через общую очередь",
+                        self.db_label(),
+                        e
+                    );
+                    let storage = self.get().await?;
+                    return Ok(read(&storage));
+                }
+            },
+        };
+        let value = read(&storage);
+        if conn_is_clean(&storage) {
+            *slot = Some(storage);
+        } else {
+            tracing::warn!(
+                "соединение для чтения состояния осталось с незакрытым чтением (база: {}) - \
+                 закрываю, следующее чтение откроет новое",
+                self.db_label()
+            );
+        }
+        Ok(value)
+    }
+
+    /// Записать в журнал выдачи, которые держат соединение дольше
+    /// [`LONG_CHECKOUT_WARN`]. Про каждую выдачу — ровно один раз, иначе журнал
+    /// забьётся повторами на каждом `get`.
+    fn report_long_checkouts(&self) {
+        let db = self.db_label();
+        let mut checkouts = self.lock_checkouts();
+        for c in checkouts.values_mut() {
+            if c.reported {
+                continue;
+            }
+            let age = c.since.elapsed();
+            if age < LONG_CHECKOUT_WARN {
+                continue;
+            }
+            c.reported = true;
+            tracing::warn!(
+                "соединение выдано {}с назад (база: {}, метка «{}»): пока соединение держит \
+                 незакрытое чтение, демон не может схлопнуть журнал WAL этой базы",
+                age.as_secs(),
+                db,
+                c.label
+            );
+        }
+    }
+
+    /// Выдачи, которые держат соединение дольше `older_than`: метка и возраст.
+    /// Для тестов и диагностики (в журнал пишет `report_long_checkouts`).
+    pub fn long_checkouts(&self, older_than: Duration) -> Vec<(String, Duration)> {
+        let checkouts = self.lock_checkouts();
+        checkouts
+            .values()
+            .filter_map(|c| {
+                let age = c.since.elapsed();
+                (age >= older_than).then(|| (c.label.clone(), age))
+            })
+            .collect()
     }
 }
 
@@ -161,7 +361,10 @@ impl StoragePool {
 pub struct PooledStorage {
     storage: Option<Storage>,
     pool: Arc<StoragePool>,
+    /// Номер выдачи — ключ записи в учёте пула (`StoragePool::checkouts`).
+    checkout_id: u64,
     _permit: OwnedSemaphorePermit,
+    _heavy_permit: Option<OwnedSemaphorePermit>,
 }
 
 impl std::ops::Deref for PooledStorage {
@@ -173,15 +376,82 @@ impl std::ops::Deref for PooledStorage {
     }
 }
 
+/// Чисто ли соединение перед возвратом в пул: не в транзакции и без незакрытого
+/// запроса. Всё прочее — незакрытое чтение, из-за которого демон не может
+/// схлопнуть журнал WAL этой базы.
+/// Соединение для [`StoragePool::read_state`]: как у пула, но с маленьким кэшем
+/// страниц - оно читает единицы строк, и граница памяти пула не растёт.
+fn open_state_conn(db_path: &Path, cfg: &PoolConfig) -> Result<Storage> {
+    let storage = open_conn(db_path, cfg)?;
+    storage
+        .conn()
+        .execute_batch("PRAGMA cache_size=-256;")
+        .with_context(|| format!("PRAGMA соединения состояния: {}", db_path.display()))?;
+    Ok(storage)
+}
+
+fn conn_is_clean(storage: &Storage) -> bool {
+    storage.conn().is_autocommit() && !storage.conn().is_busy()
+}
+
 impl Drop for PooledStorage {
     fn drop(&mut self) {
+        // Снять запись учёта и, если соединение держали дольше порога, записать
+        // в журнал — именно эта строка назовёт виновника незакрытого чтения.
+        let checkout = self.pool.lock_checkouts().remove(&self.checkout_id);
+        let label = match checkout {
+            Some(c) => {
+                let held = c.since.elapsed();
+                if held >= LONG_CHECKOUT_WARN {
+                    tracing::warn!(
+                        "затянувшаяся выдача соединения: база {}, метка «{}», держали {}с",
+                        self.pool.db_label(),
+                        c.label,
+                        held.as_secs()
+                    );
+                }
+                c.label
+            }
+            None => "без метки".to_string(),
+        };
+
         if let Some(s) = self.storage.take() {
-            // Вернуть соединение в пул. Отравление замка переживаем той же
-            // политикой, что и при взятии (см. `lock_idle`): соединение
-            // возвращается в список, а не теряется.
-            self.pool.lock_idle().push(s);
+            // Соединение с незакрытым чтением в пул не возвращаем: оно не даст
+            // демону схлопнуть журнал WAL. Сначала пробуем вылечить.
+            if !conn_is_clean(&s) {
+                tracing::warn!(
+                    "соединение вернули с незакрытым чтением (база: {}, метка «{}») — \
+                     сбрасываю кэш запросов и откатываю транзакцию",
+                    self.pool.db_label(),
+                    label
+                );
+                s.conn().flush_prepared_statement_cache();
+                if !s.conn().is_autocommit() {
+                    // Откат — последняя попытка вылечить соединение, а не
+                    // самостоятельная операция: ошибку не поднимаем.
+                    let _ = s.conn().execute_batch("ROLLBACK");
+                }
+            }
+            if !conn_is_clean(&s) && self.pool.db_path.is_some() {
+                // Файловый пул: грязное соединение НЕ возвращаем — оно закроется
+                // на выходе из функции, а пул откроет новое лениво.
+                tracing::warn!(
+                    "соединение всё ещё держит незакрытое чтение (база: {}, метка «{}») — \
+                     закрываю его, пул откроет новое",
+                    self.pool.db_label(),
+                    label
+                );
+            } else {
+                // Вернуть соединение в пул. Отравление замка переживаем той же
+                // политикой, что и при взятии (см. `lock_idle`): соединение
+                // возвращается в список, а не теряется.
+                //
+                // Пул единственного соединения (`db_path` не задан) отдаёт
+                // соединение как есть: выбросив его, пул опустеет навсегда.
+                self.pool.lock_idle().push(s);
+            }
         }
-        // permit освобождается автоматически при Drop _permit.
+        // После возврата соединения автоматически освобождаются оба разрешения.
     }
 }
 
@@ -210,6 +480,9 @@ mod tests {
 
     #[tokio::test]
     async fn pool_reuses_and_parallelizes() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
         // Готовим файловую БД с минимальной схемой (open_file создаёт схему).
         let tmp = tempfile::TempDir::new().unwrap();
         let db_path = tmp.path().join("index.db");
@@ -219,6 +492,7 @@ mod tests {
             max_size: 2,
             cache_kib: 4096,
             busy_timeout_ms: 1000,
+            reserve_for_short_requests: true,
         };
         let pool = StoragePool::open_file_readonly(&db_path, cfg).unwrap();
 
@@ -234,6 +508,35 @@ mod tests {
         // После возврата соединения переиспользуются (idle не пуст).
         let c = pool.get().await.unwrap();
         let _ = c.conn().execute_batch("SELECT 1;");
+        drop(c);
+
+        let heavy = pool.get_heavy().await.unwrap();
+        let mut queued_heavy = Box::pin(pool.get_heavy());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(queued_heavy.as_mut().poll(&mut cx).is_pending());
+        let mut short_query = Box::pin(pool.get());
+        let Poll::Ready(Ok(short)) = short_query.as_mut().poll(&mut cx) else {
+            panic!("ожидающий тяжёлый поиск занял место для короткого запроса")
+        };
+        drop(short);
+        drop(heavy);
+        let Poll::Ready(Ok(next_heavy)) = queued_heavy.as_mut().poll(&mut cx) else {
+            panic!("разрешение на тяжёлый поиск не вернулось вместе с соединением")
+        };
+        drop(next_heavy);
+
+        let a = pool.get().await.unwrap();
+        let b = pool.get().await.unwrap();
+        let mut cancelled = Box::pin(pool.get_heavy());
+        assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+        drop(cancelled);
+        drop(a);
+        let mut next_heavy = Box::pin(pool.get_heavy());
+        assert!(matches!(
+            next_heavy.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(_))
+        ));
+        drop(b);
     }
 
     /// Отравить замок списка свободных соединений: поток паникует, удерживая его.
@@ -263,7 +566,10 @@ mod tests {
         let pool = StoragePool::open_file_readonly(&db_path, PoolConfig::default()).unwrap();
         отравить_замок(&pool);
 
-        let s = pool.get().await.expect("пул обязан работать на отравленном замке");
+        let s = pool
+            .get()
+            .await
+            .expect("пул обязан работать на отравленном замке");
         s.conn().execute_batch("SELECT 1;").unwrap();
     }
 
@@ -315,6 +621,7 @@ mod tests {
             max_size: 0,
             cache_kib: 0,
             busy_timeout_ms: 0,
+            ..PoolConfig::default()
         }
         .sanitized();
         assert_eq!(cfg.max_size, 1);
@@ -344,11 +651,13 @@ mod tests {
             max_size: 2,
             cache_kib: 4096,
             busy_timeout_ms: 1000,
+            ..PoolConfig::default()
         };
         let pool = StoragePool::open_file_readonly(&db_path, cfg).unwrap();
+        assert!(!pool.reserves_connection_for_short_reads());
 
         // «Тяжёлый» держатель: берёт соединение и держит 300 мс.
-        let held = pool.get().await.unwrap();
+        let held = pool.get_heavy().await.unwrap();
         let holder = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
             drop(held);
@@ -356,7 +665,7 @@ mod tests {
 
         // Второй запрос получает соединение, не дожидаясь первого.
         let start = Instant::now();
-        let other = pool.get().await.unwrap();
+        let other = pool.get_heavy().await.unwrap();
         let elapsed = start.elapsed();
         let _ = other.conn().execute_batch("SELECT 1;");
         assert!(
@@ -382,17 +691,19 @@ mod tests {
             max_size: 1,
             cache_kib: 4096,
             busy_timeout_ms: 1000,
+            reserve_for_short_requests: true,
         };
         let pool = StoragePool::open_file_readonly(&db_path, cfg).unwrap();
+        assert!(!pool.reserves_connection_for_short_reads());
 
-        let held = pool.get().await.unwrap();
+        let held = pool.get_heavy().await.unwrap();
         let holder = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
             drop(held);
         });
 
         let start = Instant::now();
-        let other = pool.get().await.unwrap();
+        let other = pool.get_heavy().await.unwrap();
         let elapsed = start.elapsed();
         drop(other);
         assert!(
@@ -402,5 +713,217 @@ mod tests {
         );
 
         holder.await.unwrap();
+    }
+
+    /// Служебное чтение не ждёт выдачи: все соединения пула заняты, а версия
+    /// данных читается сразу.
+    #[tokio::test]
+    async fn service_read_does_not_wait_for_busy_pool() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("index.db");
+        Storage::open_file(&db_path).unwrap();
+        let cfg = PoolConfig {
+            max_size: 1,
+            cache_kib: 4096,
+            busy_timeout_ms: 1000,
+            ..PoolConfig::default()
+        };
+        let pool = StoragePool::open_file_readonly(&db_path, cfg).unwrap();
+
+        let held = pool.get().await.unwrap();
+        let status = tokio::time::timeout(
+            Duration::from_secs(5),
+            pool.read_state(|s| s.data_version_status()),
+        )
+        .await
+        .expect("служебное чтение ждало занятый пул")
+        .unwrap();
+        // Обычная выдача по-прежнему ждёт: соединение пула держит `held`.
+        assert!(tokio::time::timeout(Duration::from_millis(200), pool.get())
+            .await
+            .is_err());
+        drop(held);
+        // Прочитано то же, что через обычную выдачу.
+        let pooled = pool.get().await.unwrap().data_version_status();
+        assert_eq!(format!("{status:?}"), format!("{pooled:?}"));
+    }
+
+    /// Чтение состояния видит запись, сделанную после открытия его соединения,
+    /// и не держит журнал WAL; соединение, оставленное с незакрытым чтением, в
+    /// слот не возвращается.
+    #[tokio::test]
+    async fn state_read_sees_new_writes_and_does_not_hold_wal() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("index.db");
+        let writer = Storage::open_file(&db_path).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            writer
+                .conn()
+                .execute(
+                    "INSERT INTO files (path, content_hash, language) VALUES (?1, 'h', 'text')",
+                    rusqlite::params![name],
+                )
+                .unwrap();
+        }
+        let cfg = PoolConfig {
+            max_size: 1,
+            cache_kib: 4096,
+            busy_timeout_ms: 1000,
+            ..PoolConfig::default()
+        };
+        let pool = StoragePool::open_file_readonly(&db_path, cfg).unwrap();
+        let stale = |pool: Arc<StoragePool>| async move {
+            pool.read_state(|s| s.data_version_status().stale)
+                .await
+                .unwrap()
+        };
+
+        assert!(stale(Arc::clone(&pool)).await);
+        writer
+            .set_data_version(Storage::INDEX_DATA_VERSION)
+            .unwrap();
+        assert!(!stale(Arc::clone(&pool)).await);
+
+        // Строки не закрыты (`forget`): запрос остаётся несброшенным.
+        pool.read_state(|s| {
+            let mut stmt = s.conn().prepare_cached("SELECT path FROM files").unwrap();
+            let mut rows = stmt.query([]).unwrap();
+            rows.next().unwrap();
+            std::mem::forget(rows);
+        })
+        .await
+        .unwrap();
+        let checkpoint = rusqlite::Connection::open(&db_path).unwrap();
+        checkpoint.execute_batch("PRAGMA busy_timeout=0;").unwrap();
+        let busy: i64 = checkpoint
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(busy, 0, "журнал WAL держит соединение состояния");
+        assert!(!stale(Arc::clone(&pool)).await);
+    }
+
+    /// Метка выдачи: `CHECKOUT_LABEL` (её ставит `call_tool`) попадает в учёт
+    /// пула, а вне области видимости выдача видна как «без метки».
+    #[tokio::test]
+    async fn метка_выдачи_попадает_в_учёт() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("index.db");
+        Storage::open_file(&db_path).unwrap();
+
+        let pool = StoragePool::open_file_readonly(&db_path, PoolConfig::default()).unwrap();
+
+        CHECKOUT_LABEL
+            .scope("grep_code|demo".to_string(), async {
+                let s = pool.get().await.unwrap();
+                let held = pool.long_checkouts(Duration::ZERO);
+                assert_eq!(held.len(), 1, "выдача одна");
+                assert_eq!(held[0].0, "grep_code|demo", "метка — инструмент|репо");
+                drop(s);
+                assert!(
+                    pool.long_checkouts(Duration::ZERO).is_empty(),
+                    "после освобождения учёт пуст"
+                );
+            })
+            .await;
+
+        // Вне области видимости метки нет — учёт показывает заглушку.
+        let s = pool.get().await.unwrap();
+        let held = pool.long_checkouts(Duration::ZERO);
+        assert_eq!(held.len(), 1, "выдача одна");
+        assert_eq!(held[0].0, "без метки");
+        drop(s);
+    }
+
+    /// Незакрытая транзакция не должна уезжать обратно в пул: соединение в
+    /// транзакции не даст демону схлопнуть журнал WAL.
+    #[tokio::test]
+    async fn транзакция_не_уезжает_в_пул() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("index.db");
+        Storage::open_file(&db_path).unwrap();
+
+        let cfg = PoolConfig {
+            max_size: 1,
+            cache_kib: 4096,
+            busy_timeout_ms: 1000,
+            ..PoolConfig::default()
+        };
+        let pool = StoragePool::open_file_readonly(&db_path, cfg).unwrap();
+
+        let s = pool.get().await.unwrap();
+        s.conn().execute_batch("BEGIN").unwrap();
+        let n: i64 = s
+            .conn()
+            .query_row("SELECT count(*) FROM files", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "база пуста");
+        assert!(!s.conn().is_autocommit(), "внутри транзакции");
+        drop(s);
+
+        let s = pool.get().await.unwrap();
+        assert!(
+            s.conn().is_autocommit(),
+            "соединение вернулось в пул внутри незакрытой транзакции"
+        );
+    }
+
+    /// Главный сценарий утечки: запрос, возвращённый в кэш соединения
+    /// несброшенным (`prepare_cached` не сбрасывает запрос), держит открытое
+    /// чтение — журнал WAL базы не схлопывается.
+    #[tokio::test]
+    async fn несброшенный_запрос_не_держит_wal() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("index.db");
+
+        // Засеять ≥2 строки в `files` до открытия пула: запросу нужно отдать
+        // строку и остаться в полёте.
+        {
+            let storage = Storage::open_file(&db_path).unwrap();
+            for name in ["a.txt", "b.txt"] {
+                storage
+                    .conn()
+                    .execute(
+                        "INSERT INTO files (path, content_hash, language) VALUES (?1, 'h', 'text')",
+                        rusqlite::params![name],
+                    )
+                    .unwrap();
+            }
+        }
+
+        let cfg = PoolConfig {
+            max_size: 1,
+            cache_kib: 4096,
+            busy_timeout_ms: 1000,
+            ..PoolConfig::default()
+        };
+        let pool = StoragePool::open_file_readonly(&db_path, cfg).unwrap();
+
+        let s = pool.get().await.unwrap();
+        let mut stmt = s.conn().prepare_cached("SELECT path FROM files").unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let first: String = rows.next().unwrap().unwrap().get(0).unwrap();
+        assert!(first == "a.txt" || first == "b.txt", "прочитали: {first}");
+        // Строки НЕ закрываем (`std::mem::forget` пропускает сброс запроса):
+        // запрос остаётся несброшенным и уходит в кэш соединения в том же виде.
+        std::mem::forget(rows);
+        drop(stmt);
+        drop(s);
+
+        // Соединение вернулось в пул чистым — незакрытого чтения в нём нет.
+        let s = pool.get().await.unwrap();
+        assert!(
+            !s.conn().is_busy(),
+            "соединение вернулось в пул с несброшенным запросом"
+        );
+        drop(s);
+
+        // Пишущее соединение к тому же файлу с нулевым ожиданием: checkpoint
+        // проходит сразу — чтение действительно закрыто.
+        let writer = rusqlite::Connection::open(&db_path).unwrap();
+        writer.execute_batch("PRAGMA busy_timeout=0;").unwrap();
+        let busy: i64 = writer
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(busy, 0, "журнал WAL не схлопнулся: чтение всё ещё открыто");
     }
 }

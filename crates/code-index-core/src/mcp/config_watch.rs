@@ -15,20 +15,23 @@
 // этапа 1.8 (auto-detect при старте). MCP-сервер же без notify зависел
 // бы от ручного рестарта, поэтому именно тут file-watch критичен.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
 use notify_debouncer_full::{
     new_debouncer,
-    notify::{EventKind, RecommendedWatcher, RecursiveMode},
+    notify::{RecommendedWatcher, RecursiveMode},
     DebounceEventResult, Debouncer, RecommendedCache,
 };
 use tokio::sync::mpsc;
 
 use super::CodeIndexServer;
 use crate::daemon_core::config;
+use crate::federation::reload::{absolute_path, ServeConfigReloader};
+use crate::mcp::RepoGitConfig;
+use crate::watcher::is_config_change;
 
 /// Запускает background task, отслеживающий изменения `daemon.toml`.
 /// Возвращает `JoinHandle`, по которому caller может дождаться завершения
@@ -51,6 +54,7 @@ pub fn spawn_watch(
 /// Внутренний event-loop. Вынесен отдельной функцией, чтобы `?` ловило
 /// ошибки в одном месте и task мог их залогировать.
 async fn run_watch(server: CodeIndexServer, daemon_toml_path: PathBuf) -> Result<()> {
+    let daemon_toml_path = absolute_path(&daemon_toml_path)?;
     if !daemon_toml_path.exists() {
         tracing::warn!(
             "config_watch: {} не существует на момент старта watcher'а; \
@@ -63,7 +67,7 @@ async fn run_watch(server: CodeIndexServer, daemon_toml_path: PathBuf) -> Result
     // (mpsc), debouncer пишет в него из своего thread-pool, наш async-task
     // читает через `recv().await`.
     let (tx, mut rx) = mpsc::channel::<DebounceEventResult>(16);
-    let _debouncer = build_debouncer(&daemon_toml_path, tx)?;
+    let _debouncer = build_debouncer(vec![daemon_toml_path.clone()], tx)?;
 
     tracing::info!(
         "config_watch: отслеживаю изменения {} (debounce 500мс)",
@@ -83,9 +87,7 @@ async fn run_watch(server: CodeIndexServer, daemon_toml_path: PathBuf) -> Result
                 // конкретный kind — на Windows write часто приходит как
                 // Modify(Any), на Linux может быть и Create при atomic-rename.
                 if !events.is_empty() {
-                    if let Err(e) =
-                        reload_from_disk(&server, &daemon_toml_path).await
-                    {
+                    if let Err(e) = reload_from_disk(&server, &daemon_toml_path).await {
                         tracing::warn!(
                             "config_watch: не удалось применить изменения {}: {}",
                             daemon_toml_path.display(),
@@ -104,11 +106,41 @@ async fn run_watch(server: CodeIndexServer, daemon_toml_path: PathBuf) -> Result
     Ok(())
 }
 
-/// Событие достойно перечитывания конфига? Да — только если это правка
-/// самого `daemon.toml`, а не события по соседним файлам каталога и не
-/// событие доступа (открытие/закрытие на чтение).
-fn is_config_change(kind: &EventKind, paths: &[PathBuf], target: &Path) -> bool {
-    !matches!(kind, EventKind::Access(_)) && paths.iter().any(|p| p == target)
+/// Запустить единый watcher пары федеративных конфигов.
+pub fn spawn_federated_watch(reloader: ServeConfigReloader) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if let Err(e) = run_federated_watch(reloader).await {
+            tracing::error!("config_watch федерации завершился с ошибкой: {}", e);
+        }
+    })
+}
+
+async fn run_federated_watch(reloader: ServeConfigReloader) -> Result<()> {
+    let targets = vec![
+        reloader.serve_path().to_path_buf(),
+        reloader.daemon_path().to_path_buf(),
+    ];
+    let (tx, mut rx) = mpsc::channel::<DebounceEventResult>(16);
+    let _debouncer = build_debouncer(targets.clone(), tx)?;
+    tracing::info!(
+        "config_watch: отслеживаю изменения {} и {} (debounce 500мс)",
+        targets[0].display(),
+        targets[1].display()
+    );
+    while let Some(event) = rx.recv().await {
+        match event {
+            Ok(events) if !events.is_empty() => {
+                reloader.reload().await;
+            }
+            Ok(_) => {}
+            Err(errors) => {
+                for err in errors {
+                    tracing::warn!("config_watch: notify error: {}", err);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Собрать `Debouncer` и подписать его на родительскую директорию
@@ -116,19 +148,20 @@ fn is_config_change(kind: &EventKind, paths: &[PathBuf], target: &Path) -> bool 
 /// что atomic-rename редактора (написать в .tmp → rename) удаляет
 /// inode исходного файла и watch на нём перестаёт срабатывать.
 fn build_debouncer(
-    daemon_toml_path: &Path,
+    targets: Vec<PathBuf>,
     tx: mpsc::Sender<DebounceEventResult>,
 ) -> Result<Debouncer<RecommendedWatcher, RecommendedCache>> {
-    let parent = daemon_toml_path
-        .parent()
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "config_watch: у пути {} нет parent — не на что подписываться",
-                daemon_toml_path.display()
-            )
-        })?
-        .to_path_buf();
-    let target = daemon_toml_path.to_path_buf();
+    let parents: BTreeSet<PathBuf> = targets
+        .iter()
+        .map(|target| {
+            target.parent().map(Path::to_path_buf).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "config_watch: у пути {} нет parent — не на что подписываться",
+                    target.display()
+                )
+            })
+        })
+        .collect::<Result<_>>()?;
 
     let mut debouncer = new_debouncer(
         Duration::from_millis(500),
@@ -148,7 +181,7 @@ fn build_debouncer(
             let filtered: DebounceEventResult = match res {
                 Ok(events) => Ok(events
                     .into_iter()
-                    .filter(|e| is_config_change(&e.kind, &e.paths, &target))
+                    .filter(|e| is_config_change(&e.kind, &e.paths, &targets))
                     .collect()),
                 Err(errors) => Err(errors),
             };
@@ -158,9 +191,17 @@ fn build_debouncer(
         },
     )?;
 
-    debouncer
-        .watch(parent.as_path(), RecursiveMode::NonRecursive)
-        .map_err(|e| anyhow::anyhow!("config_watch: не удалось watch '{}': {}", parent.display(), e))?;
+    for parent in parents {
+        debouncer
+            .watch(parent.as_path(), RecursiveMode::NonRecursive)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "config_watch: не удалось watch '{}': {}",
+                    parent.display(),
+                    e
+                )
+            })?;
+    }
     Ok(debouncer)
 }
 
@@ -190,17 +231,41 @@ async fn reload_from_disk(server: &CodeIndexServer, daemon_toml_path: &Path) -> 
     }
     let cfg = config::load_from(daemon_toml_path)?;
 
-    // Собираем множество активных языков. У записи без `language` язык
+    let languages = path_languages(&cfg);
+    // Язык и процессор записей — до подмены инструментов: инструмент языка,
+    // вызванный сразу после перечитки, должен застать привязанный процессор.
+    server.apply_repo_languages(&languages);
+    // Git-слой применяется тем же проходом: снятый бит и исчезнувшая
+    // настройка алиаса возвращают локальную запись в выключенное состояние.
+    // Сам git здесь не проверяется — неправильный git_path даёт ошибку
+    // инструмента, а не отказ перечитывания конфигурации.
+    server.apply_repo_git_configs(&path_git_configs(&cfg));
+    let active: BTreeSet<String> = languages.into_values().collect();
+
+    tracing::info!(
+        "config_watch: перечитан {}, активные языки: {:?}",
+        daemon_toml_path.display(),
+        active.iter().collect::<Vec<_>>()
+    );
+    server.reload_extensions(active).await;
+    Ok(())
+}
+
+/// Язык каждой записи `[[paths]]` по её алиасу (`effective_alias`): явный
+/// `language` или автоопределение по корню — тем же способом, каким поле
+/// заполняет демон. Записи, язык которых не определился, в карту не входят.
+pub(crate) fn path_languages(cfg: &config::DaemonFileConfig) -> BTreeMap<String, String> {
+    // Собираем язык каждой записи. У записи без `language` язык
     // определяем сами — тем же способом, каким его заполняет демон при
     // старте. Раньше такие записи просто пропускались, и получалось так:
     // конфигурация 1С подключена, а одиннадцать инструментов 1С в перечне
     // отсутствуют, потому что демон на этом файле ещё не отработал и поле
     // не дописал. Со стороны это выглядит как «инструментов нет вовсе».
-    let mut active = BTreeSet::new();
+    let mut languages = BTreeMap::new();
     for entry in &cfg.paths {
         match &entry.language {
             Some(lang) => {
-                active.insert(lang.clone());
+                languages.insert(entry.effective_alias(), lang.clone());
             }
             None => {
                 // I/O-чтение для detect_language (обход маркеров корня).
@@ -211,19 +276,49 @@ async fn reload_from_disk(server: &CodeIndexServer, daemon_toml_path: &Path) -> 
                         entry.path.display(),
                         lang
                     );
-                    active.insert(lang.to_string());
+                    languages.insert(entry.effective_alias(), lang.to_string());
                 }
             }
         }
     }
 
-    tracing::info!(
-        "config_watch: перечитан {}, активные языки: {:?}",
-        daemon_toml_path.display(),
-        active.iter().collect::<Vec<_>>()
-    );
-    server.reload_extensions(active).await;
-    Ok(())
+    languages
+}
+
+/// Множество активных языков для федеративного перечитывателя — те же
+/// языки, что у записей в [`path_languages`].
+pub(crate) fn active_languages(cfg: &config::DaemonFileConfig) -> BTreeSet<String> {
+    path_languages(cfg).into_values().collect()
+}
+
+/// Настройки git-слоя каждой записи `[[paths]]` по её алиасу.
+///
+/// Эффективное включение — только `git = true`. `git_path` без включения
+/// игнорируется с предупреждением: иначе оператор считал бы, что инструменты
+/// работают, а узел молча оставался выключенным.
+pub(crate) fn path_git_configs(cfg: &config::DaemonFileConfig) -> BTreeMap<String, RepoGitConfig> {
+    let mut configs = BTreeMap::new();
+    for entry in &cfg.paths {
+        let enabled = entry.git == Some(true);
+        if entry.git_path.is_some() && !enabled {
+            tracing::warn!(
+                "config_watch: у {} задан git_path, но git не включён (нужно git = true) — путь игнорируется",
+                entry.path.display()
+            );
+        }
+        configs.insert(
+            entry.effective_alias(),
+            RepoGitConfig {
+                enabled,
+                git_path: if enabled {
+                    entry.git_path.clone()
+                } else {
+                    None
+                },
+            },
+        );
+    }
+    configs
 }
 
 #[cfg(test)]
@@ -279,6 +374,7 @@ mod tests {
             language: None,
             processor: None,
             unavailable: None,
+            git_config: Default::default(),
         }
     }
 
@@ -327,13 +423,81 @@ mod tests {
         );
     }
 
+    /// Перечитка `daemon.toml` проставляет язык И процессор записи, у которой
+    /// `language` не задан явно, — иначе инструменты языка, взятые из
+    /// перечня, работали бы без привязок. Remote-записи не трогаются.
+    #[tokio::test]
+    async fn перечитка_проставляет_язык_и_процессор_локальной_записи() {
+        let tmp = TempDir::new().unwrap();
+
+        // «Репозиторий» с признаком языка в корне.
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::File::create(repo.join("Configuration.xml")).unwrap();
+
+        // Конфигурация без `language` — язык должен определиться сам.
+        let cfg_path = tmp.path().join("daemon.toml");
+        let mut f = std::fs::File::create(&cfg_path).unwrap();
+        write!(
+            f,
+            "[[paths]]\npath = '{}'\nalias = 'stand'\n",
+            repo.canonicalize().unwrap().display()
+        )
+        .unwrap();
+        drop(f);
+
+        let mut repos = BTreeMap::new();
+        repos.insert(
+            "stand".to_string(),
+            RepoEntry {
+                root_path: Some(repo),
+                storage: None,
+                ip: LEGACY_OWN_IP.to_string(),
+                port: crate::federation::client::DEFAULT_REMOTE_PORT,
+                is_local: true,
+                language: None,
+                processor: None,
+                unavailable: None,
+                git_config: Default::default(),
+            },
+        );
+        repos.insert("remote".to_string(), dummy_repo());
+        let mut registry = ProcessorRegistry::new();
+        registry.register(StdArc::new(FakeBslProcessor));
+        let server = CodeIndexServer::with_repos_and_registry(repos, registry);
+
+        assert!(
+            server
+                .repos
+                .load()
+                .get("stand")
+                .unwrap()
+                .processor
+                .is_none(),
+            "до перечитки процессор ещё не привязан"
+        );
+
+        reload_from_disk(&server, &cfg_path).await.unwrap();
+
+        let stand = server.repos.load().get("stand").cloned().unwrap();
+        assert_eq!(stand.language, Some("bsl".to_string()));
+        assert_eq!(stand.processor.as_ref().map(|p| p.name()), Some("bsl"));
+
+        let remote = server.repos.load().get("remote").cloned().unwrap();
+        assert!(remote.language.is_none());
+        assert!(remote.processor.is_none());
+    }
+
     /// Событие «файл открыли/закрыли на чтение» не должно считаться
     /// изменением конфига: наше же чтение в `reload_from_disk` порождает
     /// такое событие (Linux inotify подписан на IN_OPEN/IN_CLOSE_NOWRITE),
     /// и без фильтра получалась бесконечная петля перечитывания.
     #[test]
     fn access_events_do_not_trigger_reload() {
-        use notify_debouncer_full::notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind};
+        use notify_debouncer_full::notify::event::{
+            AccessKind, AccessMode, CreateKind, ModifyKind,
+        };
+        use notify_debouncer_full::notify::EventKind;
 
         let target = PathBuf::from("/cfg/daemon.toml");
         let paths = vec![target.clone()];
@@ -341,29 +505,53 @@ mod tests {
         assert!(!is_config_change(
             &EventKind::Access(AccessKind::Open(AccessMode::Read)),
             &paths,
-            &target
+            std::slice::from_ref(&target)
         ));
         assert!(!is_config_change(
             &EventKind::Access(AccessKind::Close(AccessMode::Read)),
             &paths,
-            &target
+            std::slice::from_ref(&target)
         ));
         // Реальная правка — по-прежнему повод перечитать.
         assert!(is_config_change(
             &EventKind::Modify(ModifyKind::Any),
             &paths,
-            &target
+            std::slice::from_ref(&target)
         ));
         assert!(is_config_change(
             &EventKind::Create(CreateKind::File),
             &paths,
-            &target
+            std::slice::from_ref(&target)
         ));
         // Событие по соседнему файлу каталога — не наше дело.
         assert!(!is_config_change(
             &EventKind::Modify(ModifyKind::Any),
             &[PathBuf::from("/cfg/daemon.json")],
-            &target
+            std::slice::from_ref(&target)
+        ));
+    }
+
+    #[test]
+    fn federated_filter_accepts_both_targets_only() {
+        use notify_debouncer_full::notify::event::{AccessKind, AccessMode, ModifyKind};
+        use notify_debouncer_full::notify::EventKind;
+
+        let serve = PathBuf::from("/cfg/serve.toml");
+        let daemon = PathBuf::from("/cfg/daemon.toml");
+        let targets = vec![serve.clone(), daemon.clone()];
+        let modified = EventKind::Modify(ModifyKind::Any);
+
+        assert!(is_config_change(&modified, &[serve], &targets));
+        assert!(is_config_change(&modified, &[daemon], &targets));
+        assert!(!is_config_change(
+            &modified,
+            &[PathBuf::from("/cfg/neighbor.toml")],
+            &targets
+        ));
+        assert!(!is_config_change(
+            &EventKind::Access(AccessKind::Open(AccessMode::Read)),
+            &[targets[0].clone()],
+            &targets
         ));
     }
 
@@ -425,5 +613,33 @@ path = "/tmp/z"
         // Не паникуем, не валимся в Err.
         reload_from_disk(&server, &toml_path).await.unwrap();
         assert_eq!(server.extension_tools_count(), 0);
+    }
+
+    /// Настройки git-слоя по алиасам: включение только по `git = true`,
+    /// `git_path` без бита отбрасывается (с предупреждением в журнал).
+    #[test]
+    fn path_git_configs_follows_flag() {
+        let text = r#"
+[[paths]]
+path = "/srv/a"
+alias = "a"
+git = true
+
+[[paths]]
+path = "/srv/b"
+alias = "b"
+git_path = "/srv/repo"
+
+[[paths]]
+path = "/srv/c"
+alias = "c"
+"#;
+        let cfg: config::DaemonFileConfig = toml::from_str(text).unwrap();
+        let map = path_git_configs(&cfg);
+        assert!(map["a"].enabled);
+        assert!(map["a"].git_path.is_none());
+        assert!(!map["b"].enabled);
+        assert!(map["b"].git_path.is_none());
+        assert!(!map["c"].enabled);
     }
 }

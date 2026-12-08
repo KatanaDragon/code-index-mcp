@@ -8,13 +8,16 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
+use notify_debouncer_full::{new_debouncer, notify::RecursiveMode, DebounceEventResult};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, Semaphore};
+use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
 
 use super::cache_client::CacheClient;
 use super::commands::{self, DaemonCommand};
@@ -24,9 +27,25 @@ use super::language_detect;
 use super::lock;
 use super::paths;
 use super::server::{build_router, AppState};
-use super::state::{DaemonState, PathPulse};
+use super::state::{utc_rfc3339, DaemonState, PathPulse};
 use super::worker;
 use crate::extension::ProcessorRegistry;
+use crate::watcher::is_config_change;
+
+/// Поток воркера одной папки вместе с персональным стоп-сигналом.
+///
+/// `Handle::abort()` блокирующий `spawn_blocking`-поток посреди работы не
+/// останавливает, поэтому останавливаем воркер кооперативно: runner ставит
+/// `stop`, а воркер проверяет флаг в своём цикле и выходит (см. `worker`).
+/// Так `daemon reload` останавливает или перезапускает ОДИН путь, не трогая
+/// остальные папки.
+struct WorkerTask {
+    handle: tokio::task::JoinHandle<()>,
+    stop: Arc<AtomicBool>,
+}
+
+type WorkerMap = HashMap<PathBuf, WorkerTask>;
+type StoppingWorkerMap = HashMap<PathBuf, tokio::task::JoinHandle<()>>;
 
 /// Запустить демона в foreground-режиме. Возврат происходит только после
 /// полной остановки (сигнал stop или Ctrl-C).
@@ -141,7 +160,8 @@ pub async fn run(processor_registry: Option<Arc<ProcessorRegistry>>) -> Result<(
     // под один ключ, а `/health` читал бы под другой.
     daemon_state.apply_config(&cfg.paths).await;
 
-    let mut workers: HashMap<PathBuf, WorkerSlot> = HashMap::new();
+    let mut workers: WorkerMap = HashMap::new();
+    let mut stopping_workers: StoppingWorkerMap = HashMap::new();
     // Копии PathEntry по каноническому пути — чтобы сторож ниже мог перезапустить
     // упавший/аварийно завершившийся worker с той же конфигурацией.
     let mut worker_entries: HashMap<PathBuf, PathEntry> = HashMap::new();
@@ -161,8 +181,7 @@ pub async fn run(processor_registry: Option<Arc<ProcessorRegistry>>) -> Result<(
     // Event-based cache invalidation (этап 3, v0.9.1+): создаём один общий
     // CacheClient на все workers, передаём как `Option<Arc<_>>`. Пустой
     // `cache_targets` → None (внутренний путь invalidate отключён).
-    let cache_target_urls: Vec<String> =
-        cfg.cache_targets.iter().map(|t| t.url.clone()).collect();
+    let cache_target_urls: Vec<String> = cfg.cache_targets.iter().map(|t| t.url.clone()).collect();
     let cache_client = if cache_target_urls.is_empty() {
         None
     } else {
@@ -191,6 +210,8 @@ pub async fn run(processor_registry: Option<Arc<ProcessorRegistry>>) -> Result<(
         workers.insert(canonical, slot);
     }
 
+    let config_watch_handle = spawn_daemon_config_watch(cfg_path.clone(), cmd_tx.clone());
+
     // Сторож worker'ов тикает раз в 5 секунд — ищет аварийно завершившиеся потоки
     // и перезапускает их (см. supervise_workers).
     let mut watchdog = tokio::time::interval(std::time::Duration::from_secs(5));
@@ -203,7 +224,8 @@ pub async fn run(processor_registry: Option<Arc<ProcessorRegistry>>) -> Result<(
     // Первый тик — через интервал, а не сразу: на старте все папки ещё «не
     // начаты», и мгновенный пульс дал бы полсотни бессодержательных строк.
     let pulse_period = std::time::Duration::from_secs(PULSE_INTERVAL_SEC);
-    let mut pulse = tokio::time::interval_at(tokio::time::Instant::now() + pulse_period, pulse_period);
+    let mut pulse =
+        tokio::time::interval_at(tokio::time::Instant::now() + pulse_period, pulse_period);
 
     // Основной цикл: команды + Ctrl-C + сторож
     loop {
@@ -214,12 +236,14 @@ pub async fn run(processor_registry: Option<Arc<ProcessorRegistry>>) -> Result<(
                         let resp = handle_reload(
                             &daemon_state,
                             &mut workers,
+                            &mut stopping_workers,
                             &mut worker_entries,
                             &mut respawn_tracker,
                             &mut rare_retries,
                             &mut rare_reported,
                             &shutdown_tx,
-                            &processor_registry,
+                            &cfg_path,
+                            processor_registry.clone(),
                         ).await;
                         let _ = respond_to.send(resp);
                     }
@@ -233,6 +257,7 @@ pub async fn run(processor_registry: Option<Arc<ProcessorRegistry>>) -> Result<(
                 supervise_workers(
                     &daemon_state,
                     &mut workers,
+                    &mut stopping_workers,
                     &worker_entries,
                     &mut respawn_tracker,
                     &mut worker_errors,
@@ -262,12 +287,24 @@ pub async fn run(processor_registry: Option<Arc<ProcessorRegistry>>) -> Result<(
         }
     }
 
+    config_watch_handle.abort();
     tracing::info!("остановка worker'ов...");
+    for task in workers.values() {
+        task.stop.store(true, Ordering::Release);
+    }
+    if let Some(limiter) = &initial_limiter {
+        limiter.close();
+    }
     let _ = shutdown_tx.send(());
-    for (path, slot) in workers {
-        if let Err(e) = slot.handle.await {
+    for (path, task) in workers {
+        if let Err(e) = task.handle.await {
+            tracing::warn!("worker {} не завершился корректно: {}", path.display(), e);
+        }
+    }
+    for (path, handle) in stopping_workers {
+        if let Err(e) = handle.await {
             tracing::warn!(
-                "worker {} не завершился корректно: {}",
+                "останавливаемый worker {} не завершился корректно: {}",
                 path.display(),
                 e
             );
@@ -303,6 +340,7 @@ fn status_ru(status: PathStatus) -> &'static str {
         PathStatus::InitialIndexing => "индексация при старте",
         PathStatus::Ready => "готова",
         PathStatus::ReindexingBatch => "обработка пакета изменений",
+        PathStatus::ReindexingExtras => "досчёт надстройки после пачки",
         PathStatus::Error => "ошибка",
     }
 }
@@ -330,7 +368,9 @@ fn format_pulse(uptime_sec: u64, memory: &str, snapshot: &[PathPulse]) -> Vec<St
     for p in snapshot {
         match p.status {
             PathStatus::Ready => ready += 1,
-            PathStatus::InitialIndexing | PathStatus::ReindexingBatch => indexing += 1,
+            PathStatus::InitialIndexing
+            | PathStatus::ReindexingBatch
+            | PathStatus::ReindexingExtras => indexing += 1,
             PathStatus::Error => errors += 1,
             PathStatus::NotStarted => not_started += 1,
         }
@@ -398,18 +438,6 @@ fn format_pulse(uptime_sec: u64, memory: &str, snapshot: &[PathPulse]) -> Vec<St
     lines
 }
 
-/// Поток воркера одной папки вместе с персональным стоп-сигналом.
-///
-/// `Handle::abort()` блокирующий `spawn_blocking`-поток посреди работы не
-/// останавливает, поэтому останавливаем воркер кооперативно: runner ставит
-/// `stop`, а воркер проверяет флаг в своём цикле и выходит (см. `worker`).
-/// Так `daemon reload` перезапускает ОДИН изменившийся путь, не трогая
-/// остальные папки.
-struct WorkerSlot {
-    handle: tokio::task::JoinHandle<()>,
-    stop: Arc<std::sync::atomic::AtomicBool>,
-}
-
 fn spawn_worker(
     entry: PathEntry,
     state: DaemonState,
@@ -418,22 +446,24 @@ fn spawn_worker(
     indexer_section: IndexerSection,
     processor_registry: Option<Arc<ProcessorRegistry>>,
     cache_client: Option<Arc<CacheClient>>,
-) -> WorkerSlot {
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop_for_worker = stop.clone();
+) -> WorkerTask {
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = stop.clone();
     let handle = tokio::task::spawn_blocking(move || {
         worker::run_worker(
             entry,
             state,
             shutdown_rx,
-            stop_for_worker,
-            initial_limiter,
-            indexer_section,
-            processor_registry,
-            cache_client,
+            worker_stop,
+            worker::WorkerOptions {
+                initial_limiter,
+                indexer_section,
+                processor_registry,
+                cache_client,
+            },
         );
     });
-    WorkerSlot { handle, stop }
+    WorkerTask { handle, stop }
 }
 
 /// Решение backoff для перезапуска пути. Обновляет счётчик в `tracker` и
@@ -442,12 +472,12 @@ fn spawn_worker(
 /// прошло больше `window`. Вынесено чистой функцией ради модульного теста.
 fn allow_respawn(
     tracker: &mut HashMap<PathBuf, (u32, std::time::Instant)>,
-    path: &PathBuf,
+    path: &Path,
     now: std::time::Instant,
     window: std::time::Duration,
     max: u32,
 ) -> bool {
-    let slot = tracker.entry(path.clone()).or_insert((0, now));
+    let slot = tracker.entry(path.to_path_buf()).or_insert((0, now));
     if now.duration_since(slot.1) > window {
         *slot = (0, now);
     }
@@ -484,7 +514,8 @@ fn rare_retry_due(
 #[allow(clippy::too_many_arguments)]
 async fn supervise_workers(
     state: &DaemonState,
-    workers: &mut HashMap<PathBuf, WorkerSlot>,
+    workers: &mut WorkerMap,
+    stopping_workers: &mut StoppingWorkerMap,
     worker_entries: &HashMap<PathBuf, PathEntry>,
     respawn_tracker: &mut HashMap<PathBuf, (u32, std::time::Instant)>,
     last_errors: &mut HashMap<PathBuf, String>,
@@ -504,10 +535,12 @@ async fn supervise_workers(
     /// этом не крутит бесконечный цикл на устойчиво сломанном пути.
     const RARE_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(300);
 
+    reap_stopping_workers(stopping_workers).await;
+
     // Сначала собрать пути завершившихся потоков, потом мутировать `workers`.
     let finished: Vec<PathBuf> = workers
         .iter()
-        .filter(|(_, slot)| slot.handle.is_finished())
+        .filter(|(_, task)| task.handle.is_finished())
         .map(|(p, _)| p.clone())
         .collect();
 
@@ -524,8 +557,8 @@ async fn supervise_workers(
             last_errors.insert(path.clone(), текст.clone());
         }
 
-        if let Some(slot) = workers.remove(&path) {
-            match slot.handle.await {
+        if let Some(task) = workers.remove(&path) {
+            match task.handle.await {
                 Ok(()) => match причина.as_ref() {
                     Some(текст) => tracing::warn!(
                         "worker {} завершился сам (не по команде остановки) — перезапуск; причина: {}",
@@ -623,27 +656,89 @@ async fn supervise_workers(
     }
 }
 
-/// Обработка `POST /reload` в runner'е. Добавляем новые папки, перезапускаем
-/// изменённые и запускаем для них worker'ы. Удаление папок в MVP требует
-/// рестарта демона — это зафиксировано в брифе и в поле `error` ответа.
+async fn reap_stopping_workers(stopping_workers: &mut StoppingWorkerMap) {
+    let finished: Vec<PathBuf> = stopping_workers
+        .iter()
+        .filter(|(_, handle)| handle.is_finished())
+        .map(|(path, _)| path.clone())
+        .collect();
+    for path in finished {
+        if let Some(handle) = stopping_workers.remove(&path) {
+            if let Err(e) = handle.await {
+                tracing::warn!(
+                    "останавливаемый worker {} завершился некорректно: {}",
+                    path.display(),
+                    e
+                );
+            }
+            tracing::info!("каталог {} больше не отслеживается", path.display());
+        }
+    }
+}
+
+fn request_worker_stop(
+    path: &PathBuf,
+    workers: &mut WorkerMap,
+    stopping_workers: &mut StoppingWorkerMap,
+    worker_entries: &mut HashMap<PathBuf, PathEntry>,
+) {
+    worker_entries.remove(path);
+    if let Some(task) = workers.remove(path) {
+        task.stop.store(true, Ordering::Release);
+        stopping_workers.insert(path.clone(), task.handle);
+    }
+}
+
+async fn wait_for_stopping_worker(
+    path: &PathBuf,
+    stopping_workers: &mut StoppingWorkerMap,
+    timeout: Duration,
+) -> std::result::Result<(), String> {
+    let Some(handle) = stopping_workers.get_mut(path) else {
+        return Ok(());
+    };
+    match tokio::time::timeout(timeout, handle).await {
+        Ok(joined) => {
+            stopping_workers.remove(path);
+            if let Err(e) = joined {
+                tracing::warn!(
+                    "останавливаемый worker {} завершился некорректно: {}",
+                    path.display(),
+                    e
+                );
+            }
+            tracing::info!("каталог {} больше не отслеживается", path.display());
+            Ok(())
+        }
+        Err(_) => Err(format!(
+            "Каталог {} ещё завершает прежнюю задачу; новая задача не запущена, повторите reload",
+            path.display()
+        )),
+    }
+}
+
+/// Обработка `POST /reload` и автоматической перечитки daemon.toml. Добавляем
+/// новые папки, останавливаем убранные и перезапускаем изменённые.
 ///
 /// Изменённой считается запись `[[paths]]`, у которой поменялось хоть одно
-/// влияющее на воркера поле (`index_dir`, `debounce_ms`, `batch_ms`, `language`,
-/// `max_code_file_size_bytes`, `bulk_batch_threshold`). Раньше `reload` сравнивал
-/// только пути и смену `index_dir` относил к `unchanged` — воркер продолжал
-/// писать в старый каталог.
+/// влияющее на воркера поле (`index_dir`, `debounce_ms`, `quick_window_ms`, `batch_ms`, `language`,
+/// `max_code_file_size_bytes`, `bulk_batch_threshold`). Без этого смена
+/// `index_dir` попадала бы в `unchanged` — воркер продолжал бы писать в старый
+/// каталог.
 #[allow(clippy::too_many_arguments)]
 async fn handle_reload(
     state: &DaemonState,
-    workers: &mut HashMap<PathBuf, WorkerSlot>,
+    workers: &mut WorkerMap,
+    stopping_workers: &mut StoppingWorkerMap,
     worker_entries: &mut HashMap<PathBuf, PathEntry>,
     respawn_tracker: &mut HashMap<PathBuf, (u32, std::time::Instant)>,
     rare_retries: &mut HashMap<PathBuf, std::time::Instant>,
     rare_reported: &mut std::collections::HashSet<PathBuf>,
     shutdown_tx: &broadcast::Sender<()>,
-    processor_registry: &Option<Arc<ProcessorRegistry>>,
+    cfg_path: &Path,
+    processor_registry: Option<Arc<ProcessorRegistry>>,
 ) -> ReloadResponse {
-    let cfg = match config::load_or_default() {
+    let cfg = match config::load_from(cfg_path) {
         Ok(c) => c,
         Err(e) => {
             // Ответ уйдёт только вызвавшему `daemon reload`; в журнале демона
@@ -655,18 +750,42 @@ async fn handle_reload(
                 removed: vec![],
                 changed: vec![],
                 unchanged: vec![],
+                restart_required: vec![],
                 error: Some(format!("Не удалось перечитать конфиг: {}", e)),
             };
         }
     };
 
     let outcome = state.apply_config(&cfg.paths).await;
-    let (added, removed, changed, unchanged) =
-        (outcome.added, outcome.removed, outcome.changed, outcome.unchanged);
+    let (added, removed, changed, unchanged) = (
+        outcome.added,
+        outcome.removed,
+        outcome.changed,
+        outcome.unchanged,
+    );
 
-    // Запускаем worker'ы для добавленных и перезапускаем изменённые. Семафор
-    // берём из текущего конфига — предположение: limiter не меняется в
-    // рантайме, только при рестарте демона.
+    for path in &removed {
+        request_worker_stop(path, workers, stopping_workers, worker_entries);
+    }
+    // Изменённую запись останавливаем тем же кооперативным стоп-сигналом, что и
+    // убранную: новый воркер стартует только после выхода старого, иначе два
+    // воркера писали бы одну базу (или старый — в прежний каталог индекса).
+    for path in &changed {
+        tracing::info!(
+            "reload: путь {} изменился — воркер перезапускается с новым конфигом",
+            path.display()
+        );
+        request_worker_stop(path, workers, stopping_workers, worker_entries);
+        // Бэкофф прошлых аварий не должен душить новый воркер с другой
+        // конфигурацией, а «об этом уже сообщено» — молчать о новых сбоях.
+        respawn_tracker.remove(path);
+        rare_retries.remove(path);
+        rare_reported.remove(path);
+    }
+
+    // Запускаем worker'ы для добавленных и изменённых. Семафор берём из
+    // текущего конфига — предположение: limiter не меняется в рантайме, только
+    // при рестарте демона.
     let limiter = if cfg.daemon.max_concurrent_initial == 0 {
         None
     } else {
@@ -679,44 +798,29 @@ async fn handle_reload(
     // использовать свой (захваченный при старте) client, новые получают
     // обновлённый. После полного рестарта demon все workers будут на
     // одной актуальной версии.
-    let cache_target_urls: Vec<String> =
-        cfg.cache_targets.iter().map(|t| t.url.clone()).collect();
+    let cache_target_urls: Vec<String> = cfg.cache_targets.iter().map(|t| t.url.clone()).collect();
     let reload_cache_client = if cache_target_urls.is_empty() {
         None
     } else {
         Some(Arc::new(CacheClient::new(cache_target_urls)))
     };
 
-    for entry in cfg.paths.into_iter() {
+    let mut launch_errors = Vec::new();
+    let mut failed_launches: Vec<PathBuf> = Vec::new();
+    for entry in cfg.paths.iter().cloned() {
         let canonical = crate::paths::canonicalize(&entry.path);
-        let is_changed = changed.contains(&canonical);
-        if !added.contains(&canonical) && !is_changed {
+        if !added.contains(&canonical) && !changed.contains(&canonical) {
             continue;
         }
-
-        if is_changed {
-            // Останавливаем старый воркер кооперативно и поднимаем новый с
-            // обновлённой записью. Общий broadcast тут не годится — он погасил
-            // бы все папки, а не одну.
-            if let Some(old) = workers.remove(&canonical) {
-                old.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                // `abort()` блокирующий поток не останавливает; отпускаем handle
-                // — воркер выйдет сам на ближайшей проверке стоп-сигнала.
-                drop(old.handle);
-            }
-            // Бэкофф прошлых аварий не должен душить новый воркер с другой
-            // конфигурацией, а «об этом уже сообщено» — молчать о новых сбоях.
-            respawn_tracker.remove(&canonical);
-            rare_retries.remove(&canonical);
-            rare_reported.remove(&canonical);
-            tracing::info!(
-                "reload: путь {} изменился — воркер перезапускается с новым конфигом",
-                canonical.display()
-            );
+        if let Err(e) =
+            wait_for_stopping_worker(&canonical, stopping_workers, Duration::from_secs(5)).await
+        {
+            launch_errors.push(e);
+            failed_launches.push(canonical);
+            continue;
         }
-
         worker_entries.insert(canonical.clone(), entry.clone());
-        let slot = spawn_worker(
+        let task = spawn_worker(
             entry,
             state.clone(),
             shutdown_tx.subscribe(),
@@ -725,25 +829,154 @@ async fn handle_reload(
             processor_registry.clone(),
             reload_cache_client.clone(),
         );
-        workers.insert(canonical, slot);
+        workers.insert(canonical, task);
     }
 
-    let note = if removed.is_empty() {
-        None
-    } else {
-        Some(
-            "Удаление папок применится после рестарта демона (MVP-ограничение)".into(),
-        )
-    };
+    // Путь, для которого воркер не запущен, убираем из состояния: следующий
+    // reload увидит его добавленным и попробует снова (для изменённой записи
+    // иначе снимок конфигурации уже совпадал бы, и перезапуска не случилось бы).
+    if !failed_launches.is_empty() {
+        let effective: Vec<PathEntry> = cfg
+            .paths
+            .iter()
+            .filter(|entry| !failed_launches.contains(&crate::paths::canonicalize(&entry.path)))
+            .cloned()
+            .collect();
+        state.apply_config(&effective).await;
+    }
+
+    // Демон применил [[paths]] сам, но список алиасов у `serve` — снимок,
+    // снятый при его старте. В режиме `--path` добавленный путь инструментам
+    // не виден, и вызов отвечает `unknown_repo` (issue #23): сказать об этом
+    // здесь единственное место, где это ещё можно заметить.
+    let mut restart_required = Vec::new();
+    if !added.is_empty() || !removed.is_empty() {
+        restart_required.push(
+            "serve: список алиасов снят при старте — перезапустите serve (режим --path) \
+             или вызовите /reload (федеративный режим)"
+                .to_string(),
+        );
+    }
 
     ReloadResponse {
-        reloaded: true,
+        reloaded: launch_errors.is_empty(),
         added,
         removed,
         changed,
         unchanged,
-        error: note,
+        restart_required,
+        error: if launch_errors.is_empty() {
+            None
+        } else {
+            Some(launch_errors.join("; "))
+        },
     }
+}
+
+fn spawn_daemon_config_watch(
+    config_path: PathBuf,
+    commands: commands::CommandSender,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if let Err(e) = run_daemon_config_watch(config_path, commands).await {
+            tracing::error!("наблюдатель daemon.toml завершился с ошибкой: {}", e);
+        }
+    })
+}
+
+async fn run_daemon_config_watch(
+    config_path: PathBuf,
+    commands: commands::CommandSender,
+) -> Result<()> {
+    let config_path = if config_path.is_absolute() {
+        config_path
+    } else {
+        std::env::current_dir()?.join(config_path)
+    };
+    let parent = config_path.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "у пути конфигурации {} нет родительского каталога",
+            config_path.display()
+        )
+    })?;
+    if !config_path.exists() {
+        tracing::warn!(
+            "{} отсутствует; демон сохранит текущий набор каталогов и применит файл после создания",
+            config_path.display()
+        );
+    }
+
+    let (event_tx, mut event_rx) = mpsc::channel::<DebounceEventResult>(16);
+    let watched_path = config_path.clone();
+    let mut debouncer = new_debouncer(
+        Duration::from_millis(500),
+        None,
+        move |result: DebounceEventResult| {
+            let filtered = match result {
+                Ok(events) => Ok(events
+                    .into_iter()
+                    .filter(|event| {
+                        is_config_change(
+                            &event.kind,
+                            &event.paths,
+                            std::slice::from_ref(&watched_path),
+                        )
+                    })
+                    .collect()),
+                Err(errors) => Err(errors),
+            };
+            let _ = event_tx.blocking_send(filtered);
+        },
+    )?;
+    debouncer.watch(parent, RecursiveMode::NonRecursive)?;
+    tracing::info!(
+        "демон отслеживает изменения {} (задержка 500 мс)",
+        config_path.display()
+    );
+
+    while let Some(result) = event_rx.recv().await {
+        match result {
+            Ok(events) if !events.is_empty() => {
+                let (respond_to, response_rx) = oneshot::channel();
+                if commands
+                    .send(DaemonCommand::Reload { respond_to })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                match response_rx.await {
+                    Ok(response) if response.reloaded => tracing::info!(
+                        "daemon.toml применён: добавлено [{}], убрано [{}]",
+                        format_paths(&response.added),
+                        format_paths(&response.removed)
+                    ),
+                    Ok(response) => tracing::warn!(
+                        "daemon.toml не применён полностью: добавлено [{}], убрано [{}], ошибка: {}",
+                        format_paths(&response.added),
+                        format_paths(&response.removed),
+                        response.error.as_deref().unwrap_or("неизвестная ошибка")
+                    ),
+                    Err(_) => break,
+                }
+            }
+            Ok(_) => {}
+            Err(errors) => {
+                for error in errors {
+                    tracing::warn!("наблюдатель daemon.toml: notify error: {}", error);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn format_paths(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn write_runtime_info(addr: &SocketAddr, pid: u32, version: &str) -> Result<()> {
@@ -753,7 +986,7 @@ fn write_runtime_info(addr: &SocketAddr, pid: u32, version: &str) -> Result<()> 
         version: version.to_string(),
         http_host: addr.ip().to_string(),
         http_port: addr.port(),
-        started_at: chrono::Utc::now().to_rfc3339(),
+        started_at: utc_rfc3339(jiff::Timestamp::now()),
     };
     let text = serde_json::to_string_pretty(&info)?;
     std::fs::write(paths::runtime_info_file()?, text)?;
@@ -859,6 +1092,211 @@ mod migrate_tests {
     use std::io::Write;
     use tempfile::TempDir;
 
+    fn test_entry(path: &Path) -> PathEntry {
+        config::parse_str(&format!("[[paths]]\npath = '{}'\n", path.display()))
+            .unwrap()
+            .paths
+            .remove(0)
+    }
+
+    #[tokio::test]
+    async fn удаление_переносит_worker_и_сторож_его_не_перезапускает() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("daemon.toml");
+        std::fs::write(&cfg_path, "").unwrap();
+        let path = PathBuf::from("C:/repo/removed");
+        let stop = Arc::new(AtomicBool::new(false));
+        let observed_stop = stop.clone();
+        let handle = tokio::spawn(async move {
+            while !observed_stop.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        });
+        let mut workers = WorkerMap::new();
+        workers.insert(
+            path.clone(),
+            WorkerTask {
+                handle,
+                stop: stop.clone(),
+            },
+        );
+        let mut stopping = StoppingWorkerMap::new();
+        let mut entries = HashMap::new();
+        entries.insert(path.clone(), test_entry(&path));
+        let state = DaemonState::new();
+        state.apply_config(&[test_entry(&path)]).await;
+        let (shutdown_tx, _) = broadcast::channel(1);
+
+        let response = handle_reload(
+            &state,
+            &mut workers,
+            &mut stopping,
+            &mut entries,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut std::collections::HashSet::new(),
+            &shutdown_tx,
+            &cfg_path,
+            None,
+        )
+        .await;
+
+        assert!(response.reloaded);
+        assert_eq!(response.removed, vec![path.clone()]);
+        assert!(
+            stop.load(Ordering::Acquire),
+            "worker должен получить собственный сигнал"
+        );
+        assert!(!workers.contains_key(&path));
+        assert!(!entries.contains_key(&path));
+        assert!(stopping.contains_key(&path));
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !stopping.get(&path).unwrap().is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let mut respawn_tracker = HashMap::new();
+        let cfg = config::DaemonFileConfig::default();
+        supervise_workers(
+            &state,
+            &mut workers,
+            &mut stopping,
+            &entries,
+            &mut respawn_tracker,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut std::collections::HashSet::new(),
+            &shutdown_tx,
+            &None,
+            &cfg.indexer,
+            &None,
+            &None,
+        )
+        .await;
+        assert!(
+            workers.is_empty(),
+            "сторож не должен перезапускать удалённый путь"
+        );
+        assert!(
+            stopping.is_empty(),
+            "завершившаяся задача должна быть убрана"
+        );
+    }
+
+    #[tokio::test]
+    async fn повторное_добавление_ждёт_старую_задачу_и_запускает_одну() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("readded");
+        std::fs::create_dir(&repo).unwrap();
+        let path = crate::paths::canonicalize(&repo);
+        let cfg_path = tmp.path().join("daemon.toml");
+        std::fs::write(
+            &cfg_path,
+            format!("[[paths]]\npath = '{}'\n", path.display()),
+        )
+        .unwrap();
+
+        let mut stopping = StoppingWorkerMap::new();
+        stopping.insert(
+            path.clone(),
+            tokio::spawn(async { tokio::time::sleep(Duration::from_millis(30)).await }),
+        );
+        let state = DaemonState::new();
+        let mut workers = WorkerMap::new();
+        let mut entries = HashMap::new();
+        let (shutdown_tx, _) = broadcast::channel(1);
+        let started = std::time::Instant::now();
+
+        let response = handle_reload(
+            &state,
+            &mut workers,
+            &mut stopping,
+            &mut entries,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut std::collections::HashSet::new(),
+            &shutdown_tx,
+            &cfg_path,
+            None,
+        )
+        .await;
+
+        assert!(response.reloaded, "{:?}", response.error);
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        assert!(stopping.is_empty());
+        assert_eq!(
+            workers.len(),
+            1,
+            "должна быть запущена ровно одна новая задача"
+        );
+        assert!(workers.contains_key(&path));
+
+        request_worker_stop(&path, &mut workers, &mut stopping, &mut entries);
+        wait_for_stopping_worker(&path, &mut stopping, Duration::from_secs(5))
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn фильтр_daemon_toml_отбрасывает_соседа_и_access() {
+        use notify_debouncer_full::notify::{event::AccessKind, EventKind};
+
+        let target = PathBuf::from("C:/config/daemon.toml");
+        assert!(is_config_change(
+            &EventKind::Modify(notify_debouncer_full::notify::event::ModifyKind::Any),
+            std::slice::from_ref(&target),
+            std::slice::from_ref(&target),
+        ));
+        assert!(!is_config_change(
+            &EventKind::Modify(notify_debouncer_full::notify::event::ModifyKind::Any),
+            &[PathBuf::from("C:/config/serve.toml")],
+            std::slice::from_ref(&target),
+        ));
+        assert!(!is_config_change(
+            &EventKind::Access(AccessKind::Any),
+            std::slice::from_ref(&target),
+            std::slice::from_ref(&target),
+        ));
+    }
+
+    #[tokio::test]
+    async fn ошибка_daemon_toml_не_меняет_текущий_набор() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("daemon.toml");
+        std::fs::write(&cfg_path, "[[paths]\n").unwrap();
+        let path = PathBuf::from("C:/repo/kept");
+        let state = DaemonState::new();
+        state.apply_config(&[test_entry(&path)]).await;
+        let mut workers = WorkerMap::new();
+        let mut stopping = StoppingWorkerMap::new();
+        let mut entries = HashMap::new();
+        entries.insert(path.clone(), test_entry(&path));
+        let (shutdown_tx, _) = broadcast::channel(1);
+
+        let response = handle_reload(
+            &state,
+            &mut workers,
+            &mut stopping,
+            &mut entries,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut std::collections::HashSet::new(),
+            &shutdown_tx,
+            &cfg_path,
+            None,
+        )
+        .await;
+
+        assert!(!response.reloaded);
+        assert!(response.error.is_some());
+        assert!(entries.contains_key(&path));
+        assert_eq!(state.pulse_snapshot().await[0].path, path);
+    }
+
     #[test]
     fn allow_respawn_разрешает_до_лимита_и_сбрасывается_после_окна() {
         let mut tracker = HashMap::new();
@@ -888,10 +1326,23 @@ mod migrate_tests {
         let путь = PathBuf::from("/tmp/repo");
         let t0 = std::time::Instant::now();
         let mut tracker = HashMap::new();
-        assert!(rare_retry_due(&tracker, &путь, t0, окно), "первая проба — сразу");
+        assert!(
+            rare_retry_due(&tracker, &путь, t0, окно),
+            "первая проба — сразу"
+        );
         tracker.insert(путь.clone(), t0);
-        assert!(!rare_retry_due(&tracker, &путь, t0 + std::time::Duration::from_secs(299), окно));
-        assert!(rare_retry_due(&tracker, &путь, t0 + std::time::Duration::from_secs(300), окно));
+        assert!(!rare_retry_due(
+            &tracker,
+            &путь,
+            t0 + std::time::Duration::from_secs(299),
+            окно
+        ));
+        assert!(rare_retry_due(
+            &tracker,
+            &путь,
+            t0 + std::time::Duration::from_secs(300),
+            окно
+        ));
         assert!(
             rare_retry_due(&tracker, &PathBuf::from("/tmp/иной"), t0, окно),
             "у каждого пути своё окно"
@@ -999,10 +1450,18 @@ mod migrate_tests {
             .collect();
 
         let lines = format_pulse(60, "100 МБ", &snapshot);
-        assert_eq!(lines.len(), 1 + 10 + 1, "сводка + 10 папок + остаток: {:?}", lines.len());
-        assert!(lines.last().unwrap().contains("и ещё 15 папок"), "{}", lines.last().unwrap());
+        assert_eq!(
+            lines.len(),
+            1 + 10 + 1,
+            "сводка + 10 папок + остаток: {:?}",
+            lines.len()
+        );
+        assert!(
+            lines.last().unwrap().contains("и ещё 15 папок"),
+            "{}",
+            lines.last().unwrap()
+        );
     }
-
 
     fn make_repo_with_marker(tmp: &TempDir, name: &str, marker: &str) -> std::path::PathBuf {
         let dir = tmp.path().join(name);

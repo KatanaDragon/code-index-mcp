@@ -6,6 +6,7 @@
 // `shutdown_rx` (broadcast).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -14,7 +15,7 @@ use crate::extension::{LanguageProcessor, ProcessorRegistry};
 use crate::indexer::config::IndexConfig;
 use crate::indexer::file_types::{categorize_file_in_repo, FileCategory};
 use crate::indexer::hasher;
-use crate::indexer::Indexer;
+use crate::indexer::{CodeWriteParams, ContentInput, Indexer, TextWriteParams};
 use crate::parser::text::TextParser;
 use crate::parser::LanguageParser;
 use crate::parser::ParserRegistry;
@@ -129,7 +130,9 @@ fn probe_db_once(db_path: &std::path::Path) -> DbProbe {
 }
 
 /// Проба базы одним соединением: `Ok(проба)` или ошибка открытия/чтения.
-fn проба_базы(db_path: &std::path::Path, на_запись: bool) -> anyhow::Result<DbProbe> {
+fn проба_базы(
+    db_path: &std::path::Path, на_запись: bool
+) -> anyhow::Result<DbProbe> {
     let storage = if на_запись {
         Storage::open_file(db_path)?
     } else {
@@ -141,22 +144,11 @@ fn проба_базы(db_path: &std::path::Path, на_запись: bool) -> an
             row.get::<_, i64>(0)
         })
         .map_err(|e| anyhow::anyhow!("запрос к таблице files базы {}: {}", db_path.display(), e))?;
-    Ok(if exists == 0 { DbProbe::Empty } else { DbProbe::HasData })
-}
-
-/// Отметить путь сбойным, оставив причину и в статусе, и в журнале демона.
-///
-/// Сторож worker'ов перезаписывает статус пути своим («worker перезапускается
-/// после аварийного завершения»), поэтому без строки в журнале причина раннего
-/// выхода теряется совсем — именно так дефект «worker завершился сам» и
-/// оставался без объяснения.
-fn fail(state: &DaemonState, path: &std::path::Path, message: impl Into<String>) {
-    let message = message.into();
-    tracing::error!("[{}] worker завершает работу: {}", path.display(), message);
-    let path = path.to_path_buf();
-    tokio_block_on(async {
-        state.set_error(&path, message).await;
-    });
+    Ok(if exists == 0 {
+        DbProbe::Empty
+    } else {
+        DbProbe::HasData
+    })
 }
 
 /// Что делать циклу слежения после обработки пакета.
@@ -185,6 +177,28 @@ struct BatchContext<'a> {
     /// Настройки индексации папки — нужны, когда пачка велика и её выгоднее
     /// обработать полным проходом, а не по одному файлу.
     index_config: &'a IndexConfig,
+    /// Когда последний раз предупреждали о не схлопнутом журнале WAL. Чужое
+    /// чтение может держаться часами, а предупреждение — на каждую пачку: без
+    /// этой отметки журнал демона утонул бы в одинаковых строках.
+    wal_warned_at: &'a std::cell::Cell<Option<std::time::Instant>>,
+    stop: &'a AtomicBool,
+}
+
+struct ApplyContext<'a> {
+    root: &'a Path,
+    registry: &'a ParserRegistry,
+    max_code_file_size: usize,
+    max_file_size: usize,
+    repo_language: Option<&'a str>,
+    extra_text_extensions: &'a [String],
+    exclude_dirs: &'a [String],
+}
+
+pub struct WorkerOptions {
+    pub initial_limiter: Option<Arc<Semaphore>>,
+    pub indexer_section: IndexerSection,
+    pub processor_registry: Option<Arc<ProcessorRegistry>>,
+    pub cache_client: Option<Arc<CacheClient>>,
 }
 
 /// Паузы перед повторной попыткой прочитать занятый файл, в секундах. Длина
@@ -232,7 +246,7 @@ fn process_batch(
     // сверкой mtime на стороне cache-ci. Best-effort.
     if let Some(cc) = ctx.cache_client {
         if !cc.is_empty() {
-            let dirty = collect_dirty_paths(ctx.path, &batch);
+            let dirty = collect_dirty_paths(ctx.path, batch);
             if !dirty.is_empty() {
                 let cc_clone = cc.clone();
                 let repo = ctx.entry.effective_alias();
@@ -251,7 +265,9 @@ fn process_batch(
     let mut extras_ms: u128 = 0;
 
     tokio_block_on(async {
-        ctx.state.set_status(ctx.path, PathStatus::ReindexingBatch).await;
+        ctx.state
+            .set_status(ctx.path, PathStatus::ReindexingBatch)
+            .await;
         ctx.state
             .set_progress(ctx.path, Progress::new(0, batch.len()))
             .await;
@@ -282,7 +298,11 @@ fn process_batch(
     );
 
     if let Err(e) = storage.begin_batch() {
-        tracing::error!("[{}] не удалось начать транзакцию пакета: {}", ctx.path.display(), e);
+        tracing::error!(
+            "[{}] не удалось начать транзакцию пакета: {}",
+            ctx.path.display(),
+            e
+        );
         // Транзакцию начать не удалось — данные батча НЕ применены. Не выдаём
         // Ready (был бы ложный «готово» на старом срезе). Помечаем Error и
         // выходим из воркера: сторож в runner перезапустит его со свежим
@@ -310,16 +330,20 @@ fn process_batch(
     // Имена не применённых файлов для сводки: без них в журнале видно только
     // «сбоев N», и выяснять, какие это файлы, приходится с включённой отладкой.
     let mut stuck_names: Vec<String> = Vec::new();
+    let apply_ctx = ApplyContext {
+        root: ctx.path,
+        registry: ctx.registry,
+        max_code_file_size: ctx.max_code_file_size,
+        max_file_size: ctx.index_config.max_file_size,
+        repo_language: ctx.repo_language,
+        extra_text_extensions: ctx.extra_text_extensions,
+        exclude_dirs: &ctx.index_config.exclude_dirs,
+    };
     for event in batch {
-        match apply_event(
-            storage,
-            ctx.path,
-            event,
-            ctx.registry,
-            ctx.max_code_file_size,
-            ctx.repo_language,
-            ctx.extra_text_extensions,
-        ) {
+        if ctx.stop.load(Ordering::Acquire) {
+            break;
+        }
+        match apply_event(storage, event, &apply_ctx) {
             ApplyOutcome::Applied => {}
             ApplyOutcome::Failed => {
                 failed += 1;
@@ -333,7 +357,7 @@ fn process_batch(
             }
         }
         done += 1;
-        if done % 50 == 0 || done == batch_len {
+        if done.is_multiple_of(50) || done == batch_len {
             tokio_block_on(async {
                 ctx.state
                     .set_progress(ctx.path, Progress::new(done, batch_len))
@@ -353,9 +377,11 @@ fn process_batch(
         }
     }
 
+    let processed_batch = &batch[..done];
+
     // Этапы ядра пофайлово отмечает `apply_event` — те же имена, что при полной
     // индексации. Здесь остаётся проставить, сколько файлов прошло через них.
-    let applied = crate::logging::plural(batch_len as u64, "файл", "файла", "файлов");
+    let applied = crate::logging::plural(done as u64, "файл", "файла", "файлов");
     let applied = if failed > 0 {
         format!("{}, сбоев {}", applied, failed)
     } else {
@@ -393,7 +419,11 @@ fn process_batch(
     let commit_ok = match storage.commit_batch() {
         Ok(()) => true,
         Err(e) => {
-            tracing::error!("[{}] не удалось зафиксировать пакет: {}", ctx.path.display(), e);
+            tracing::error!(
+                "[{}] не удалось зафиксировать пакет: {}",
+                ctx.path.display(),
+                e
+            );
             // Фиксация не удалась — данных батча в базе НЕТ. Откатываем, чтобы
             // соединение не осталось с открытой транзакцией (SQLITE_BUSY на
             // COMMIT её не снимает) и следующий begin_batch не упал.
@@ -426,33 +456,38 @@ fn process_batch(
     //     свои BEGIN/COMMIT внутри, поэтому вызывается после commit_batch.
     if commit_ok {
         if let Some(proc) = ctx.resolved_processor {
+            if failed == 0 && done == batch_len {
+                // COMMIT уже открыл читателям ядро, но граф пока ещё не пересчитан.
+                tokio_block_on(async {
+                    ctx.state
+                        .set_status(ctx.path, PathStatus::ReindexingExtras)
+                        .await;
+                });
+            }
             let mut changed_paths: Vec<PathBuf> = Vec::new();
             let mut deleted_paths: Vec<PathBuf> = Vec::new();
-            for event in batch {
+            for event in processed_batch {
                 match event {
-                    FileEvent::Modified(p) | FileEvent::Created(p) => {
-                        changed_paths.push(p.clone())
-                    }
+                    FileEvent::Modified(p) | FileEvent::Created(p) => changed_paths.push(p.clone()),
                     FileEvent::Deleted(p) => deleted_paths.push(p.clone()),
                 }
             }
             let t0 = std::time::Instant::now();
-            match proc.index_extras_for_files(
-                ctx.path,
-                storage,
-                &changed_paths,
-                &deleted_paths,
-            ) {
+            match proc.index_extras_for_files(ctx.path, storage, &changed_paths, &deleted_paths) {
                 Ok(()) => tracing::info!(
                     "[{}] надстройка обновлена точечно за {} мс (изменено {}, удалено {})",
-                    ctx.path.display(), t0.elapsed().as_millis(),
-                    changed_paths.len(), deleted_paths.len()
+                    ctx.path.display(),
+                    t0.elapsed().as_millis(),
+                    changed_paths.len(),
+                    deleted_paths.len()
                 ),
                 Err(e) => {
                     tracing::warn!(
                         "[{}] точечное обновление надстройки процессора «{}» упало: {}. \
                          Базовая индексация при этом сохранена.",
-                        ctx.path.display(), proc.name(), e
+                        ctx.path.display(),
+                        proc.name(),
+                        e
                     );
                     extras_ok = false;
                 }
@@ -464,12 +499,12 @@ fn process_batch(
     finish_batch(
         ctx,
         storage,
-        batch,
+        processed_batch,
         BatchResult {
             commit_ok,
             failed,
             busy,
-            batch_len,
+            batch_len: done,
             extras_ok,
             extras_ms,
             started: batch_started,
@@ -510,10 +545,22 @@ fn process_batch_full_pass(
 
     // Сборщик надстройки участвует только в полном разборе — здесь он уместен
     // ровно так же, как при индексации на старте демона.
-    let parse_collector = ctx.resolved_processor.and_then(|proc| proc.parse_collector());
+    let parse_collector = ctx
+        .resolved_processor
+        .and_then(|proc| proc.parse_collector());
     let core_ok = {
-        let mut indexer = Indexer::with_config(storage, ctx.index_config.clone());
-        match indexer.full_reindex_with_collector(ctx.path, false, parse_collector.as_deref()) {
+        // Откладывать полнотекст здесь незачем: папка закрыта до конца прохода,
+        // а отложенная сборка переписывает указатель по всем текстовым файлам
+        // (замер на 57 тыс. файлов: 27,5 с против 19,8 с синхронно).
+        let mut index_config = ctx.index_config.clone();
+        index_config.defer_fts = false;
+        let mut indexer = Indexer::with_config(storage, index_config);
+        match indexer.full_reindex_with_collector_and_stop(
+            ctx.path,
+            false,
+            parse_collector.as_deref(),
+            Some(ctx.stop),
+        ) {
             Ok(result) => {
                 tracing::info!(
                     "[{}] пакетная обработка закончена: просмотрено {} файлов — записано {}, \
@@ -537,6 +584,18 @@ fn process_batch_full_pass(
             }
         }
     };
+
+    if ctx.stop.load(Ordering::Acquire) {
+        mark_incomplete(storage, ctx.path);
+        return BatchStep::Stop;
+    }
+
+    // Отметка «не собран» осталась от оборванной досборки на старте — проход её
+    // не снимает (хранилище по ней пропускает полнотекст). Дособираем до
+    // надстройки, иначе `search_*` закрыты до перезапуска демона.
+    if core_ok && storage.fts_build_pending() {
+        build_deferred_fts(storage, ctx.path);
+    }
 
     let mut extras_ok = true;
     let mut extras_ms: u128 = 0;
@@ -604,8 +663,12 @@ struct BatchResult {
     started_local: String,
 }
 
-/// Завершить обработку пачки: схлопнуть журнал WAL, сбросить кэш выдачи,
-/// напечатать сводку и выставить статус папки.
+/// Завершить обработку пачки: сбросить кэш выдачи, выставить статус папки,
+/// схлопнуть журнал WAL и напечатать сводку.
+///
+/// Порядок важнее содержания: после COMMIT текстовые инструменты уже отвечают
+/// по ядру, а инструменты надстройки ждут полной готовности. Схлопывание WAL
+/// этого ожидания не стоит — данные видны сразу после COMMIT.
 ///
 /// Общий хвост для обоих путей — пофайлового и полного прохода: различаются
 /// они только тем, как применяли изменения, а заканчиваются одинаково.
@@ -625,17 +688,6 @@ fn finish_batch(
         started: batch_started,
         started_local: batch_started_local,
     } = res;
-
-    // В disk-режиме (а worker сюда попадает всегда в disk после reopen на шаге 7)
-    // flush_to_disk через Connection::backup() — бесполезное копирование БД самой
-    // в себя, WAL не уменьшает. checkpoint_truncate реально схлопывает WAL.
-    let wal_started = std::time::Instant::now();
-    if let Err(e) = storage.checkpoint_truncate() {
-        tracing::warn!("[{}] схлопывание журнала WAL не удалось: {}", ctx.path.display(), e);
-    }
-    // Схлопывание журнала WAL — то же самое, что «сброс на диск» у полной
-    // индексации: отдельным этапом не выносим, показываем в итоговой строке.
-    let flush_ms = wal_started.elapsed().as_millis();
 
     // Event-based cache invalidation (v0.9.1+): после успешного commit
     // отправляем cache-ci список затронутых относительных путей. Если
@@ -661,6 +713,52 @@ fn finish_batch(
     // Провал любого из них означает неполный срез, а Ready на нём — ложное
     // «готово»: сервер выдачи начал бы отдавать устаревшее как актуальное.
     let outcome = batch_outcome(commit_ok, failed, busy, batch_len, extras_ok);
+
+    // Статус — ДО схлопывания журнала. Данные читателям видны сразу после
+    // COMMIT, а схлопывание чужого чтения может и не дождаться: держать на
+    // нём клиента, который до этого видел «применяется батч изменений», не за
+    // что. `outcome` разбираем по ссылке — для сводки он нужен и ниже, а текст
+    // ошибки уходит в состояние копией.
+    tokio_block_on(async {
+        match &outcome {
+            Ok(()) => ctx.state.set_status(ctx.path, PathStatus::Ready).await,
+            Err(msg) => ctx.state.set_error(ctx.path, msg.clone()).await,
+        }
+    });
+
+    // В disk-режиме (а worker сюда попадает всегда в disk после reopen на шаге 7)
+    // flush_to_disk через Connection::backup() — бесполезное копирование БД самой
+    // в себя, WAL не уменьшает. checkpoint_truncate реально схлопывает WAL.
+    // Зовём его без ожидания: сервер выдачи обычно держит открытое чтение, и
+    // штатный checkpoint простаивал бы до busy_timeout (5 с) на каждой правке,
+    // задерживая «готово». Переносим в базу всё, что пускают сейчас, и уходим —
+    // оставшиеся страницы доедут следующим схлопыванием.
+    let wal_started = std::time::Instant::now();
+    match storage.checkpoint_truncate_nowait() {
+        Err(e) => tracing::warn!(
+            "[{}] схлопывание журнала WAL не удалось: {}",
+            ctx.path.display(),
+            e
+        ),
+        Ok((wal_busy, log_frames, done_frames)) => {
+            let now = std::time::Instant::now();
+            if wal_warning_due(wal_busy, log_frames, ctx.wal_warned_at.get(), now) {
+                tracing::warn!(
+                    "[{}] журнал WAL не схлопнут: в журнале {} страниц, перенесено в базу {} — \
+                     базу держит чужое незакрытое чтение (обычно сервер выдачи); на статус \
+                     папки это не влияет, журнал схлопнется, когда чтение закроют",
+                    ctx.path.display(),
+                    log_frames,
+                    done_frames
+                );
+                ctx.wal_warned_at.set(Some(now));
+            }
+        }
+    }
+    // Схлопывание журнала WAL — то же самое, что «сброс на диск» у полной
+    // индексации: отдельным этапом не выносим, показываем в итоговой строке.
+    let flush_ms = wal_started.elapsed().as_millis();
+
     // Сводка того же вида, что у первичной индексации: начало, этапы, конец.
     // Печатается при любой настройке подробности.
     let stages = crate::logging::stages_take();
@@ -672,9 +770,15 @@ fn finish_batch(
         .sum::<u128>();
     let mut parts = vec![format!("ядро {}", crate::logging::human_ms(core_ms))];
     if extras_ms > 0 {
-        parts.push(format!("надстройка {}", crate::logging::human_ms(extras_ms)));
+        parts.push(format!(
+            "надстройка {}",
+            crate::logging::human_ms(extras_ms)
+        ));
     }
-    parts.push(format!("сброс на диск {}", crate::logging::human_ms(flush_ms)));
+    parts.push(format!(
+        "сброс на диск {}",
+        crate::logging::human_ms(flush_ms)
+    ));
 
     tracing::info!(
         target: crate::logging::SUMMARY_TARGET,
@@ -708,14 +812,33 @@ fn finish_batch(
     }
 
     crate::logging::stage_idle();
-    tokio_block_on(async {
-        match outcome {
-            Ok(()) => ctx.state.set_status(ctx.path, PathStatus::Ready).await,
-            Err(msg) => ctx.state.set_error(ctx.path, msg).await,
-        }
-    });
 
     BatchStep::Continue
+}
+
+/// Записать причину остановки воркера: сначала в журнал, потом в состояние папки.
+///
+/// Раньше причина уходила ТОЛЬКО в состояние. Снаружи это выглядело так: воркер
+/// молча возвращается, сторож перезапускает его пять раз за минуту и помечает
+/// папку сбойной — в журнале при этом ни слова о том, что именно случилось, а
+/// текст в состоянии перетирается сообщением сторожа о перезапусках.
+fn fail_worker(state: &DaemonState, path: &Path, reason: impl Into<String>) {
+    let reason = reason.into();
+    tracing::error!("[{}] воркер остановлен: {}", path.display(), reason);
+    let path = path.to_path_buf();
+    tokio_block_on(async {
+        state.set_error(&path, reason).await;
+    });
+}
+
+fn mark_incomplete(storage: &Storage, path: &Path) {
+    if let Err(e) = storage.set_bulk_in_progress(true) {
+        tracing::warn!(
+            "[{}] не удалось отметить незавершённую индексацию: {}",
+            path.display(),
+            e
+        );
+    }
 }
 
 /// Выполнить initial reindex и запустить watcher-цикл для одной папки.
@@ -734,21 +857,26 @@ fn finish_batch(
 /// используется, cache-ci работает только по TTL fallback. Если задан — после
 /// каждого успешного `commit_batch()` worker асинхронно шлёт
 /// `POST /invalidate {file_paths: [...]}` со списком файлов batch'а.
-#[allow(clippy::too_many_arguments)]
 pub fn run_worker(
     entry: PathEntry,
     state: DaemonState,
     mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    initial_limiter: Option<Arc<Semaphore>>,
-    indexer_section: IndexerSection,
-    processor_registry: Option<Arc<ProcessorRegistry>>,
-    cache_client: Option<Arc<CacheClient>>,
+    stop: Arc<AtomicBool>,
+    options: WorkerOptions,
 ) {
+    let WorkerOptions {
+        initial_limiter,
+        indexer_section,
+        processor_registry,
+        cache_client,
+    } = options;
+    if shutdown_received(&mut shutdown_rx, &stop) {
+        return;
+    }
     // I/O: этот путь идёт в create_dir_all каталога индекса, в ключ состояния
-    // (`set_status`/`fail`) и в SQLite. Именно verbatim-форма (`\\?\`) роняла
-    // запись на узле с фильтр-стеком: каталог и сателлиты SQLite не создавались,
-    // а чтение продолжало работать — отсюда «висел готовым неделями».
+    // (`set_status`/`fail_worker`) и в SQLite. Именно verbatim-форма (`\?\`)
+    // роняла запись на узле с фильтр-стеком: каталог и сателлиты SQLite не
+    // создавались, а чтение продолжало работать — отсюда «висел готовым неделями».
     let path = crate::paths::canonicalize(&entry.path);
 
     // Отсутствующий корень — не «пустой репозиторий». Полный проход обходит
@@ -759,10 +887,13 @@ pub fn run_worker(
     // (например, `ka-upr\src\cfe` на перевыгрузке). Держим эту защиту явно —
     // теперь без verbatim в рабочих путях.
     if !path.exists() {
-        fail(
+        fail_worker(
             &state,
             &path,
-            format!("Путь недоступен: {} — каталога нет; индекс оставлен без изменений", path.display()),
+            format!(
+                "Путь недоступен: {} — каталога нет; индекс оставлен без изменений",
+                path.display()
+            ),
         );
         return;
     }
@@ -771,12 +902,12 @@ pub fn run_worker(
     let db_dir = match crate::index_location::directory_for_entry(&entry) {
         Ok(dir) => dir,
         Err(e) => {
-            fail(&state, &path, e.to_string());
+            fail_worker(&state, &path, e.to_string());
             return;
         }
     };
     if let Err(e) = std::fs::create_dir_all(&db_dir) {
-        fail(
+        fail_worker(
             &state,
             &path,
             format!(
@@ -794,7 +925,7 @@ pub fn run_worker(
     let mut index_config = match IndexConfig::load_from_dir(&db_dir) {
         Ok(c) => c,
         Err(e) => {
-            fail(&state, &path, format!("Загрузка IndexConfig: {}", e));
+            fail_worker(&state, &path, format!("Загрузка IndexConfig: {}", e));
             return;
         }
     };
@@ -816,6 +947,10 @@ pub fn run_worker(
     // расширения (`.h`: заголовок C или C++). Демон заполняет это поле на
     // старте автоопределением, если в конфиге его не указали.
     index_config.repo_language = entry.language.clone();
+    // Полнотекст в демоне собирается после объявления готовности: папка
+    // становится доступной сразу после ядра, `search_*` закрыты флагом
+    // `fts_build_pending` до конца сборки (см. `Storage::build_fts_deferred`).
+    index_config.defer_fts = true;
     let mut storage_config = StorageConfig {
         mode: index_config.storage_mode.clone(),
         memory_max_percent: index_config.memory_max_percent,
@@ -834,7 +969,7 @@ pub fn run_worker(
             sem.available_permits()
         );
     }
-    let _permit = match tokio_block_on_value(acquire_initial_slot(initial_limiter)) {
+    let _permit = match tokio_block_on_value(acquire_initial_slot(initial_limiter, stop.clone())) {
         Ok(permit) => permit,
         Err(SlotClosed) => {
             // Семафор закрывают при остановке демона. Это штатное завершение:
@@ -847,15 +982,7 @@ pub fn run_worker(
             return;
         }
     };
-
-    // Персональный стоп-сигнал: `daemon reload` меняет конфигурацию пути
-    // (например, `index_dir`) и останавливает ЭТОТ воркер, чтобы поднять заново
-    // с новым каталогом. Общий broadcast тут не годится — он гасит все папки.
-    // Проверяем до открытия базы и до первичной индексации: писать в старый
-    // каталог уже нельзя, а открывать на запись базу, которую вот-вот сменит
-    // новый воркер, — тем более.
-    if stop_requested(&stop) {
-        tracing::info!("[{}] получен стоп-сигнал до открытия базы — worker завершается", path.display());
+    if shutdown_received(&mut shutdown_rx, &stop) {
         return;
     }
 
@@ -891,16 +1018,32 @@ pub fn run_worker(
         DbProbe::HasData => true,
         DbProbe::Missing | DbProbe::Empty => false,
         DbProbe::Unreadable(причина) => {
-            fail(&state, &path, format!("База индекса не читается: {}", причина));
+            fail_worker(
+                &state,
+                &path,
+                format!("База индекса не читается: {}", причина),
+            );
             return;
         }
     };
 
     // Паспорт папки: по присланному журналу должно быть видно, с чем работали
     // и при каких настройках, иначе времена не с чем соотнести.
+    // Окно одиночной правки в паспорт папки: при нуле режим выключен, и это
+    // лучше сказать словами, а не «окно 0 мс».
+    let quick_window_note = {
+        let quick = entry
+            .quick_window_ms
+            .unwrap_or(index_config.quick_window_ms);
+        if quick == 0 {
+            "одиночный режим выключен".to_string()
+        } else {
+            format!("окно одиночной правки {} мс", quick)
+        }
+    };
     tracing::info!(
         "[{}] размер базы {}, настройки: порог перехода с пофайловой обработки на пакетную — \
-         {} файлов, пауза после события {} мс, потолок сбора {} мс, транзакция записи {} файлов",
+         {} файлов, пауза после события {} мс, потолок сбора {} мс, {}, транзакция записи {} файлов",
         path.display(),
         match std::fs::metadata(&db_path) {
             Ok(m) => format!("{} МБ", m.len() / (1024 * 1024)),
@@ -909,6 +1052,7 @@ pub fn run_worker(
         index_config.bulk_batch_threshold,
         entry.debounce_ms.unwrap_or(index_config.debounce_ms),
         entry.batch_ms.unwrap_or(index_config.batch_ms),
+        quick_window_note,
         index_config.batch_size
     );
 
@@ -929,10 +1073,14 @@ pub fn run_worker(
         match Storage::open_file(&db_path) {
             Ok(s) => s,
             Err(e) => {
-                fail(
+                fail_worker(
                     &state,
                     &path,
-                    format!("Storage::open_file: {:#}{}", e, crate::paths::verbatim_hint(&db_path)),
+                    format!(
+                        "Storage::open_file: {:#}{}",
+                        e,
+                        crate::paths::verbatim_hint(&db_path)
+                    ),
                 );
                 return;
             }
@@ -966,10 +1114,14 @@ pub fn run_worker(
         match Storage::open_auto(&db_path, &storage_config) {
             Ok(s) => s,
             Err(e) => {
-                fail(
+                fail_worker(
                     &state,
                     &path,
-                    format!("Storage::open_auto: {:#}{}", e, crate::paths::verbatim_hint(&db_path)),
+                    format!(
+                        "Storage::open_auto: {:#}{}",
+                        e,
+                        crate::paths::verbatim_hint(&db_path)
+                    ),
                 );
                 return;
             }
@@ -994,7 +1146,9 @@ pub fn run_worker(
         if let Err(e) = proc.migrate_schema(storage.conn()) {
             tracing::warn!(
                 "[{}] миграция схемы процессора «{}» упала: {}",
-                path.display(), proc.name(), e
+                path.display(),
+                proc.name(),
+                e
             );
         }
         let exts = proc.schema_extensions();
@@ -1003,12 +1157,35 @@ pub fn run_worker(
                 tracing::warn!(
                     "[{}] расширение схемы процессора «{}» упало: {}. \
                      Базовая индексация продолжится, но инструменты надстройки могут не работать.",
-                    path.display(), proc.name(), e
+                    path.display(),
+                    proc.name(),
+                    e
                 );
             } else {
                 tracing::info!(
                     "[{}] схема процессора «{}» применена ({} команд)",
-                    path.display(), proc.name(), exts.len()
+                    path.display(),
+                    proc.name(),
+                    exts.len()
+                );
+            }
+        }
+    }
+
+    // На новой базе (и при неполной надстройке) закрываем инструменты
+    // расширения с самого начала ядра: ключа `extras_build_complete` в базе ещё
+    // нет, а его отсутствие читается как «готово». Без явного снятия
+    // extension-tools отвечали бы пустыми данными весь проход ядра, пока
+    // отметка не будет выставлена перед фазой надстройки.
+    if let Some(proc) = resolved_processor.as_ref() {
+        let extras_incomplete =
+            !db_has_rows || !storage.extras_build_complete() || !proc.extras_present(&storage);
+        if extras_incomplete {
+            if let Err(e) = storage.set_extras_build_complete(false) {
+                tracing::warn!(
+                    "[{}] не снята отметка завершённости надстройки: {}",
+                    path.display(),
+                    e
                 );
             }
         }
@@ -1044,9 +1221,15 @@ pub fn run_worker(
     let parse_collector = resolved_processor
         .as_ref()
         .and_then(|proc| proc.parse_collector());
+    let incomplete_before_reindex = storage.bulk_in_progress();
     let indexer_result = {
         let mut indexer = Indexer::with_config(&mut storage, index_config.clone());
-        indexer.full_reindex_with_collector(&path, false, parse_collector.as_deref())
+        indexer.full_reindex_with_collector_and_stop(
+            &path,
+            false,
+            parse_collector.as_deref(),
+            Some(&stop),
+        )
     };
     let core_stages = crate::logging::stages_take();
     let reindex = match indexer_result {
@@ -1055,7 +1238,11 @@ pub fn run_worker(
                 "[{}] {}: просмотрено {} файлов за {} мс — записано {}, без изменений {}, \
                  не индексируется {}, удалено {}",
                 path.display(),
-                if db_has_rows { "проверка изменений при старте закончена" } else { "первичная индексация закончена" },
+                if db_has_rows {
+                    "проверка изменений при старте закончена"
+                } else {
+                    "первичная индексация закончена"
+                },
                 result.files_scanned,
                 result.elapsed_ms,
                 result.files_indexed,
@@ -1066,10 +1253,39 @@ pub fn run_worker(
             result
         }
         Err(e) => {
-            fail(&state, &path, format!("full_reindex: {:#}", e));
+            fail_worker(&state, &path, format!("full_reindex: {:#}", e));
             return;
         }
     };
+
+    if shutdown_received(&mut shutdown_rx, &stop) {
+        mark_incomplete(&storage, &path);
+        tracing::info!("[{}] индексация остановлена по сигналу", path.display());
+        return;
+    }
+
+    // 6. Отложенный полнотекст (см. `IndexConfig::defer_fts`) — ДО надстройки.
+    //    Порядок принципиален: `search_*` нуждаются только в FTS ядра, а не в
+    //    metadata/графе, и собираются раньше на время полного пересбора
+    //    надстройки (десятки минут на больших конфигурациях). Соединение всё
+    //    равно одно — фазы сериализуются, но поиск открывается раньше.
+    //    На время сборки папка уже Ready для остальных инструментов, `search_*`
+    //    закрыты флагом `fts_build_pending`. Для базы в памяти раннее Ready
+    //    бессмысленно (на диске её ещё нет), но собрать FTS нужно ДО
+    //    flush_to_disk — позже он в снимок не попадёт.
+    if storage.fts_build_pending() {
+        if !worked_in_memory && !stop.load(Ordering::Acquire) {
+            tokio_block_on(async {
+                state.set_status(&path, PathStatus::Ready).await;
+            });
+            tracing::info!(
+                "[{}] папка объявлена доступной — полнотекстовый поиск досчитывается; \
+                 инструменты search_* включатся по её завершении, остальные уже работают",
+                path.display()
+            );
+        }
+        build_deferred_fts(&storage, &path);
+    }
 
     // 6a. index_extras процессора — для BSL это парсинг Configuration.xml /
     //     Forms / EventSubscriptions и заполнение metadata_*-таблиц.
@@ -1085,6 +1301,10 @@ pub fn run_worker(
     // Сколько заняла надстройка целиком — для раскладки в итоге. Ноль
     // означает, что её не пересобирали (данные не менялись).
     let mut extras_ms: u128 = 0;
+    // Надстройка пересобрана полностью и успешно. При пропуске пересбора и на
+    // точечном пути признак остаётся истинным, но там и `full_rebuild` ложен —
+    // проверять их по отдельности не нужно.
+    let mut extras_full_ok = true;
     if let Some(proc) = resolved_processor.as_ref() {
         // Гейт против холостого re-enrichment на старте: если БД уже была и
         // mtime-fast-path не нашёл изменений (0 записано / 0 удалено), а extras
@@ -1093,9 +1313,11 @@ pub fn run_worker(
         // минуты). Любое изменение данных, новая БД или пустые extras → полный
         // проход как раньше. Инкрементальные правки покрывает watcher-цикл через
         // index_extras_for_files.
-        let skip_extras = db_has_rows
+        let skip_extras = !incomplete_before_reindex
+            && db_has_rows
             && reindex.files_indexed == 0
             && reindex.files_deleted == 0
+            && storage.extras_build_complete()
             && proc.extras_present(&storage);
 
         // Между «ничего не менялось» и «полный пересбор» есть третий случай:
@@ -1104,9 +1326,11 @@ pub fn run_worker(
         // больших конфигурациях стоит минуты недоступности (замер: 6 файлов из
         // 94 650 → 15,7 минуты), точечный отрабатывает за секунды. Полный
         // остаётся для новой БД, пустой надстройки и переполнения списка путей.
-        let incremental_extras = !skip_extras
+        let incremental_extras = !incomplete_before_reindex
+            && !skip_extras
             && db_has_rows
             && !reindex.paths_overflow
+            && storage.extras_build_complete()
             && proc.extras_present(&storage);
 
         let mut need_full = !skip_extras;
@@ -1131,8 +1355,11 @@ pub fn run_worker(
                     tracing::info!(
                         "[{}] надстройка процессора «{}» обновлена точечно на старте за {} мс \
                          (изменено {}, удалено {})",
-                        path.display(), proc.name(), t0.elapsed().as_millis(),
-                        changed.len(), deleted.len()
+                        path.display(),
+                        proc.name(),
+                        t0.elapsed().as_millis(),
+                        changed.len(),
+                        deleted.len()
                     );
                 }
                 Err(e) => {
@@ -1141,13 +1368,42 @@ pub fn run_worker(
                     tracing::warn!(
                         "[{}] точечное обновление надстройки процессора «{}» на старте упало: {}. \
                          Переходим на полный пересбор.",
-                        path.display(), proc.name(), e
+                        path.display(),
+                        proc.name(),
+                        e
                     );
                 }
             }
         }
 
-        if need_full {
+        // Прогрессивная готовность: полный пересбор надстройки идёт минутами,
+        // а базовое ядро уже записано в готовую базу. Если база на диске —
+        // объявляем папку Ready сейчас: инструменты ядра начинают отвечать
+        // сразу, а tools расширения отдают структурированное «слой ещё
+        // строится», пока не выставлен флаг завершённости надстройки.
+        // Для базы в памяти это не делаем: на диске её ещё нет, читать серверу
+        // выдачи нечего.
+        if need_full && !worked_in_memory && !stop.load(Ordering::Acquire) {
+            if let Err(e) = storage.set_extras_build_complete(false) {
+                tracing::warn!(
+                    "[{}] не снята отметка завершённости надстройки: {}",
+                    path.display(),
+                    e
+                );
+            }
+            tokio_block_on(async {
+                state.set_status(&path, PathStatus::Ready).await;
+            });
+            tracing::info!(
+                "[{}] базовая индексация готова — папка объявлена доступной; \
+                 надстройка процессора «{}» досчитывается в фоне, \
+                 инструменты расширения включатся по её завершении",
+                path.display(),
+                proc.name()
+            );
+        }
+
+        if need_full && !stop.load(Ordering::Acquire) {
             let t0 = std::time::Instant::now();
             // Сообщаем о НАЧАЛЕ: на больших конфигурациях полный пересбор идёт
             // минутами, и если он встанет — в журнале должна остаться запись
@@ -1155,23 +1411,61 @@ pub fn run_worker(
             tracing::info!(
                 "[{}] начат полный пересбор надстройки процессора «{}» \
                  (на больших конфигурациях занимает минуты)",
-                path.display(), proc.name()
+                path.display(),
+                proc.name()
             );
             let full_outcome = proc.index_extras(&path, &mut storage);
             extras_ms = t0.elapsed().as_millis();
             if let Err(e) = full_outcome {
+                extras_full_ok = false;
                 tracing::warn!(
                     "[{}] полный пересбор надстройки процессора «{}» упал: {}. \
                      Базовая индексация при этом сохранена.",
-                    path.display(), proc.name(), e
+                    path.display(),
+                    proc.name(),
+                    e
                 );
+                // Не держим инструменты расширения закрытыми навсегда: слой
+                // не собрался, но данные — ровно те, что есть. Ближайший
+                // полный проход (или рестарт демона) повторит его.
+                if let Err(e) = storage.set_extras_build_complete(true) {
+                    tracing::warn!(
+                        "[{}] не выставлена отметка завершённости надстройки: {}",
+                        path.display(),
+                        e
+                    );
+                }
             } else {
                 tracing::info!(
                     "[{}] полный пересбор надстройки процессора «{}» выполнен за {} мс",
-                    path.display(), proc.name(), extras_ms
+                    path.display(),
+                    proc.name(),
+                    extras_ms
                 );
             }
         }
+    }
+
+    // 6b. Номер версии данных — только если проход разобрал КАЖДЫЙ файл
+    //     (`--force` или пустая база) и надстройка пересобрана полностью и
+    //     успешно. Строго ДО flush_to_disk: в in-memory режиме запись после
+    //     сброса осталась бы только в памяти. Провал записи не фатален — базовая
+    //     индексация уже сохранена, а расхождение видно по отсутствию номера.
+    if reindex.full_rebuild && extras_full_ok {
+        if let Err(e) = storage.set_data_version(Storage::INDEX_DATA_VERSION) {
+            tracing::warn!(
+                "[{}] не удалось записать номер версии данных: {}. \
+                 Базовая индексация при этом сохранена.",
+                path.display(),
+                e
+            );
+        }
+    }
+
+    if shutdown_received(&mut shutdown_rx, &stop) {
+        mark_incomplete(&storage, &path);
+        tracing::info!("[{}] индексация остановлена по сигналу", path.display());
+        return;
     }
 
     // 7. Если БД была новой и открылась в памяти — flush + reopen в disk.
@@ -1180,13 +1474,21 @@ pub fn run_worker(
     let flush_started = std::time::Instant::now();
     if worked_in_memory {
         if let Err(e) = storage.flush_to_disk(&db_path) {
-            tracing::warn!("[{}] сброс базы из памяти на диск не удался: {}", path.display(), e);
+            tracing::warn!(
+                "[{}] сброс базы из памяти на диск не удался: {}",
+                path.display(),
+                e
+            );
         }
         drop(storage);
         storage = match Storage::open_file(&db_path) {
             Ok(s) => s,
             Err(e) => {
-                fail(&state, &path, format!("Storage::open_file (disk reopen): {:#}", e));
+                fail_worker(
+                    &state,
+                    &path,
+                    format!("Storage::open_file (disk reopen): {:#}", e),
+                );
                 return;
             }
         };
@@ -1206,12 +1508,20 @@ pub fn run_worker(
                 path.display(),
                 crate::logging::human_bytes(b),
                 crate::logging::human_bytes(a),
-                if released { "выполнен" } else { "система такого не умеет" }
+                if released {
+                    "выполнен"
+                } else {
+                    "система такого не умеет"
+                }
             ),
             _ => tracing::info!(
                 "[{}] возврат памяти системе: {}",
                 path.display(),
-                if released { "выполнен" } else { "система такого не умеет" }
+                if released {
+                    "выполнен"
+                } else {
+                    "система такого не умеет"
+                }
             ),
         }
     }
@@ -1220,22 +1530,25 @@ pub fn run_worker(
     // репо с 90k+ файлов). `PRAGMA wal_autocheckpoint=500` не гарантирует
     // физическое уменьшение файла — нужен явный TRUNCATE.
     match storage.checkpoint_truncate() {
-        Ok((busy, log_pages, _)) if busy == 0 => {
+        Ok((0, log_pages, _)) => {
             tracing::info!(
                 "[{}] журнал WAL схлопнут: вытеснено страниц {}",
-                path.display(), log_pages
+                path.display(),
+                log_pages
             );
         }
         Ok((busy, _, _)) => {
             tracing::info!(
                 "[{}] журнал WAL схлопнут частично (занято читателями: {})",
-                path.display(), busy
+                path.display(),
+                busy
             );
         }
         Err(e) => {
             tracing::warn!(
                 "[{}] схлопывание журнала WAL после первичной индексации не удалось: {}",
-                path.display(), e
+                path.display(),
+                e
             );
         }
     }
@@ -1247,16 +1560,21 @@ pub fn run_worker(
     // надстройка растёт быстрее ядра.
     let flush_ms = flush_started.elapsed().as_millis();
     let whole_ms = whole_started.elapsed().as_millis();
-    let others_ms = whole_ms.saturating_sub(
-        reindex.elapsed_ms as u128 + extras_ms + flush_ms,
-    );
-    let mut parts = vec![
-        format!("ядро {}", crate::logging::human_ms(reindex.elapsed_ms as u128)),
-    ];
+    let others_ms = whole_ms.saturating_sub(reindex.elapsed_ms as u128 + extras_ms + flush_ms);
+    let mut parts = vec![format!(
+        "ядро {}",
+        crate::logging::human_ms(reindex.elapsed_ms as u128)
+    )];
     if extras_ms > 0 {
-        parts.push(format!("надстройка {}", crate::logging::human_ms(extras_ms)));
+        parts.push(format!(
+            "надстройка {}",
+            crate::logging::human_ms(extras_ms)
+        ));
     }
-    parts.push(format!("сброс на диск {}", crate::logging::human_ms(flush_ms)));
+    parts.push(format!(
+        "сброс на диск {}",
+        crate::logging::human_ms(flush_ms)
+    ));
     // «Прочее» — освобождение памяти под разобранные файлы и переходы между
     // шагами. Показываем, только когда оно заметно, иначе слагаемые не сходятся
     // с полным временем и в это упирается первый же читатель журнала.
@@ -1305,9 +1623,13 @@ pub fn run_worker(
 
     // 8. Watcher-цикл
     let debounce_ms = entry.debounce_ms.unwrap_or(index_config.debounce_ms);
+    let quick_ms = entry
+        .quick_window_ms
+        .unwrap_or(index_config.quick_window_ms);
     let batch_ms = entry.batch_ms.unwrap_or(index_config.batch_ms);
     let watcher_config = WatcherConfig {
         debounce_ms,
+        quick_window_ms: quick_ms,
         batch_ms,
         exclude_dirs: index_config.exclude_dirs.clone(),
         exclude_file_patterns: index_config.exclude_file_patterns.clone(),
@@ -1317,16 +1639,25 @@ pub fn run_worker(
     let (watcher, rx) = match create_watcher(&path, &watcher_config) {
         Ok(pair) => pair,
         Err(e) => {
-            fail(&state, &path, format!("create_watcher: {}", e));
+            fail_worker(&state, &path, format!("create_watcher: {}", e));
             return;
         }
     };
     // Держим watcher на стеке — при drop watcher остановится.
     let _watcher = watcher;
 
+    // Окно одиночной правки для строки журнала: при нуле режим выключен.
+    let quick_note = if quick_ms == 0 {
+        "одиночный режим выключен".to_string()
+    } else {
+        format!("окно одиночной правки {} мс", quick_ms)
+    };
     tracing::info!(
-        "[{}] слежение за файлами включено (пауза после события {} мс, окно пакета {} мс)",
-        path.display(), debounce_ms, batch_ms
+        "[{}] слежение за файлами включено (пауза после события {} мс, окно пакета {} мс, {})",
+        path.display(),
+        debounce_ms,
+        batch_ms,
+        quick_note
     );
 
     let registry = ParserRegistry::from_languages(&index_config.languages);
@@ -1340,6 +1671,8 @@ pub fn run_worker(
     // shutdown-сигнал даже если файлов давно не меняли.
     const IDLE_POLL_MS: u64 = 500;
     // Обвязка для обработки пакетов — собирается один раз на весь цикл.
+    // Отметка о предупреждении по WAL живёт здесь же: она одна на поток папки.
+    let wal_warned_at = std::cell::Cell::new(None);
     let ctx = BatchContext {
         path: &path,
         entry: &entry,
@@ -1351,6 +1684,8 @@ pub fn run_worker(
         resolved_processor: resolved_processor.as_ref(),
         cache_client: cache_client.as_ref(),
         index_config: &index_config,
+        wal_warned_at: &wal_warned_at,
+        stop: &stop,
     };
 
     // Отложенные повторы по занятым файлам: путь → событие, счётчик попыток и
@@ -1362,14 +1697,15 @@ pub fn run_worker(
         std::collections::HashMap::new();
 
     loop {
-        // Общий shutdown демона либо персональный стоп (перезапуск одного пути
-        // на reload). Idle-таймаут poll_batch — 500 мс, столько же максимум
-        // воркер может не замечать сигнал, стоя в ожидании событий.
-        if shutdown_received(&mut shutdown_rx) || stop_requested(&stop) {
+        // Общий shutdown демона либо персональный стоп (остановка или
+        // перезапуск одного пути на reload). Idle-таймаут poll_batch — 500 мс,
+        // столько же максимум воркер может не замечать сигнал, стоя в ожидании
+        // событий.
+        if shutdown_received(&mut shutdown_rx, &stop) {
             break;
         }
 
-        let collected = match poll_batch(&rx, IDLE_POLL_MS, debounce_ms, batch_ms) {
+        let collected = match poll_batch(&rx, IDLE_POLL_MS, quick_ms, debounce_ms, batch_ms) {
             Ok(Some(b)) => {
                 // Число изменившихся файлов точное только когда сбор закончился
                 // тишиной. Упёрлись в потолок — поток ещё идёт, и в очереди
@@ -1439,9 +1775,16 @@ pub fn run_worker(
         }
     }
 
-    tracing::info!("[{}] остановка worker'а, завершающее схлопывание журнала WAL", path.display());
+    tracing::info!(
+        "[{}] остановка worker'а, завершающее схлопывание журнала WAL",
+        path.display()
+    );
     if let Err(e) = storage.checkpoint_truncate() {
-        tracing::warn!("[{}] завершающее схлопывание журнала WAL не удалось: {}", path.display(), e);
+        tracing::warn!(
+            "[{}] завершающее схлопывание журнала WAL не удалось: {}",
+            path.display(),
+            e
+        );
     }
 }
 
@@ -1461,10 +1804,29 @@ struct SlotClosed;
 /// воркера сторожем и запись в журнале, маскирующую настоящие аварии.
 async fn acquire_initial_slot(
     limiter: Option<Arc<Semaphore>>,
+    stop: Arc<AtomicBool>,
 ) -> Result<Option<OwnedSemaphorePermit>, SlotClosed> {
-    match limiter {
-        None => Ok(None),
-        Some(sem) => sem.acquire_owned().await.map(Some).map_err(|_| SlotClosed),
+    let Some(sem) = limiter else {
+        return if stop.load(Ordering::Acquire) {
+            Err(SlotClosed)
+        } else {
+            Ok(None)
+        };
+    };
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err(SlotClosed);
+        }
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            sem.clone().acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => return Ok(Some(permit)),
+            Ok(Err(_)) => return Err(SlotClosed),
+            Err(_) => {}
+        }
     }
 }
 
@@ -1506,11 +1868,42 @@ fn batch_outcome(
         ));
     }
     if !extras_ok {
-        return Err("базовый индекс обновлён, но слой extras не пересобран — граф вызовов \
+        return Err(
+            "базовый индекс обновлён, но слой extras не пересобран — граф вызовов \
              и связи данных отстают, см. журнал демона"
-            .to_string());
+                .to_string(),
+        );
     }
     Ok(())
+}
+
+/// С какого числа страниц журнала WAL схлопывание считается застрявшим. Порог
+/// около 16 МБ при странице 4 КБ: меньше — обычная короткая помеха от чужого
+/// чтения, она разойдётся сама, и предупреждать о ней незачем.
+const WAL_STUCK_WARN_FRAMES: i64 = 4096;
+
+/// Как часто повторять предупреждение, пока чужое чтение не отпустит журнал.
+/// Десять минут: чаще — значит засорять журнал демона одной и той же строкой,
+/// реже — легко пропустить затянувшуюся беду.
+const WAL_STUCK_WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Пора ли предупредить о не схлопнутом журнале WAL.
+///
+/// Вынесено чистой функцией ради модульного теста — тем же приёмом, что
+/// `batch_outcome`.
+fn wal_warning_due(
+    busy: i64,
+    log_frames: i64,
+    last: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    if busy == 0 || log_frames < WAL_STUCK_WARN_FRAMES {
+        return false;
+    }
+    match last {
+        None => true,
+        Some(t) => now.saturating_duration_since(t) >= WAL_STUCK_WARN_EVERY,
+    }
 }
 
 /// Запомнить имя не применённого файла для сводки по пакету — но не больше
@@ -1610,17 +2003,276 @@ mod tests {
         assert!(batch_outcome(true, 0, 0, 5, true).is_ok());
     }
 
+    /// Предупреждение о застрявшем журнале WAL: только когда есть незакрытое
+    /// чтение и журнал распух, и не чаще раза в десять минут.
+    #[test]
+    fn предупреждение_о_wal_только_по_делу_и_не_чаще_раза_в_десять_минут() {
+        let now = std::time::Instant::now();
+        assert!(!wal_warning_due(0, 100_000, None, now), "без busy молчим");
+        assert!(
+            !wal_warning_due(1, WAL_STUCK_WARN_FRAMES - 1, None, now),
+            "мелкая помеха от читателя предупреждения не стоит"
+        );
+        assert!(wal_warning_due(1, WAL_STUCK_WARN_FRAMES, None, now));
+
+        let warned = Some(now);
+        assert!(!wal_warning_due(
+            1,
+            100_000,
+            warned,
+            now + std::time::Duration::from_secs(60)
+        ));
+        assert!(wal_warning_due(
+            1,
+            100_000,
+            warned,
+            now + WAL_STUCK_WARN_EVERY
+        ));
+    }
+
+    /// Регресс: слежение за файлами писало в индекс текстовый файл любого
+    /// размера, хотя обход дерева такие файлы отбрасывает по `max_file_size`.
+    /// Так в базу попали два файла по 354 МБ, и папка целиком ушла в статус
+    /// «ошибка»: удалить их записи мешает защита от «архивной бомбы».
+    /// Правило приёма теперь одно на оба пути — `file_types::size_allowed`.
+    #[test]
+    fn слежение_не_берёт_текстовый_файл_сверх_лимита() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        std::fs::write(root.join("big.json"), "x".repeat(4096)).unwrap();
+        std::fs::write(root.join("small.json"), "y".repeat(16)).unwrap();
+
+        let mut storage = Storage::open_in_memory().unwrap();
+        let registry = ParserRegistry::new_all();
+        let apply_ctx = ApplyContext {
+            root: &root,
+            registry: &registry,
+            max_code_file_size: 5 * 1024 * 1024,
+            max_file_size: 1024,
+            repo_language: None,
+            extra_text_extensions: &[],
+            exclude_dirs: &[],
+        };
+
+        for name in ["big.json", "small.json"] {
+            apply_event(
+                &mut storage,
+                &FileEvent::Created(root.join(name)),
+                &apply_ctx,
+            );
+        }
+
+        assert!(
+            storage.get_file_by_path("small.json").unwrap().is_some(),
+            "файл в пределах лимита обязан попасть в индекс"
+        );
+        assert!(
+            storage.get_file_by_path("big.json").unwrap().is_none(),
+            "файл сверх лимита в индекс попадать не должен"
+        );
+    }
+
+    /// Регресс: демон индексирует с отложенным полнотекстом (`defer_fts`), а
+    /// дособирал его только при старте. Крупная пачка во время работы шла
+    /// полным проходом в пакетном режиме, ставила отметку «полнотекст не
+    /// собран» — и `search_*` оставались закрытыми до перезапуска демона.
+    /// Теперь проход пачки полнотекст не откладывает, а отметку, оставшуюся
+    /// от оборванной досборки на старте, дособирает.
+    #[test]
+    fn полный_проход_пачки_оставляет_полнотекст_собранным() {
+        for leftover in [false, true] {
+            полный_проход_пачки_с_отметкой(leftover);
+        }
+    }
+
+    fn полный_проход_пачки_с_отметкой(leftover: bool) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("main.py");
+        let text = root.join("readme.md");
+        std::fs::write(&file, "def before_edit():\n    return 1\n").unwrap();
+        std::fs::write(&text, "прежний текст").unwrap();
+
+        let mut storage = Storage::open_file(&tmp.path().join("index.db")).unwrap();
+        Indexer::with_config(&mut storage, IndexConfig::default())
+            .full_reindex(&root, true)
+            .unwrap();
+        assert!(!storage.fts_build_pending());
+        if leftover {
+            storage.set_fts_build_pending(true).unwrap();
+        }
+
+        std::fs::write(
+            &file,
+            "def after_edit_function():\n    return 2\n\n\ndef second():\n    pass\n",
+        )
+        .unwrap();
+        std::fs::write(&text, "складской резерв").unwrap();
+
+        let entry = crate::daemon_core::config::parse_str(&format!(
+            "[[paths]]\npath = '{}'\n",
+            root.display()
+        ))
+        .unwrap()
+        .paths
+        .remove(0);
+        let state = DaemonState::new();
+        let registry = ParserRegistry::new_all();
+        // Порог 0 — пакетный режим на любом числе файлов, как у крупной пачки.
+        let index_config = IndexConfig {
+            bulk_threshold: 0,
+            defer_fts: true,
+            ..Default::default()
+        };
+        let wal_warned_at = std::cell::Cell::new(None);
+        let stop = AtomicBool::new(false);
+        let ctx = BatchContext {
+            path: &root,
+            entry: &entry,
+            state: &state,
+            registry: &registry,
+            max_code_file_size: 5 * 1024 * 1024,
+            repo_language: None,
+            extra_text_extensions: &[],
+            resolved_processor: None,
+            cache_client: None,
+            index_config: &index_config,
+            wal_warned_at: &wal_warned_at,
+            stop: &stop,
+        };
+
+        process_batch_full_pass(
+            &ctx,
+            &mut storage,
+            &[
+                FileEvent::Modified(file.clone()),
+                FileEvent::Modified(text.clone()),
+            ],
+            std::time::Instant::now(),
+            String::new(),
+        );
+
+        assert!(
+            !storage.fts_build_pending(),
+            "после полного прохода пачки полнотекст обязан быть собран (leftover={leftover})"
+        );
+        assert!(
+            !storage
+                .search_functions("after_edit_function", 10, None)
+                .unwrap()
+                .is_empty(),
+            "поиск находит функцию из пачки без перезапуска демона (leftover={leftover})"
+        );
+        assert!(
+            !storage
+                .search_text("складской", 10, None)
+                .unwrap()
+                .is_empty(),
+            "текстовый поиск видит новый текст (leftover={leftover})"
+        );
+        assert!(
+            storage.search_text("прежний", 10, None).unwrap().is_empty(),
+            "прежний текст из полнотекста снят (leftover={leftover})"
+        );
+    }
+
+    /// Регресс: раскрытие созданной/переименованной папки пропускало только
+    /// встроенный `EXCLUDE_DIRS`, а пользовательские `exclude_dirs` из
+    /// `.code-index/config.json` игнорировало — и исключённая папка попадала
+    /// в индекс через события демона.
+    #[test]
+    fn раскрытие_созданной_папки_уважает_пользовательские_исключения() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        std::fs::create_dir_all(root.join("vendor")).unwrap();
+        std::fs::write(root.join("vendor/mod.py"), "x = 1\n").unwrap();
+
+        let mut storage = Storage::open_in_memory().unwrap();
+        let registry = ParserRegistry::new_all();
+        let exclude_dirs = vec!["vendor".to_string()];
+        let apply_ctx = ApplyContext {
+            root: &root,
+            registry: &registry,
+            max_code_file_size: 5 * 1024 * 1024,
+            max_file_size: 1024 * 1024,
+            repo_language: None,
+            extra_text_extensions: &[],
+            exclude_dirs: &exclude_dirs,
+        };
+
+        let outcome = apply_event(
+            &mut storage,
+            &FileEvent::Created(root.join("vendor")),
+            &apply_ctx,
+        );
+        assert_eq!(outcome, ApplyOutcome::Applied);
+        assert!(
+            storage.get_file_by_path("vendor/mod.py").unwrap().is_none(),
+            "файл из исключённой папки не должен попасть в индекс"
+        );
+    }
+
+    /// Вложенная исключённая папка: событие пришло на `app/`, но `app/vendor`
+    /// тоже пропускается — фильтр проверяет весь путь относительно корня.
+    #[test]
+    fn раскрытие_папки_уважает_вложенные_исключения() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        std::fs::create_dir_all(root.join("app/vendor")).unwrap();
+        std::fs::write(root.join("app/main.py"), "y = 2\n").unwrap();
+        std::fs::write(root.join("app/vendor/x.py"), "z = 3\n").unwrap();
+
+        let mut storage = Storage::open_in_memory().unwrap();
+        let registry = ParserRegistry::new_all();
+        let exclude_dirs = vec!["vendor".to_string()];
+        let apply_ctx = ApplyContext {
+            root: &root,
+            registry: &registry,
+            max_code_file_size: 5 * 1024 * 1024,
+            max_file_size: 1024 * 1024,
+            repo_language: None,
+            extra_text_extensions: &[],
+            exclude_dirs: &exclude_dirs,
+        };
+
+        apply_event(
+            &mut storage,
+            &FileEvent::Created(root.join("app")),
+            &apply_ctx,
+        );
+        assert!(
+            storage.get_file_by_path("app/main.py").unwrap().is_some(),
+            "обычный файл из созданной папки обязан попасть в индекс"
+        );
+        assert!(
+            storage
+                .get_file_by_path("app/vendor/x.py")
+                .unwrap()
+                .is_none(),
+            "файл из вложенной исключённой папки не должен попасть в индекс"
+        );
+    }
+
     /// Ограничение не задано — слот не нужен, воркер идёт дальше без ожидания.
     #[tokio::test]
     async fn без_ограничения_слот_не_требуется() {
-        assert!(acquire_initial_slot(None).await.unwrap().is_none());
+        assert!(acquire_initial_slot(None, Arc::new(AtomicBool::new(false)))
+            .await
+            .unwrap()
+            .is_none());
     }
 
     /// Обычный ход: свободный слот выдаётся.
     #[tokio::test]
     async fn свободный_слот_выдаётся() {
         let sem = Arc::new(Semaphore::new(1));
-        assert!(acquire_initial_slot(Some(sem)).await.unwrap().is_some());
+        assert!(
+            acquire_initial_slot(Some(sem), Arc::new(AtomicBool::new(false)))
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// Регресс S-4: на закрытом семафоре раньше была паника `expect("semaphore
@@ -1631,9 +2283,60 @@ mod tests {
         let sem = Arc::new(Semaphore::new(1));
         sem.close();
         assert!(matches!(
-            acquire_initial_slot(Some(sem)).await,
+            acquire_initial_slot(Some(sem), Arc::new(AtomicBool::new(false))).await,
             Err(SlotClosed)
         ));
+    }
+
+    #[test]
+    fn собственный_и_общий_сигналы_останавливают_worker() {
+        let (shutdown_tx, _) = tokio::sync::broadcast::channel(4);
+        let mut first_rx = shutdown_tx.subscribe();
+        let mut second_rx = shutdown_tx.subscribe();
+        let first_stop = AtomicBool::new(false);
+        let second_stop = AtomicBool::new(false);
+
+        first_stop.store(true, Ordering::Release);
+        assert!(shutdown_received(&mut first_rx, &first_stop));
+        assert!(!shutdown_received(&mut second_rx, &second_stop));
+
+        shutdown_tx.send(()).unwrap();
+        assert!(shutdown_received(&mut second_rx, &second_stop));
+    }
+
+    #[tokio::test]
+    async fn собственный_сигнал_штатно_завершает_задачу_worker() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let entry = crate::daemon_core::config::parse_str(&format!(
+            "[[paths]]\npath = '{}'\n",
+            tmp.path().display()
+        ))
+        .unwrap()
+        .paths
+        .remove(0);
+        let cfg = crate::daemon_core::config::DaemonFileConfig::default();
+        let state = DaemonState::new();
+        let (shutdown_tx, _) = tokio::sync::broadcast::channel(1);
+        let stop = Arc::new(AtomicBool::new(true));
+
+        let handle = tokio::task::spawn_blocking(move || {
+            run_worker(
+                entry,
+                state,
+                shutdown_tx.subscribe(),
+                stop,
+                WorkerOptions {
+                    initial_limiter: None,
+                    indexer_section: cfg.indexer,
+                    processor_registry: None,
+                    cache_client: None,
+                },
+            );
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), handle)
+            .await
+            .expect("worker должен заметить собственный сигнал")
+            .unwrap();
     }
 
     #[test]
@@ -1686,8 +2389,7 @@ mod tests {
     fn созревший_повтор_попадает_в_пачку_сам() {
         let now = std::time::Instant::now();
         let mut retries = std::collections::HashMap::new();
-        let mut busy = Vec::new();
-        busy.push(занятый("C:/repo/Configuration.xml"));
+        let busy = vec![занятый("C:/repo/Configuration.xml")];
         note_busy_retries(&mut retries, &[], busy, now, Path::new("C:/repo"));
 
         // Сразу срок не подошёл — пачка пустая.
@@ -1711,14 +2413,12 @@ mod tests {
             &mut retries,
             &[],
             vec![занятый("C:/repo/Configuration.xml")],
-            now - std::time::Duration::from_secs(600),
+            now,
             Path::new("C:/repo"),
         );
-        let (пачка, добавлено) = with_due_retries(
-            vec![занятый("C:/repo/Configuration.xml")],
-            &retries,
-            now,
-        );
+        let позже = now + std::time::Duration::from_secs(600);
+        let (пачка, добавлено) =
+            with_due_retries(vec![занятый("C:/repo/Configuration.xml")], &retries, позже);
         assert_eq!(добавлено, 0);
         assert_eq!(пачка.len(), 1);
     }
@@ -1730,11 +2430,23 @@ mod tests {
         let now = std::time::Instant::now();
         let mut retries = std::collections::HashMap::new();
         let событие = занятый("C:/repo/Configuration.xml");
-        note_busy_retries(&mut retries, &[], vec![событие.clone()], now, Path::new("C:/repo"));
+        note_busy_retries(
+            &mut retries,
+            &[],
+            vec![событие.clone()],
+            now,
+            Path::new("C:/repo"),
+        );
         assert_eq!(retries.len(), 1);
 
         // Тот же файл в пачке, среди занятых его нет — значит применён.
-        note_busy_retries(&mut retries, &[событие], Vec::new(), now, Path::new("C:/repo"));
+        note_busy_retries(
+            &mut retries,
+            &[событие],
+            Vec::new(),
+            now,
+            Path::new("C:/repo"),
+        );
         assert!(retries.is_empty());
     }
 
@@ -1766,7 +2478,10 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let db = tmp.path().join("index.db");
 
-        assert!(matches!(probe_db(&db), DbProbe::Missing), "файла ещё нет — базы нет");
+        assert!(
+            matches!(probe_db(&db), DbProbe::Missing),
+            "файла ещё нет — базы нет"
+        );
 
         // Ровно то, что делает сервер выдачи: создать файл со схемой и закрыть.
         drop(Storage::open_file(&db).unwrap());
@@ -1815,14 +2530,8 @@ mod tests {
     }
 }
 
-fn shutdown_received(rx: &mut tokio::sync::broadcast::Receiver<()>) -> bool {
-    matches!(rx.try_recv(), Ok(()))
-}
-
-/// Запрошен ли персональный стоп этого воркера (перезапуск одного пути при
-/// `daemon reload`). Флаг ставит runner перед подъёмом воркера заново.
-fn stop_requested(stop: &std::sync::atomic::AtomicBool) -> bool {
-    stop.load(std::sync::atomic::Ordering::Relaxed)
+fn shutdown_received(rx: &mut tokio::sync::broadcast::Receiver<()>, stop: &AtomicBool) -> bool {
+    stop.load(Ordering::Acquire) || matches!(rx.try_recv(), Ok(()))
 }
 
 /// Собрать список относительных file_path из batch'а FS-событий для отправки
@@ -1896,6 +2605,29 @@ fn collect_dirty_paths(root: &PathBuf, batch: &[FileEvent]) -> Vec<(String, i64)
     map.into_iter().collect()
 }
 
+/// Дособрать отложенный полнотекст (см. `IndexConfig::defer_fts`). Провал папку
+/// не роняет: `search_*` остаются закрытыми отметкой `fts_build_pending`, сборку
+/// повторит следующий полный проход или запуск демона.
+fn build_deferred_fts(storage: &Storage, path: &Path) {
+    let t0 = std::time::Instant::now();
+    crate::logging::stage_begin("полнотекстовый поиск");
+    let outcome = storage.build_fts_deferred();
+    crate::logging::stage_done("полнотекстовый поиск", t0.elapsed());
+    match outcome {
+        Ok(()) => tracing::info!(
+            "[{}] отложенный полнотекстовый поиск собран за {} мс",
+            path.display(),
+            t0.elapsed().as_millis()
+        ),
+        Err(e) => tracing::warn!(
+            "[{}] сборка отложенного полнотекста упала: {}. \
+             Поиск останется закрытым до следующего полного прохода или запуска демона.",
+            path.display(),
+            e
+        ),
+    }
+}
+
 fn tokio_block_on<F: std::future::Future<Output = ()>>(fut: F) {
     tokio_block_on_value::<(), F>(fut);
 }
@@ -1955,6 +2687,27 @@ impl ApplyOutcome {
     }
 }
 
+/// Имя каталога исключено из обхода — то же правило, что у обхода дерева в ядре
+/// (`IndexConfig::is_excluded_dir`): встроенный `EXCLUDE_DIRS` плюс
+/// пользовательские `exclude_dirs` из `.code-index/config.json`.
+fn dir_name_excluded(name: &str, exclude_dirs: &[String]) -> bool {
+    crate::indexer::file_types::EXCLUDE_DIRS.contains(&name)
+        || exclude_dirs.iter().any(|d| d == name)
+}
+
+/// Лежит ли каталог внутри исключённого: исключённым считается он сам либо
+/// любой его компонент пути относительно `root`. Нужно для событий на папку —
+/// иначе пользовательский `exclude_dirs` обходился бы через них.
+fn dir_path_excluded(root: &Path, dir: &Path, exclude_dirs: &[String]) -> bool {
+    let rel = dir.strip_prefix(root).unwrap_or(dir);
+    rel.components().any(|c| match c {
+        std::path::Component::Normal(name) => {
+            dir_name_excluded(&name.to_string_lossy(), exclude_dirs)
+        }
+        _ => false,
+    })
+}
+
 /// Обработать одно событие файловой системы: пересчитать хеш, записать/удалить в БД.
 ///
 /// И `Failed`, и `Busy` означают, что индекс в этом месте остался на прежнем
@@ -1964,31 +2717,51 @@ impl ApplyOutcome {
 /// Исчезнувший файл (NotFound) ошибкой НЕ считается — это штатный ход
 /// atomic-save через `.tmp` → rename, иначе каждое сохранение из редактора
 /// помечало бы папку сбойной.
-fn apply_event(
-    storage: &mut Storage,
-    root: &PathBuf,
-    event: &FileEvent,
-    registry: &ParserRegistry,
-    max_code_file_size: usize,
-    repo_language: Option<&str>,
-    extra_text_extensions: &[String],
-) -> ApplyOutcome {
+fn apply_event(storage: &mut Storage, event: &FileEvent, ctx: &ApplyContext<'_>) -> ApplyOutcome {
+    let root = ctx.root;
+    let registry = ctx.registry;
+    let max_code_file_size = ctx.max_code_file_size;
+    let max_file_size = ctx.max_file_size;
+    let repo_language = ctx.repo_language;
+    let extra_text_extensions = ctx.extra_text_extensions;
+    let exclude_dirs = ctx.exclude_dirs;
     match event {
         FileEvent::Modified(abs) | FileEvent::Created(abs) => {
             // Событие на существующем каталоге = папку создали или переименовали.
             // Файлы внутри своих событий не получили — раскрываем обходом, иначе
             // содержимое новой папки не попадёт в индекс до перезапуска демона.
             if abs.is_dir() {
-                return apply_dir_scan(
-                    storage,
-                    root,
-                    abs,
-                    registry,
-                    max_code_file_size,
-                    repo_language,
-                    extra_text_extensions,
-                );
+                // Папка, которая сама исключена (или лежит внутри исключённой),
+                // не раскрывается: иначе пользовательский `exclude_dirs`
+                // обходился бы событиями демона.
+                if dir_path_excluded(root, abs, exclude_dirs) {
+                    return ApplyOutcome::Applied;
+                }
+                return apply_dir_scan(storage, abs, ctx);
             }
+
+            // Правило приёма — ровно то же, что у обхода дерева: текстовый файл
+            // крупнее `max_file_size` в индекс не берём. Проверяем ДО чтения:
+            // иначе файл сначала целиком читается в память ради хеша, и только
+            // потом выяснялось бы, что индексировать его нельзя.
+            //
+            // Категория здесь считается по имени файла — двоичность по
+            // содержимому выясняется ниже, при чтении, и на решение о размере
+            // не влияет: двоичный файл всё равно не попадёт в индекс.
+            if let Ok(meta) = std::fs::metadata(abs) {
+                let by_name = categorize_file_in_repo(abs, repo_language, extra_text_extensions);
+                if !crate::indexer::file_types::size_allowed(
+                    abs,
+                    &by_name,
+                    meta.len(),
+                    max_file_size,
+                ) {
+                    // Не ошибка: обход дерева такой файл тоже пропускает,
+                    // просто считая его неиндексируемым.
+                    return ApplyOutcome::Applied;
+                }
+            }
+
             let (content, hash, is_binary) = match hasher::file_hash(abs) {
                 Ok(triple) => triple,
                 Err(e) => {
@@ -2014,7 +2787,8 @@ fn apply_event(
             };
 
             let meta = std::fs::metadata(abs).ok();
-            let mtime = meta.as_ref()
+            let mtime = meta
+                .as_ref()
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64);
@@ -2060,31 +2834,37 @@ fn apply_event(
                                 // v0.7.1: для html (и других dual-indexed языков) дополнительно пишем
                                 // raw-content в text_files — чтобы search_text/grep_text/read_file
                                 // продолжали работать как для обычного text-файла.
-                                let text_for_fts = if crate::indexer::file_types::is_dual_indexed_language(&language) {
-                                    Some(content.as_str())
-                                } else {
-                                    None
-                                };
-                                if let Err(e) = indexer.write_code_to_db(
-                                    &rel_path,
-                                    &hash,
-                                    &language,
-                                    pr.lines_total,
-                                    &pr,
-                                    false,
+                                let text_for_fts =
+                                    if crate::indexer::file_types::is_dual_indexed_language(
+                                        &language,
+                                    ) {
+                                        Some(content.as_str())
+                                    } else {
+                                        None
+                                    };
+                                if let Err(e) = indexer.write_code_to_db(CodeWriteParams {
+                                    rel_path: &rel_path,
+                                    content_hash: &hash,
+                                    language: &language,
+                                    lines_total: pr.lines_total,
+                                    parse_result: &pr,
+                                    skip_delete: false,
                                     mtime,
                                     file_size,
                                     text_for_fts,
-                                    crate::indexer::ContentInput::Raw(content.as_str()),
-                                ) {
-                                    tracing::debug!("[{}] запись кода {}: {}",
-                                        root.display(), rel_path, e);
+                                    content: ContentInput::Raw(content.as_str()),
+                                }) {
+                                    tracing::debug!(
+                                        "[{}] запись кода {}: {}",
+                                        root.display(),
+                                        rel_path,
+                                        e
+                                    );
                                     ok = false;
                                 }
                             }
                             Err(e) => {
-                                tracing::debug!("[{}] разбор {}: {}",
-                                    root.display(), rel_path, e);
+                                tracing::debug!("[{}] разбор {}: {}", root.display(), rel_path, e);
                                 ok = false;
                             }
                         }
@@ -2094,10 +2874,7 @@ fn apply_event(
                 FileCategory::Text => {
                     let text_started = std::time::Instant::now();
                     // Попробуем XML 1С — если есть BSL-блоки, пишем как код.
-                    let ext = abs
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("");
+                    let ext = abs.extension().and_then(|e| e.to_str()).unwrap_or("");
                     let indexed_as_code = if ext == "xml" {
                         let xml_parser = crate::parser::xml_1c::Xml1CParser;
                         if let Ok(pr) = xml_parser.parse(&content, &rel_path) {
@@ -2113,18 +2890,18 @@ fn apply_event(
                                     },
                                 );
                                 indexer
-                                    .write_code_to_db(
-                                        &rel_path,
-                                        &hash,
-                                        "xml_1c",
-                                        pr.lines_total,
-                                        &pr,
-                                        false,
+                                    .write_code_to_db(CodeWriteParams {
+                                        rel_path: &rel_path,
+                                        content_hash: &hash,
+                                        language: "xml_1c",
+                                        lines_total: pr.lines_total,
+                                        parse_result: &pr,
+                                        skip_delete: false,
                                         mtime,
                                         file_size,
-                                        None,
-                                        crate::indexer::ContentInput::Raw(content.as_str()),
-                                    )
+                                        text_for_fts: None,
+                                        content: ContentInput::Raw(content.as_str()),
+                                    })
                                     .is_ok()
                             } else {
                                 false
@@ -2138,17 +2915,21 @@ fn apply_event(
                     if !indexed_as_code {
                         let tr = TextParser::parse(&content);
                         let indexer = Indexer::new(storage);
-                        if let Err(e) = indexer.write_text_to_db(
-                            &rel_path,
-                            &hash,
-                            tr.lines_total,
-                            &tr.content,
-                            false,
+                        if let Err(e) = indexer.write_text_to_db(TextWriteParams {
+                            rel_path: &rel_path,
+                            content_hash: &hash,
+                            lines_total: tr.lines_total,
+                            content: &tr.content,
+                            skip_delete: false,
                             mtime,
                             file_size,
-                        ) {
-                            tracing::debug!("[{}] запись текста {}: {}",
-                                root.display(), rel_path, e);
+                        }) {
+                            tracing::debug!(
+                                "[{}] запись текста {}: {}",
+                                root.display(),
+                                rel_path,
+                                e
+                            );
                             ok = false;
                         }
                     }
@@ -2175,8 +2956,12 @@ fn apply_event(
                     // Провал удаления оставляет файл фантомом в выдаче —
                     // это расхождение индекса с диском, а не мелочь для тишины.
                     if let Err(e) = storage.delete_file(id) {
-                        tracing::debug!("[{}] удаление из индекса {}: {}",
-                            root.display(), rel_path, e);
+                        tracing::debug!(
+                            "[{}] удаление из индекса {}: {}",
+                            root.display(),
+                            rel_path,
+                            e
+                        );
                         ok = false;
                     }
                 }
@@ -2189,11 +2974,17 @@ fn apply_event(
                     Ok(0) => {}
                     Ok(n) => tracing::info!(
                         "[{}] каталог {} исчез — удалено файлов из индекса: {}",
-                        root.display(), rel_path, n
+                        root.display(),
+                        rel_path,
+                        n
                     ),
                     Err(e) => {
-                        tracing::warn!("[{}] удаление файлов исчезнувшего каталога {}: {}",
-                            root.display(), rel_path, e);
+                        tracing::warn!(
+                            "[{}] удаление файлов исчезнувшего каталога {}: {}",
+                            root.display(),
+                            rel_path,
+                            e
+                        );
                         ok = false;
                     }
                 }
@@ -2220,15 +3011,9 @@ fn apply_event(
 /// Возвращает худший исход по файлам внутри: `Failed`, если хоть один не
 /// применён насовсем, иначе `Busy`, если хоть один занят и ждёт повтора,
 /// иначе `Applied`.
-fn apply_dir_scan(
-    storage: &mut Storage,
-    root: &PathBuf,
-    dir: &Path,
-    registry: &ParserRegistry,
-    max_code_file_size: usize,
-    repo_language: Option<&str>,
-    extra_text_extensions: &[String],
-) -> ApplyOutcome {
+fn apply_dir_scan(storage: &mut Storage, dir: &Path, ctx: &ApplyContext<'_>) -> ApplyOutcome {
+    let root = ctx.root;
+    let exclude_dirs = ctx.exclude_dirs;
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) => {
@@ -2237,7 +3022,12 @@ fn apply_dir_scan(
             if e.kind() == std::io::ErrorKind::NotFound {
                 return ApplyOutcome::Applied;
             }
-            tracing::debug!("[{}] обход каталога {}: {}", root.display(), dir.display(), e);
+            tracing::debug!(
+                "[{}] обход каталога {}: {}",
+                root.display(),
+                dir.display(),
+                e
+            );
             // Причина та же, что у занятого файла, и лечится тем же повтором.
             return ApplyOutcome::Busy;
         }
@@ -2250,30 +3040,14 @@ fn apply_dir_scan(
             let excluded = path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| crate::indexer::file_types::EXCLUDE_DIRS.contains(&n))
+                .map(|n| dir_name_excluded(n, exclude_dirs))
                 .unwrap_or(false);
             if excluded {
                 continue;
             }
-            worst = worst.worse(apply_dir_scan(
-                storage,
-                root,
-                &path,
-                registry,
-                max_code_file_size,
-                repo_language,
-                extra_text_extensions,
-            ));
+            worst = worst.worse(apply_dir_scan(storage, &path, ctx));
         } else if path.is_file() {
-            worst = worst.worse(apply_event(
-                storage,
-                root,
-                &FileEvent::Created(path.clone()),
-                registry,
-                max_code_file_size,
-                repo_language,
-                extra_text_extensions,
-            ));
+            worst = worst.worse(apply_event(storage, &FileEvent::Created(path.clone()), ctx));
         }
     }
     worst

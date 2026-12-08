@@ -1,21 +1,20 @@
 //! Инкрементальное обновление по событиям наблюдателя: пофайловые ветки
 //! и сверка состава области по описи выгрузки.
 
-use std::path::Path;
-use anyhow::Result;
-use code_index_core::storage::Storage;
-use rusqlite::params;
+use crate::code_usages::extract_code_usages_for_index;
 use crate::xml::config_dump_info::parse_config_dump_info_rows;
 use crate::xml::event_subscriptions::parse_event_subscription_file;
-use crate::xml::dcs::parse_dcs_queries;
 use crate::xml::forms::{parse_form_file, parse_form_refs_file};
-use crate::code_usages::extract_code_usages;
 use crate::xml::object_attributes::{
     parse_object_attributes_file, parse_object_belonging, parse_object_header_xml,
 };
+use anyhow::Result;
+use code_index_core::storage::Storage;
+use rusqlite::params;
+use std::path::Path;
+use unicode_normalization::UnicodeNormalization;
 
 use super::*;
-
 
 /// Per-object обновление `data_links` для одного объекта: удалить его прежние
 /// рёбра (`from_object = X`) и переразобрать только его XML. Покрывает и
@@ -33,7 +32,11 @@ pub(crate) fn update_data_links_for_object(
     // Папка (plural) и имя объекта — из пути; ищем копии объекта во ВСЕХ sub-config
     // и объединяем рёбра (симметрично bulk index_data_links), а не разбираем один
     // пришедший файл. Удалённая/ушедшая копия отсеивается сама (файла нет).
-    let folder = match xml_path.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()) {
+    let folder = match xml_path
+        .parent()
+        .and_then(|d| d.file_name())
+        .and_then(|s| s.to_str())
+    {
         Some(s) => s.to_string(),
         None => return Ok(()),
     };
@@ -61,7 +64,10 @@ pub(crate) fn update_data_links_for_object(
              VALUES (?, ?, ?, ?, ?, ?, ?)",
         )?;
         for root in roots {
-            let cand = root.join(&folder).join(format!("{}.xml", stem));
+            let Some(cand) = equivalent_path(&root.join(&folder).join(format!("{}.xml", stem)))
+            else {
+                continue;
+            };
             if !cand.is_file() {
                 continue;
             }
@@ -72,7 +78,7 @@ pub(crate) fn update_data_links_for_object(
                             REPO_DEFAULT,
                             &owner_full,
                             &edge.from_path,
-                            &edge.to_object,
+                            edge.to_object.nfc().collect::<String>(),
                             edge.link_kind,
                             edge.is_composite as i64,
                             edge.is_universal as i64,
@@ -89,7 +95,6 @@ pub(crate) fn update_data_links_for_object(
     conn.execute("COMMIT", [])?;
     Ok(())
 }
-
 
 /// Per-object обновление `metadata_objects.attributes_json` для одного объекта.
 /// Переразбирает структуру по ВСЕМ sub-config'ам этого объекта (base + копии в
@@ -110,7 +115,11 @@ pub(crate) fn update_object_attributes_for_object(
     // Папка (plural) и имя объекта — из пути изменённого XML; ищем копии этого
     // объекта во всех sub-config (`roots`, посчитаны один раз на пачку) и мерджим
     // (base-first).
-    let folder = match xml_path.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()) {
+    let folder = match xml_path
+        .parent()
+        .and_then(|d| d.file_name())
+        .and_then(|s| s.to_str())
+    {
         Some(s) => s.to_string(),
         None => return Ok(()),
     };
@@ -118,15 +127,13 @@ pub(crate) fn update_object_attributes_for_object(
         Some(s) => s.to_string(),
         None => return Ok(()),
     };
-    let json_opt =
-        merged_object_structure(roots, &folder, &stem).map(|s| s.to_json().to_string());
+    let json_opt = merged_object_structure(roots, &folder, &stem).map(|s| s.to_json().to_string());
     conn.execute(
         "UPDATE metadata_objects SET attributes_json = ? WHERE repo = ? AND full_name = ?",
         params![json_opt, REPO_DEFAULT, &owner_full],
     )?;
     Ok(())
 }
-
 
 /// Per-object upsert строки `metadata_objects` (перечень + синоним + владелец
 /// `sub_config`) из шапки объектного XML. В отличие от `index_metadata_objects`
@@ -155,7 +162,11 @@ pub(crate) fn upsert_metadata_object(
         Some(x) => x,
         None => return Ok(()),
     };
-    let folder = match xml_path.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()) {
+    let folder = match xml_path
+        .parent()
+        .and_then(|d| d.file_name())
+        .and_then(|s| s.to_str())
+    {
         Some(s) => s.to_string(),
         None => return Ok(()),
     };
@@ -169,7 +180,10 @@ pub(crate) fn upsert_metadata_object(
     let mut owner_is_base = false;
     let mut any_copy = false;
     for sub_root in roots {
-        let cand = sub_root.join(&folder).join(format!("{}.xml", stem));
+        let Some(cand) = equivalent_path(&sub_root.join(&folder).join(format!("{}.xml", stem)))
+        else {
+            continue;
+        };
         if !cand.is_file() {
             continue;
         }
@@ -215,13 +229,19 @@ pub(crate) fn upsert_metadata_object(
              name = excluded.name, \
              synonym = excluded.synonym, \
              sub_config = excluded.sub_config",
-        params![REPO_DEFAULT, &full_name, meta_type, &stem, synonym, &owner],
+        params![
+            REPO_DEFAULT,
+            &full_name,
+            meta_type,
+            stem.nfc().collect::<String>(),
+            synonym,
+            &owner
+        ],
     )?;
     crate::schema::backfill_metadata_object_keys(conn)?;
     conn.execute("COMMIT", [])?;
     Ok(())
 }
-
 
 /// Per-file обновление строки `metadata_forms` для одной формы по её Form.xml.
 /// Слой `form_event` графа пересобирается отдельно (после всех форм батча).
@@ -250,13 +270,16 @@ pub(crate) fn update_metadata_forms_for_file(
                     params![REPO_DEFAULT, &owner_full, &form_name, &handlers_json],
                 )?;
             }
-            Err(e) => tracing::warn!("update_metadata_forms_for_file {}: {}", form_xml_path.display(), e),
+            Err(e) => tracing::warn!(
+                "update_metadata_forms_for_file {}: {}",
+                form_xml_path.display(),
+                e
+            ),
         }
     }
     conn.execute("COMMIT", [])?;
     Ok(())
 }
-
 
 /// Per-file обновление паспорта макета объекта по его описанию. Файл удалён —
 /// строка просто уходит из перечня.
@@ -274,13 +297,15 @@ pub(crate) fn update_object_template_for_file(
     let Some(stem) = template_xml_path.file_stem().and_then(|s| s.to_str()) else {
         return Ok(());
     };
-    let full_name = format!("{}.Template.{}", owner, stem);
+    let full_name = format!("{}.Template.{}", owner, stem.nfc().collect::<String>());
     let _ = conn.execute("ROLLBACK", []);
     conn.execute("BEGIN", [])?;
     conn.execute(
         "DELETE FROM metadata_objects WHERE repo = ? AND meta_type = 'Template' AND full_name = ?",
         params![REPO_DEFAULT, &full_name],
     )?;
+    // Строки схемы компоновки и её рёбра уходят вместе с паспортом макета.
+    delete_dcs_for_template(conn, &full_name)?;
     if template_xml_path.is_file() {
         if let Some(row) = template_row_from_path(repo_root, template_xml_path) {
             // Имя в шапке может отличаться от имени файла (переименование
@@ -292,18 +317,85 @@ pub(crate) fn update_object_template_for_file(
                      WHERE repo = ? AND meta_type = 'Template' AND full_name = ?",
                     params![REPO_DEFAULT, &row.full_name],
                 )?;
+                delete_dcs_for_template(conn, &row.full_name)?;
             }
             insert_template_row(conn, &row)?;
+            // Строка заведена заново: если это схема компоновки с
+            // существующим файлом содержимого — пересобираем её `dcs_*`.
+            rebuild_dcs_for_config_descriptor(repo_root, conn, template_xml_path, &row.full_name)?;
         }
     }
     conn.execute("COMMIT", [])?;
     Ok(())
 }
 
+/// Пересобрать `dcs_*` макета формата Конфигуратора по файлу его СОДЕРЖИМОГО
+/// (`<…>/Templates/<Имя>/Ext/Template.<ext>`). Имя макета — папка-прародитель
+/// (`<Имя>`), владелец — из восстановленного пути описания
+/// `<…>/Templates/<Имя>.xml`.
+///
+/// Своя транзакция; прежние строки макета сносятся ВСЕГДА (файл мог быть
+/// удалён или перестать быть схемой), новая заводится при наличии содержимого
+/// и корня `DataCompositionSchema`.
+fn update_dcs_for_config_template(
+    repo_root: &Path,
+    conn: &rusqlite::Connection,
+    path: &Path,
+) -> Result<()> {
+    let Some(template_dir) = path.parent().and_then(|d| d.parent()) else {
+        return Ok(());
+    };
+    let Some(name) = template_dir.file_name().and_then(|s| s.to_str()) else {
+        return Ok(());
+    };
+    let Some(templates_dir) = template_dir.parent() else {
+        return Ok(());
+    };
+    // Общие макеты лежат прямо в `CommonTemplates/<Имя>/Ext` — папки
+    // `Templates` у них нет, и `template_owner_from_path` тут ничего не разберёт
+    // (объекта-владельца у общего макета не существует).
+    let owner = match templates_dir.file_name().and_then(|s| s.to_str()) {
+        Some("CommonTemplates") => format!("CommonTemplate.{}", name),
+        _ => {
+            let descriptor = templates_dir.join(format!("{}.xml", name));
+            match template_owner_from_path(&descriptor) {
+                Some(o) => o,
+                None => return Ok(()),
+            }
+        }
+    };
+    let template_full = if owner.starts_with("CommonTemplate.") {
+        owner.clone()
+    } else {
+        format!("{}.Template.{}", owner, name)
+    };
+    let _ = conn.execute("ROLLBACK", []);
+    conn.execute("BEGIN", [])?;
+    delete_dcs_for_template(conn, &template_full)?;
+    if path.is_file() {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            if crate::xml::dcs::is_dcs_content(&content) {
+                let target = DcsTarget {
+                    template_full_name: template_full,
+                    owner_full_name: owner,
+                    content_rel: rel_path(repo_root, path),
+                    content_abs: path.to_path_buf(),
+                };
+                rebuild_dcs_schema(conn, &target)?;
+            }
+        }
+    }
+    conn.execute("COMMIT", [])?;
+    Ok(())
+}
 
 /// Per-file обновление строки `event_subscriptions` по её XML. Слой
 /// `subscription` графа пересобирается отдельно (после всех подписок батча).
-pub(crate) fn update_event_subscription_for_file(conn: &rusqlite::Connection, xml_path: &Path) -> Result<()> {
+pub(crate) fn update_event_subscription_for_file(
+    repo_root: &Path,
+    conn: &rusqlite::Connection,
+    xml_path: &Path,
+) -> Result<()> {
     let in_dir = xml_path
         .parent()
         .and_then(|p| p.file_name())
@@ -314,46 +406,101 @@ pub(crate) fn update_event_subscription_for_file(conn: &rusqlite::Connection, xm
     }
     let _ = conn.execute("ROLLBACK", []);
     conn.execute("BEGIN", [])?;
+    conn.execute("DELETE FROM event_subscriptions WHERE repo=?1 AND (source_path=?2 OR (owner=?3 AND name=?4))",
+        params![REPO_DEFAULT,rel_path(repo_root,xml_path),subscription_owner(repo_root,xml_path),xml_path.file_stem().and_then(|s| s.to_str()).unwrap_or("")])?;
     if xml_path.is_file() {
         match parse_event_subscription_file(xml_path) {
             Ok(Some(sub)) => {
-                let sources_json = serde_json::to_string(&sub.sources)?;
-                conn.execute(
-                    "DELETE FROM event_subscriptions WHERE repo = ? AND name = ?",
-                    params![REPO_DEFAULT, &sub.name],
-                )?;
-                conn.execute(
-                    "INSERT OR IGNORE INTO event_subscriptions \
-                     (repo, name, event, handler_module, handler_proc, sources_json) \
-                     VALUES (?, ?, ?, ?, ?, ?)",
-                    params![
-                        REPO_DEFAULT,
-                        &sub.name,
-                        &sub.event,
-                        &sub.handler_module,
-                        &sub.handler_proc,
-                        &sources_json
-                    ],
-                )?;
+                insert_event_subscription(repo_root, conn, xml_path, &sub)?;
             }
             Ok(None) => {}
-            Err(e) => tracing::warn!("update_event_subscription_for_file {}: {}", xml_path.display(), e),
-        }
-    } else {
-        // Файл удалён — имя подписки прочитать неоткуда; в выгрузке 1С имя
-        // подписки совпадает с именем файла (EventSubscriptions/<Name>.xml),
-        // удаляем по stem как приближению.
-        if let Some(stem) = xml_path.file_stem().and_then(|s| s.to_str()) {
-            conn.execute(
-                "DELETE FROM event_subscriptions WHERE repo = ? AND name = ?",
-                params![REPO_DEFAULT, stem],
-            )?;
+            Err(e) => tracing::warn!(
+                "update_event_subscription_for_file {}: {}",
+                xml_path.display(),
+                e
+            ),
         }
     }
     conn.execute("COMMIT", [])?;
     Ok(())
 }
 
+/// Файл СОДЕРЖИМОГО макета формата Конфигуратора по его пути:
+/// `<…>/Templates/<Имя>/Ext/Template.<ext>` — стем `Template`, родительская
+/// папка `Ext`, а её прародитель лежит в `Templates`. Расширение не проверяем:
+/// у схемы компоновки это `.xml`, у табличного документа `.mxl`, и вид макета
+/// из раскладки не виден.
+fn is_config_template_content(path: &Path) -> bool {
+    if path.file_stem().and_then(|s| s.to_str()) != Some("Template") {
+        return false;
+    }
+    let Some(ext_dir) = path.parent() else {
+        return false;
+    };
+    if ext_dir.file_name().and_then(|s| s.to_str()) != Some("Ext") {
+        return false;
+    }
+    ext_dir
+        .parent()
+        .and_then(|d| d.parent())
+        .and_then(|d| d.file_name())
+        .and_then(|s| s.to_str())
+        == Some("Templates")
+}
+
+/// Обновить справочник экспорта и пересчитать рёбра файлов пакета и зависящих
+/// от них процедур. Сброс возвращает и рёбра, отброшенные прежним отсевом.
+fn refresh_batch_call_graph(conn: &rusqlite::Connection, batch: &[String]) -> Result<()> {
+    let t = std::time::Instant::now();
+    let _ = conn.execute("ROLLBACK", []);
+    let tx = conn.unchecked_transaction()?;
+    let mut affected = std::collections::HashSet::new();
+    let mut unchanged_managers = std::collections::HashSet::new();
+    for path in batch {
+        let (changed, unchanged_manager) = update_exported_procs_for_file(&tx, path)?;
+        affected.extend(changed);
+        if unchanged_manager {
+            unchanged_managers.insert(path.as_str());
+        }
+    }
+    if exported_procs_empty(&tx) {
+        tracing::info!("справочник экспортных процедур пуст — собираю целиком");
+        rebuild_exported_procs(&tx)?;
+    }
+    code_index_core::logging::stage_add("справочник экспортных", t.elapsed());
+
+    let t = std::time::Instant::now();
+    create_batch_scope(&tx, batch)?;
+    let mut dependents = module_variable_dependents(&tx, batch, &unchanged_managers)?;
+    if !affected.is_empty() {
+        // Индекс calls(callee) находит и вызовы, отброшенные из графа ранее.
+        let mut callers = tx.prepare(
+            "SELECT f.path, c.caller FROM calls c JOIN files f ON f.id = c.file_id \
+             WHERE c.callee = ?1 AND c.caller IS NOT NULL \
+               AND NOT EXISTS (SELECT 1 FROM tmp_pcg_keys k \
+                               WHERE k.key = f.path || '::' || c.caller)",
+        )?;
+        for callee in &affected {
+            let rows = callers.query_map([callee], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            dependents.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+        }
+        dependents.sort_unstable();
+        dependents.dedup();
+    }
+    let found = t.elapsed();
+    reset_direct_edges_of_callers(&tx, &dependents)?;
+    extend_batch_scope(&tx, &dependents)?;
+    tracing::debug!(
+        "зависимых процедур {} — поиск {} мс, рёбра {} мс",
+        dependents.len(),
+        found.as_millis(),
+        (t.elapsed() - found).as_millis()
+    );
+    resolve_and_prune_direct_edges(&tx, EdgeScope::Batch, "proc_call_graph")?;
+    drop_batch_scope(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
 
 /// Per-file обновление ссылок формы: снести её прежние рёбра `form_*` (по
 /// префиксу `Form.<Имя>.` у канонического владельца) и обращения `form_query`
@@ -389,44 +536,16 @@ pub(crate) fn update_form_refs_for_file(
                 insert_form_refs(conn, &owner_full, &form_name, &rel, &refs)?;
                 backfill_data_link_keys(conn)?;
             }
-            Err(e) => tracing::warn!("update_form_refs_for_file {}: {}", form_xml_path.display(), e),
+            Err(e) => tracing::warn!(
+                "update_form_refs_for_file {}: {}",
+                form_xml_path.display(),
+                e
+            ),
         }
     }
     conn.execute("COMMIT", [])?;
     Ok(())
 }
-
-
-/// Per-file обновление обращений `dcs_query` по содержимому макета: снести
-/// строки файла и переразобрать, если это схема компоновки. Удалённый файл и
-/// макет другого рода оставляют файл без строк.
-pub(crate) fn update_dcs_usages_for_file(
-    repo_root: &Path,
-    conn: &rusqlite::Connection,
-    template_path: &Path,
-) -> Result<()> {
-    let rel = rel_path(repo_root, template_path);
-    let _ = conn.execute("ROLLBACK", []);
-    conn.execute("BEGIN", [])?;
-    conn.execute(
-        "DELETE FROM metadata_code_usages WHERE repo = ?1 AND file_path = ?2 \
-         AND usage_kind = 'dcs_query'",
-        params![REPO_DEFAULT, &rel],
-    )?;
-    if template_path.is_file() {
-        if let Some(content) = read_dcs_content(template_path) {
-            match parse_dcs_queries(&content) {
-                Ok(queries) => {
-                    insert_dcs_usages(conn, &rel, &queries)?;
-                }
-                Err(e) => tracing::warn!("update_dcs_usages_for_file {}: {}", template_path.display(), e),
-            }
-        }
-    }
-    conn.execute("COMMIT", [])?;
-    Ok(())
-}
-
 
 /// Инкрементально обновить extras для файлов одного watcher-батча.
 ///
@@ -473,9 +592,14 @@ pub fn run_incremental_extras(
     let mut sub_xmls: Vec<&std::path::PathBuf> = Vec::new();
     // Описания макетов объектов (`<Объект>/Templates/<Имя>.xml`).
     let mut template_xmls: Vec<&std::path::PathBuf> = Vec::new();
-    // Содержимое макетов (`Templates/<Имя>/Ext/Template.xml`): интересны схемы
-    // компоновки — их запросы идут в обратный индекс использований.
-    let mut dcs_xmls: Vec<&std::path::PathBuf> = Vec::new();
+    // Файлы содержимого макетов (`<Объект>/Templates/<Имя>/Ext/Template.<ext>`):
+    // для схемы компоновки по ним пересобираются `dcs_*`.
+    let mut dcs_contents: Vec<&std::path::PathBuf> = Vec::new();
+    // XML-выгрузка, годная как источник ссылок в коде (`CommonPicture.X`,
+    // `style:X`): формы, схемы, стили, объектные XML. Обрабатывается тем же
+    // пофайловым разбором, что и .bsl (`update_code_usages_for_file`), чтобы
+    // правка формы обновляла и `metadata_code_usages`.
+    let mut usage_xml_paths: Vec<&std::path::PathBuf> = Vec::new();
     // Источники data_links конфиг-уровня / role_rights изменились в этом батче.
     // Они лежат вне OBJECT_FOLDERS и не привязаны к одному объекту → при
     // попадании дешевле полностью пересобрать соответствующую таблицу.
@@ -487,8 +611,7 @@ pub fn run_incremental_extras(
     for p in changed.iter().chain(deleted.iter()) {
         let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-        let has_comp =
-            |name: &str| p.components().any(|c| c.as_os_str().to_str() == Some(name));
+        let has_comp = |name: &str| p.components().any(|c| c.as_os_str().to_str() == Some(name));
         if fname == "Rights.xml" && has_comp("Roles") {
             roles_dirty = true;
         }
@@ -513,15 +636,20 @@ pub fn run_incremental_extras(
                     dump_info_areas.push(ar);
                 }
             }
-        } else if fname == "Form.xml" {
+        } else if is_form_content_xml(p) {
             form_xmls.push(p);
-        } else if is_template_content_path(p) {
-            dcs_xmls.push(p);
         } else if ext == "xml"
-            && p.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()) == Some("Templates")
+            && p.parent()
+                .and_then(|d| d.file_name())
+                .and_then(|s| s.to_str())
+                == Some("Templates")
         {
             // Описание макета объекта: паспорт в перечне обновляется точечно.
             template_xmls.push(p);
+        } else if is_config_template_content(p) {
+            // Содержимое макета объекта (`Templates/<Имя>/Ext/Template.<ext>`):
+            // у схемы компоновки по нему пересобираются `dcs_*`.
+            dcs_contents.push(p);
         } else if p
             .parent()
             .and_then(|d| d.file_name())
@@ -532,6 +660,18 @@ pub fn run_incremental_extras(
             sub_xmls.push(p);
         } else if object_full_name_from_path(p).is_some() {
             object_xmls.push(p);
+        }
+    }
+
+    // XML-выгрузка как источник ссылок в коде (`CommonPicture.X`, `style:X`)
+    // собирается НЕЗАВИСИМО от категории выше: один и тот же файл может быть и
+    // `Form.xml` (для слоя форм), и носителем ссылок. `ConfigDumpInfo.xml`
+    // (опись состава) исключён — там перечислены имена, а не ссылки.
+    for p in changed.iter().chain(deleted.iter()) {
+        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if ext.eq_ignore_ascii_case("xml") && fname != "ConfigDumpInfo.xml" {
+            usage_xml_paths.push(p);
         }
     }
 
@@ -560,8 +700,11 @@ pub fn run_incremental_extras(
     // иначе пачка «только .bsl» не платила бы за лишний обход дерева.
     let need_roots =
         !dump_info_areas.is_empty() || !all_object_xmls.is_empty() || !object_xmls.is_empty();
-    let roots: Vec<std::path::PathBuf> =
-        if need_roots { sub_config_roots(repo_root) } else { Vec::new() };
+    let roots: Vec<std::path::PathBuf> = if need_roots {
+        sub_config_roots(repo_root)
+    } else {
+        Vec::new()
+    };
     // Фаза 3: сверка затронутых областей по свежей описи вместо квадратичного
     // полного пересбора метаданного слоя. Каждая область → точечный diff реестра
     // config_manifest; индексные действия — ТОЛЬКО на удалении объектов (каскад
@@ -577,8 +720,12 @@ pub fn run_incremental_extras(
         match reconcile_area(repo_root, conn, &roots, area_root) {
             Ok(s) => tracing::info!(
                 "reconcile_area {}: +{} ~{} -{} (объектов удалено {}, пере-собрано {})",
-                area_root.display(), s.added, s.updated, s.removed,
-                s.deleted_objects, s.remerged_objects,
+                area_root.display(),
+                s.added,
+                s.updated,
+                s.removed,
+                s.deleted_objects,
+                s.remerged_objects,
             ),
             Err(e) => tracing::warn!("reconcile_area {}: {}", area_root.display(), e),
         }
@@ -627,14 +774,16 @@ pub fn run_incremental_extras(
         update_object_template_for_file(repo_root, conn, p)?;
         code_index_core::logging::stage_add("макеты", t.elapsed());
     }
-    for p in &dcs_xmls {
+    for p in &dcs_contents {
         let t = std::time::Instant::now();
-        update_dcs_usages_for_file(repo_root, conn, p)?;
-        code_index_core::logging::stage_add("запросы СКД", t.elapsed());
+        if let Err(e) = update_dcs_for_config_template(repo_root, conn, p) {
+            tracing::warn!("dcs {}: {}", p.display(), e);
+        }
+        code_index_core::logging::stage_add("схемы компоновки", t.elapsed());
     }
     for p in &sub_xmls {
         let t = std::time::Instant::now();
-        update_event_subscription_for_file(conn, p)?;
+        update_event_subscription_for_file(repo_root, conn, p)?;
         code_index_core::logging::stage_add("подписки", t.elapsed());
     }
     for (имя, сколько) in [
@@ -643,7 +792,6 @@ pub fn run_incremental_extras(
         ("структура объектов", object_xmls.len()),
         ("формы", form_xmls.len()),
         ("связи форм", form_xmls.len()),
-        ("запросы СКД", dcs_xmls.len()),
         ("подписки", sub_xmls.len()),
     ] {
         if сколько > 0 {
@@ -672,6 +820,14 @@ pub fn run_incremental_extras(
     // по слоям: слои чередуются на каждом файле, и отметка менялась бы тысячи
     // раз в секунду, ничего не сообщая.
     code_index_core::logging::stage_begin("точечное обновление надстройки");
+    // База прежней версии несёт ключ metadata_modules без extension_name, и
+    // точечная запись строки модуля падает на ON CONFLICT. Перенос ключа делают
+    // полные проходы, а до них дело может не дойти вовсе — зовём и здесь.
+    if !bsl_paths.is_empty() {
+        if let Err(e) = migrate_metadata_modules_key_tx(conn) {
+            tracing::warn!("migrate_metadata_modules_key: {}", e);
+        }
+    }
     for p in &bsl_paths {
         files_done += 1;
         if progress.due() {
@@ -691,14 +847,6 @@ pub fn run_incremental_extras(
         let t = std::time::Instant::now();
         update_procedure_terms_for_file(repo_root, conn, p)?;
         code_index_core::logging::stage_add("термины процедур", t.elapsed());
-        // Справочник экспортных процедур ведётся вместе с модулем: по нему
-        // резолв узнаёт, куда ведут вызовы, не перебирая всю конфигурацию.
-        let t = std::time::Instant::now();
-        let rel = rel_path(repo_root, p);
-        if let Err(e) = update_exported_procs_for_file(conn, &rel) {
-            tracing::warn!("update_exported_procs_for_file {}: {}", rel, e);
-        }
-        code_index_core::logging::stage_add("справочник экспортных", t.elapsed());
         // Точечное ведение metadata_modules (dbgs): завести/обновить строку
         // модуля этого .bsl. Superset при живом config_changed-триггере.
         let t = std::time::Instant::now();
@@ -710,13 +858,38 @@ pub fn run_incremental_extras(
     if !bsl_paths.is_empty() {
         let сколько =
             code_index_core::logging::plural(bsl_paths.len() as u64, "файл", "файла", "файлов");
-        for имя in ["граф вызовов", "использования в коде", "термины процедур", "модули"] {
+        for имя in [
+            "граф вызовов",
+            "использования в коде",
+            "термины процедур",
+            "модули",
+        ] {
             code_index_core::logging::stage_set_detail(имя, сколько.clone());
         }
         tracing::debug!(
             "граф вызовов, пофайловая часть: {} мс на {} файлов",
             per_file_graph.as_millis(),
             bsl_paths.len()
+        );
+    }
+    // XML-выгрузка: ссылки в коде, живущие в формах/стилях/картинках
+    // (`CommonPicture.X`, `style:X`). Тот же пофайловый разбор, что у .bsl.
+    if !usage_xml_paths.is_empty() {
+        let t = std::time::Instant::now();
+        for p in &usage_xml_paths {
+            if let Err(e) = update_code_usages_for_file(repo_root, conn, p) {
+                tracing::warn!("update_code_usages_for_file (XML) {}: {}", p.display(), e);
+            }
+        }
+        code_index_core::logging::stage_add("использования в коде (XML)", t.elapsed());
+        code_index_core::logging::stage_set_detail(
+            "использования в коде (XML)",
+            code_index_core::logging::plural(
+                usage_xml_paths.len() as u64,
+                "файл",
+                "файла",
+                "файлов",
+            ),
         );
     }
     // Пофайловый обход закончен — дальше общий на всю пачку резолв адресов.
@@ -729,26 +902,8 @@ pub fn run_incremental_extras(
     // квадратичная деградация на bulk-батче в тысячи файлов).
     let t = std::time::Instant::now();
     if !bsl_paths.is_empty() {
-        // База, проиндексированная прежней версией, справочника не имеет —
-        // тогда собираем его один раз, иначе адреса вызовов не проставятся.
-        if exported_procs_empty(conn) {
-            tracing::info!("справочник экспортных процедур пуст — собираю целиком");
-            let _ = conn.execute("ROLLBACK", []);
-            conn.execute("BEGIN", [])?;
-            rebuild_exported_procs(conn)?;
-            conn.execute("COMMIT", [])?;
-        }
-        // Область — только файлы пакета: рёбра, которые не удалось адресовать
-        // однозначно, остаются с пустым адресом навсегда, и проход «по всем
-        // неадресованным» каждый раз перебирал бы весь граф заново.
-        let scope_paths: Vec<String> =
-            bsl_paths.iter().map(|p| rel_path(repo_root, p)).collect();
-        create_batch_scope(conn, &scope_paths)?;
-        let _ = conn.execute("ROLLBACK", []);
-        conn.execute("BEGIN", [])?;
-        resolve_and_prune_direct_edges(conn, EdgeScope::Batch, "proc_call_graph")?;
-        conn.execute("COMMIT", [])?;
-        drop_batch_scope(conn)?;
+        let paths: Vec<String> = bsl_paths.iter().map(|p| rel_path(repo_root, p)).collect();
+        refresh_batch_call_graph(conn, &paths)?;
     }
     // Слой extension_override зависит от functions.override_* (обновляется
     // core-индексатором при правке .bsl) — полный пересбор дёшев (один SELECT).
@@ -764,21 +919,27 @@ pub fn run_incremental_extras(
     code_index_core::logging::stage_add("граф вызовов", t.elapsed());
     // Конфиг-уровневые источники: полный пересбор затронутой таблицы. Каждая
     // функция сносит только свои строки (data_links config link_kind / всю
-    // role_rights), не трогая объектные рёбра графа данных.
-    if refs_dirty {
-        let t = std::time::Instant::now();
-        index_metadata_refs(repo_root, conn)?;
-        code_index_core::logging::stage_add("связи конфигурации", t.elapsed());
-    }
-    if roles_dirty {
-        let t = std::time::Instant::now();
-        index_role_rights(repo_root, conn)?;
-        code_index_core::logging::stage_add("права ролей", t.elapsed());
+    // role_rights), не трогая объектные рёбра графа данных. Обход дерева —
+    // один на обе фазы, и только если хотя бы одна из них реально нужна.
+    if refs_dirty || roles_dirty {
+        let scan = RepoScan::build(repo_root);
+        if refs_dirty {
+            let t = std::time::Instant::now();
+            index_subscription_defined_types(&scan, conn)?;
+            index_metadata_refs(&scan, conn)?;
+            code_index_core::logging::stage_add("связи конфигурации", t.elapsed());
+        }
+        if roles_dirty {
+            let t = std::time::Instant::now();
+            index_role_rights(&scan, conn)?;
+            code_index_core::logging::stage_add("права ролей", t.elapsed());
+        }
     }
     // Освежить статистику планировщика, если графовые таблицы (data_links /
     // proc_call_graph) разъехались со статистикой в ≥1.5× (например, bulk-залив
     // расширений). Только когда рёбра реально могли измениться в этом батче.
-    if !dump_info_areas.is_empty() || !bsl_paths.is_empty() || !object_xmls.is_empty() || refs_dirty {
+    if !dump_info_areas.is_empty() || !bsl_paths.is_empty() || !object_xmls.is_empty() || refs_dirty
+    {
         let t = std::time::Instant::now();
         if let Err(e) = maybe_analyze_graph_tables(conn) {
             tracing::warn!("maybe_analyze_graph_tables: {}", e);
@@ -787,7 +948,6 @@ pub fn run_incremental_extras(
     }
     Ok(())
 }
-
 
 /// Итог сверки одной области: сколько строк реестра добавлено/обновлено/убрано и
 /// сколько объектов реально удалено каскадом / пере-собрано после ухода
@@ -800,7 +960,6 @@ pub(crate) struct ReconcileStats {
     pub(crate) deleted_objects: usize,
     pub(crate) remerged_objects: usize,
 }
-
 
 /// Метаданные объекта по его singular full_name (`Catalog.X`) из
 /// `metadata_objects`: (meta_type, name-stem, дом = `sub_config`). `None` — если
@@ -829,7 +988,6 @@ pub(crate) fn lookup_object_meta(
     }
 }
 
-
 /// Каскадное удаление объекта — когда его уронила ДОМАШНЯЯ область (реальное
 /// удаление). Сносит: строку объекта, связи данных в обе стороны, формы, модули
 /// и ВСЕ строки объекта (сам + под-элементы) во ВСЕХ областях реестра. Роли и
@@ -851,12 +1009,19 @@ pub(crate) fn delete_object_cascade(
     conn.execute(
         "DELETE FROM metadata_objects \
          WHERE repo = ? AND meta_type = 'Template' AND full_name LIKE ? ESCAPE '\\'",
-        params![REPO_DEFAULT, format!("{}.Template.%", like_escape(full_name))],
+        params![
+            REPO_DEFAULT,
+            format!("{}.Template.%", like_escape(full_name))
+        ],
     )?;
     conn.execute(
         "DELETE FROM data_links WHERE repo = ? AND (from_object = ? OR to_object = ?)",
         params![REPO_DEFAULT, full_name, full_name],
     )?;
+    // Строки схем компоновки объекта (и общих макетов, владелец которых — сам
+    // макет) уносим вместе с объектом; его рёбра `dcs_query` уже унёс DELETE
+    // строкой выше.
+    delete_dcs_for_owner(conn, full_name)?;
     if let Some(folder) = plural_folder(meta_type) {
         let plural = format!("{}.{}", folder, name);
         conn.execute(
@@ -876,7 +1041,6 @@ pub(crate) fn delete_object_cascade(
     conn.execute("COMMIT", [])?;
     Ok(())
 }
-
 
 /// Пере-сборка объекта после ухода ЗАИМСТВОВАТЕЛЯ (дом жив): объект не удаляем,
 /// перечитываем перечень/синоним/владельца и структуру реквизитов по ОСТАВШИМСЯ
@@ -922,7 +1086,6 @@ pub(crate) fn remerge_object(
     Ok(())
 }
 
-
 /// Сверка ОДНОЙ области: свежая опись `ConfigDumpInfo.xml` ↔ строки этой области
 /// в реестре. Появились/изменились → правим ТОЛЬКО реестр (объектные файлы
 /// приедут своим ходом через пофайловую обработку). Пропали → приводим реестр к
@@ -941,7 +1104,9 @@ pub(crate) fn reconcile_area(
     // пустую: все прежние строки области — пропавшие, объекты чистятся по дому.
     let fresh: std::collections::HashMap<String, String> =
         if area_root.join("ConfigDumpInfo.xml").is_file() {
-            parse_config_dump_info_rows(area_root)?.into_iter().collect()
+            parse_config_dump_info_rows(area_root)?
+                .into_iter()
+                .collect()
         } else {
             std::collections::HashMap::new()
         };
@@ -993,9 +1158,8 @@ pub(crate) fn reconcile_area(
     let _ = conn.execute("ROLLBACK", []);
     conn.execute("BEGIN", [])?;
     {
-        let mut del = conn.prepare(
-            "DELETE FROM config_manifest WHERE repo = ? AND area = ? AND full_name = ?",
-        )?;
+        let mut del = conn
+            .prepare("DELETE FROM config_manifest WHERE repo = ? AND area = ? AND full_name = ?")?;
         for full_name in old.keys() {
             if !fresh.contains_key(full_name) {
                 del.execute(params![REPO_DEFAULT, &area, full_name])?;
@@ -1027,24 +1191,37 @@ pub(crate) fn reconcile_area(
     Ok(stats)
 }
 
-
-/// Per-file обновление `metadata_code_usages` для одного `.bsl`: снести прежние
-/// строки файла и переразобрать (или просто снести, если файл удалён).
+/// Per-file обновление `metadata_code_usages` для одного `.bsl`/`.xml`: снести
+/// прежние строки файла и переразобрать (или просто снести, если файл удалён).
+/// Разборщик выбирается по расширению: тела модулей — `extract_code_usages`,
+/// XML-выгрузка — `extract_xml_usages` (формы/стили/картинки).
 pub(crate) fn update_code_usages_for_file(
     repo_root: &Path,
     conn: &rusqlite::Connection,
     bsl_path: &Path,
 ) -> Result<()> {
     let rel = rel_path(repo_root, bsl_path);
+    let is_xml = bsl_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("xml"));
     let _ = conn.execute("ROLLBACK", []);
     conn.execute("BEGIN", [])?;
+    // `form_query` из того же `Form.xml` ведёт пофайловая ветка форм
+    // (`update_form_refs_for_file`): здесь её строки не трогаем.
     conn.execute(
-        "DELETE FROM metadata_code_usages WHERE repo = ?1 AND file_path = ?2",
+        "DELETE FROM metadata_code_usages WHERE repo = ?1 AND file_path = ?2 \
+         AND usage_kind <> 'form_query'",
         params![REPO_DEFAULT, &rel],
     )?;
     if bsl_path.is_file() {
         if let Ok(content) = std::fs::read_to_string(bsl_path) {
-            let usages = extract_code_usages(&content);
+            let usages = if is_xml {
+                crate::code_usages::extract_xml_usages(&content)
+            } else {
+                let owner_ref = crate::code_usages::owner_ref_from_path(&rel);
+                extract_code_usages_for_index(&content, owner_ref.as_deref())
+            };
             if !usages.is_empty() {
                 let mut stmt = conn.prepare(
                     "INSERT INTO metadata_code_usages \
@@ -1068,7 +1245,6 @@ pub(crate) fn update_code_usages_for_file(
     conn.execute("COMMIT", [])?;
     Ok(())
 }
-
 
 /// Per-file обновление механических термов для одного `.bsl`: снести свои
 /// (`mech:%`) строки файла и шапку модуля, пересобрать по текущему состоянию
@@ -1112,8 +1288,9 @@ pub(crate) fn update_procedure_terms_for_file(
                 "SELECT f.name, COALESCE(f.line_start, 0) FROM functions f \
                  JOIN files fl ON fl.id = f.file_id WHERE fl.path = ?1",
             )?;
-            let rows = stmt
-                .query_map(params![&rel], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            let rows = stmt.query_map(params![&rel], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
             rows.flatten().collect()
         };
         let lines: Vec<String> = std::fs::read_to_string(bsl_path)
@@ -1223,27 +1400,8 @@ fn edt_object_from_mdo(path: &Path) -> Option<(String, String)> {
 /// `<Папка типа>/<Объект>/Forms/<Форма>/Form.form`, общая форма — сама объект
 /// (`CommonForms/<Имя>/Form.form`).
 fn edt_form_owner(path: &Path) -> Option<(String, String)> {
-    let segs: Vec<&str> = path
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(s) => s.to_str(),
-            _ => None,
-        })
-        .collect();
-    if let Some(i) = segs.iter().rposition(|s| *s == "Forms") {
-        if i < 2 {
-            return None;
-        }
-        let form_name = segs.get(i + 1)?;
-        Some((
-            format!("{}.{}", segs[i - 2], segs[i - 1]),
-            form_name.to_string(),
-        ))
-    } else {
-        let i = segs.iter().rposition(|s| *s == "CommonForms")?;
-        let name = segs.get(i + 1)?;
-        Some((format!("CommonForms.{}", name), name.to_string()))
-    }
+    let (owner, name) = form_owner_from_dir(path.parent()?)?;
+    Some((owner, name.to_owned()))
 }
 
 /// Имя роли по пути `Roles/<Имя>/Rights.rights`.
@@ -1257,8 +1415,11 @@ fn edt_role_name(path: &Path) -> Option<String> {
 }
 
 /// Завести/обновить один объект EDT по его `.mdo`: строка перечня, структура,
-/// связи данных (объектные и конфигурационные), подписка на событие.
+/// связи данных (объектные и конфигурационные), подписка на событие, паспорта
+/// макетов. `repo_root` нужен паспортам макетов — путь их содержимого пишется
+/// относительно корня репозитория.
 fn upsert_edt_object(
+    repo_root: &Path,
     conn: &rusqlite::Connection,
     mdo_path: &Path,
     obj_name: &str,
@@ -1307,6 +1468,29 @@ fn upsert_edt_object(
         ],
     )?;
 
+    // Паспорта макетов объекта пересобираются целиком: их описания лежат в
+    // этом же `.mdo`, а прежние строки могли остаться от прошлой версии файла
+    // (удалённый или переименованный макет).
+    //
+    // Строки схем компоновки снимаются ДО переустановки паспортов — так
+    // закрывается и переименование, и удаление макета в `.mdo`.
+    delete_dcs_for_owner(conn, &full_name)?;
+    conn.execute(
+        "DELETE FROM metadata_objects \
+         WHERE repo = ? AND meta_type = 'Template' AND full_name LIKE ? ESCAPE '\\'",
+        params![
+            REPO_DEFAULT,
+            format!("{}.Template.%", like_escape(&full_name))
+        ],
+    )?;
+    if let Some(obj_dir) = mdo_path.parent() {
+        let tpls = edt_mdo::parse_mdo_templates(&content);
+        for t in &tpls {
+            let row = template_row_from_edt(repo_root, &full_name, obj_dir, t);
+            insert_template_row(conn, &row)?;
+        }
+    }
+
     // Связи данных объекта пересобираются целиком: и объектные, и
     // конфигурационные лежат в этом же файле.
     conn.execute(
@@ -1350,6 +1534,33 @@ fn upsert_edt_object(
         }
     }
 
+    // Схемы компоновки макетов объекта пересобираются ПОСЛЕ связей данных, и
+    // это обязательно: блок выше сносит ВСЕ рёбра объекта (`from_object = ?`)
+    // и унёс бы вместе с ними только что записанные рёбра `dcs_query`.
+    // Пересобираем сразу, не дожидаясь полного прохода: иначе после правки
+    // `.mdo` строк схемы в индексе не было бы вовсе.
+    if let Some(obj_dir) = mdo_path.parent() {
+        for t in edt_mdo::parse_mdo_templates(&content) {
+            if t.template_type != "DataCompositionSchema" {
+                continue;
+            }
+            let dir = obj_dir.join("Templates").join(&t.name);
+            let Some(abs) = template_content_in_dir(&dir) else {
+                continue;
+            };
+            if !abs.is_file() {
+                continue;
+            }
+            let target = DcsTarget {
+                template_full_name: format!("{}.Template.{}", full_name, t.name),
+                owner_full_name: full_name.clone(),
+                content_rel: rel_path(repo_root, &abs),
+                content_abs: abs,
+            };
+            rebuild_dcs_schema(conn, &target)?;
+        }
+    }
+
     if meta_type == "EventSubscription" {
         conn.execute(
             "DELETE FROM event_subscriptions WHERE repo = ? AND name = ?",
@@ -1375,11 +1586,7 @@ fn upsert_edt_object(
 
 /// Убрать объект EDT, чей `.mdo` исчез: строку перечня, его связи, формы,
 /// модули и подписку.
-fn delete_edt_object(
-    conn: &rusqlite::Connection,
-    folder: &str,
-    obj_name: &str,
-) -> Result<()> {
+fn delete_edt_object(conn: &rusqlite::Connection, folder: &str, obj_name: &str) -> Result<()> {
     let meta_type = match edt_meta_type_by_folder(folder) {
         Some(t) => t,
         None => return Ok(()),
@@ -1397,12 +1604,17 @@ fn delete_edt_object(
     conn.execute(
         "DELETE FROM metadata_objects \
          WHERE repo = ? AND meta_type = 'Template' AND full_name LIKE ? ESCAPE '\\'",
-        params![REPO_DEFAULT, format!("{}.Template.%", like_escape(&full_name))],
+        params![
+            REPO_DEFAULT,
+            format!("{}.Template.%", like_escape(&full_name))
+        ],
     )?;
     conn.execute(
         "DELETE FROM data_links WHERE repo = ? AND from_object = ?",
         params![REPO_DEFAULT, &full_name],
     )?;
+    // Строки схем компоновки объекта уходят вместе с объектом.
+    delete_dcs_for_owner(conn, &full_name)?;
     conn.execute(
         "DELETE FROM metadata_forms WHERE repo = ? AND owner_full_name = ?",
         params![REPO_DEFAULT, &owner_key],
@@ -1420,10 +1632,7 @@ fn delete_edt_object(
         )?;
     }
     if meta_type == "Role" {
-        conn.execute(
-            "DELETE FROM role_rights WHERE repo = ? AND role_name = ?",
-            params![REPO_DEFAULT, obj_name],
-        )?;
+        clear_role_rights(conn, Some(obj_name))?;
     }
     conn.execute("COMMIT", [])?;
     Ok(())
@@ -1463,30 +1672,116 @@ fn update_edt_role_rights(conn: &rusqlite::Connection, rights_path: &Path) -> Re
     };
     let _ = conn.execute("ROLLBACK", []);
     conn.execute("BEGIN", [])?;
-    conn.execute(
-        "DELETE FROM role_rights WHERE repo = ? AND role_name = ?",
-        params![REPO_DEFAULT, &role_name],
-    )?;
-    if rights_path.is_file() {
-        match crate::xml::metadata_refs::parse_role_rights_file(rights_path) {
-            Ok(rights) => {
-                let mut stmt = conn.prepare(
-                    "INSERT OR IGNORE INTO role_rights (repo, role_name, object_name, right_name) \
-                     VALUES (?, ?, ?, ?)",
-                )?;
-                for r in rights {
-                    stmt.execute(params![
-                        REPO_DEFAULT,
-                        &role_name,
-                        &r.object_name,
-                        &r.right_name
-                    ])?;
-                }
-            }
-            Err(e) => tracing::warn!("edt role_rights {}: {}", rights_path.display(), e),
+    clear_role_rights(conn, Some(&role_name))?;
+    match crate::xml::metadata_refs::parse_role_access_file(rights_path) {
+        Ok(Some(access)) => {
+            insert_role_access(conn, &role_name, access)?;
         }
+        Ok(None) => {}
+        Err(e) => tracing::warn!("edt role_rights {}: {}", rights_path.display(), e),
     }
     backfill_role_right_keys(conn)?;
+    conn.execute("COMMIT", [])?;
+    Ok(())
+}
+
+/// Обновить паспорт одного макета EDT по файлу его содержимого (или убрать
+/// паспорт, если файл исчез).
+///
+/// Описание макета живёт в `.mdo` объекта-владельца, поэтому читаем его и
+/// берём имя/вид оттуда. Объект удалён — паспорта уже снял `delete_edt_object`,
+/// здесь делать нечего.
+fn update_edt_template_for_file(
+    repo_root: &Path,
+    conn: &rusqlite::Connection,
+    path: &Path,
+) -> Result<()> {
+    let Some((full_name, template_name)) = edt_template_ident(path) else {
+        return Ok(());
+    };
+    let Some(obj_dir) = path
+        .parent()
+        .and_then(|d| d.parent())
+        .and_then(|d| d.parent())
+    else {
+        return Ok(());
+    };
+    let Some(obj_name) = obj_dir.file_name().and_then(|s| s.to_str()) else {
+        return Ok(());
+    };
+    let mdo = obj_dir.join(format!("{}.mdo", obj_name));
+    let content = match std::fs::read_to_string(&mdo) {
+        Ok(c) => c,
+        // Объект удалён вместе с макетами — их паспорта снял delete_edt_object.
+        Err(_) => return Ok(()),
+    };
+    let template_full = format!("{}.Template.{}", full_name, template_name);
+
+    let _ = conn.execute("ROLLBACK", []);
+    conn.execute("BEGIN", [])?;
+    conn.execute(
+        "DELETE FROM metadata_objects WHERE repo = ? AND meta_type = 'Template' AND full_name = ?",
+        params![REPO_DEFAULT, &template_full],
+    )?;
+    // У удалённого файла содержимого паспорт получит причину «нет файла
+    // содержимого», у нового — размер и путь.
+    if let Some(t) = crate::xml::edt_mdo::parse_mdo_templates(&content)
+        .into_iter()
+        .find(|t| t.name == template_name)
+    {
+        let row = template_row_from_edt(repo_root, &full_name, obj_dir, &t);
+        insert_template_row(conn, &row)?;
+    }
+    crate::schema::backfill_metadata_object_keys(conn)?;
+    conn.execute("COMMIT", [])?;
+    Ok(())
+}
+
+/// Полное имя владельца макета EDT и имя макета по пути файла его содержимого
+/// (`<Папка типа>/<Объект>/Templates/<Имя>/Template.<ext>`). `None`, если
+/// раскладка не та или описание объекта (`.mdo`) уже исчезло.
+///
+/// Вывод вынесен отдельно: одним и тем же разбором пути пользуются и обновление
+/// паспорта макета, и пересборка строк схемы компоновки.
+fn edt_template_ident(path: &Path) -> Option<(String, String)> {
+    let template_name = path.parent()?.file_name()?.to_str()?.to_string();
+    let obj_dir = path.parent()?.parent()?.parent()?;
+    let obj_name = obj_dir.file_name()?.to_str()?;
+    let mdo = obj_dir.join(format!("{}.mdo", obj_name));
+    let content = std::fs::read_to_string(&mdo).ok()?;
+    let (meta_type, _name, _syn) = crate::xml::edt_mdo::parse_mdo_header(&content)?;
+    Some((format!("{}.{}", meta_type, obj_name), template_name))
+}
+
+/// Пересобрать `dcs_*` макета EDT по файлу его содержимого: своя транзакция,
+/// прежние строки макета сносятся ВСЕГДА, а новая заводится только если файл
+/// на месте и действительно является схемой компоновки (проверка по корню —
+/// вид макета из раскладки тут не виден).
+fn update_dcs_for_edt_template(
+    repo_root: &Path,
+    conn: &rusqlite::Connection,
+    path: &Path,
+) -> Result<()> {
+    let Some((owner, template_name)) = edt_template_ident(path) else {
+        return Ok(());
+    };
+    let template_full = format!("{}.Template.{}", owner, template_name);
+    let _ = conn.execute("ROLLBACK", []);
+    conn.execute("BEGIN", [])?;
+    delete_dcs_for_template(conn, &template_full)?;
+    if path.is_file() {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            if crate::xml::dcs::is_dcs_content(&content) {
+                let target = DcsTarget {
+                    template_full_name: template_full,
+                    owner_full_name: owner,
+                    content_rel: rel_path(repo_root, path),
+                    content_abs: path.to_path_buf(),
+                };
+                rebuild_dcs_schema(conn, &target)?;
+            }
+        }
+    }
     conn.execute("COMMIT", [])?;
     Ok(())
 }
@@ -1504,11 +1799,26 @@ pub(crate) fn run_incremental_extras_edt(
     let mut removed_objects: Vec<(String, String)> = Vec::new();
     let mut forms: Vec<&std::path::PathBuf> = Vec::new();
     let mut roles: Vec<&std::path::PathBuf> = Vec::new();
+    // Файлы содержимого макетов (`<Тип>/<Объект>/Templates/<Имя>/Template.<ext>`).
+    let mut templates: Vec<&std::path::PathBuf> = Vec::new();
 
     let classify = |p: &std::path::PathBuf| -> (&'static str, Option<(String, String)>) {
         let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if ext.eq_ignore_ascii_case("bsl") {
+        // Макет: имя файла содержимого в EDT всегда `Template`, а папка
+        // `<Имя>` лежит внутри папки `Templates` объекта. Расширение зависит
+        // от вида макета (`.dcs` у схемы компоновки, `.mxlx` у табличного
+        // документа, `.txt` у текстового, своё у двоичных данных), так что
+        // опознаём по стему, а не по расширению.
+        let in_templates = p
+            .parent()
+            .and_then(|d| d.parent())
+            .and_then(|d| d.file_name())
+            .and_then(|s| s.to_str())
+            == Some("Templates");
+        if in_templates && p.file_stem().and_then(|s| s.to_str()) == Some("Template") {
+            ("template", None)
+        } else if ext.eq_ignore_ascii_case("bsl") {
             ("bsl", None)
         } else if fname == "Form.form" {
             ("form", None)
@@ -1529,6 +1839,7 @@ pub(crate) fn run_incremental_extras_edt(
             ("bsl", _) => bsl_changed.push(p),
             ("form", _) => forms.push(p),
             ("rights", _) => roles.push(p),
+            ("template", _) => templates.push(p),
             ("object", Some((folder, name))) => objects.push((p, folder, name)),
             _ => {}
         }
@@ -1538,6 +1849,7 @@ pub(crate) fn run_incremental_extras_edt(
             ("bsl", _) => bsl_deleted.push(p),
             ("form", _) => forms.push(p),
             ("rights", _) => roles.push(p),
+            ("template", _) => templates.push(p),
             ("object", Some((folder, name))) => removed_objects.push((folder, name)),
             _ => {}
         }
@@ -1551,7 +1863,7 @@ pub(crate) fn run_incremental_extras_edt(
         }
     }
     for (path, _folder, name) in &objects {
-        if let Err(e) = upsert_edt_object(conn, path, name) {
+        if let Err(e) = upsert_edt_object(repo_root, conn, path, name) {
             tracing::warn!("edt upsert {}: {}", path.display(), e);
         }
     }
@@ -1565,9 +1877,25 @@ pub(crate) fn run_incremental_extras_edt(
             tracing::warn!("edt rights {}: {}", p.display(), e);
         }
     }
+    for p in &templates {
+        if let Err(e) = update_edt_template_for_file(repo_root, conn, p) {
+            tracing::warn!("edt template {}: {}", p.display(), e);
+        }
+        // Содержимое макета — отдельная сущность: у схемы компоновки по нему
+        // пересобираются её строки `dcs_*` и рёбра `dcs_query`.
+        if let Err(e) = update_dcs_for_edt_template(repo_root, conn, p) {
+            tracing::warn!("edt dcs {}: {}", p.display(), e);
+        }
+    }
 
     // Код-слой: те же точечные обновления, что и у формата Конфигуратора —
     // они разбирают содержимое `.bsl`, а не раскладку выгрузки.
+    if !bsl_changed.is_empty() {
+        // Ключ metadata_modules прежней версии — см. ветку Конфигуратора.
+        if let Err(e) = migrate_metadata_modules_key_tx(conn) {
+            tracing::warn!("migrate_metadata_modules_key: {}", e);
+        }
+    }
     for p in &bsl_changed {
         update_call_graph_direct_for_file(repo_root, conn, p)?;
         update_code_usages_for_file(repo_root, conn, p)?;
@@ -1577,22 +1905,21 @@ pub(crate) fn run_incremental_extras_edt(
         }
     }
     for p in &bsl_deleted {
-        let code_path = p
-            .strip_prefix(repo_root)
-            .unwrap_or(p)
-            .to_string_lossy()
-            .replace('\\', "/");
+        update_call_graph_direct_for_file(repo_root, conn, p)?;
+        let code_path = rel_path(repo_root, p);
         conn.execute(
             "DELETE FROM metadata_modules WHERE repo = ? AND code_path = ?",
             params![REPO_DEFAULT, &code_path],
         )?;
     }
 
-    if !bsl_changed.is_empty() {
-        let _ = conn.execute("ROLLBACK", []);
-        conn.execute("BEGIN", [])?;
-        resolve_and_prune_direct_edges(conn, EdgeScope::Batch, "proc_call_graph")?;
-        conn.execute("COMMIT", [])?;
+    let bsl_batch: Vec<String> = bsl_changed
+        .iter()
+        .chain(bsl_deleted.iter())
+        .map(|p| rel_path(repo_root, p))
+        .collect();
+    if !bsl_batch.is_empty() {
+        refresh_batch_call_graph(conn, &bsl_batch)?;
         rebuild_call_graph_extension_override(conn)?;
     }
     if !forms.is_empty() {

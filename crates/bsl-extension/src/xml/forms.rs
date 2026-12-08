@@ -27,6 +27,8 @@ use anyhow::{Context, Result};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
+use super::{general_ref_text, BytesTextExt};
+
 /// Один обработчик события формы.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormHandler {
@@ -39,6 +41,14 @@ pub struct FormHandler {
     /// Имена элементов уникальны в пределах формы, поэтому путь вложенности
     /// не хранится: к элементу обращаются как `Элементы.<Имя>`.
     pub element: Option<String>,
+    /// Вид привязки: `"event"` — событие формы или её элемента; `"command"` —
+    /// команда формы (`<Command name="Кнопка"><Action>Процедура</Action>`).
+    ///
+    /// Платформа зовёт процедуру в обоих случаях — вызова в коде нет ни у той,
+    /// ни у другой. Но команда отличается тем, что её видно в интерфейсе: это
+    /// кнопка, и имя у неё своё, а не имя события. Для графа и привязок
+    /// `get_callers` разницы нет, а в выдаче `get_form_handlers` — есть.
+    pub kind: &'static str,
 }
 
 /// Нормализует имя события ФОРМЫ к русскому виду (как в конфигураторе).
@@ -144,6 +154,7 @@ pub fn form_event_to_russian(event: &str) -> &str {
         "ActivationProcessing" => "ОбработкаАктивизации",
         "OnChangeAreaContent" => "ПриИзмененииСодержимогоОбласти",
         "OnPeriodOutput" => "ПриВыводеПериода",
+        "OnIntervalEditEnd" => "ПриОкончанииРедактированияИнтервала",
         "OnActivateDate" => "ПриАктивизацииДаты",
         "OnCurrentParentChange" => "ПриСменеТекущегоРодителя",
         "OnCurrentRepresentationPeriodChange" => "ПриСменеТекущегоПериодаОтображения",
@@ -176,13 +187,20 @@ pub fn form_event_to_russian(event: &str) -> &str {
 pub fn handlers_to_json(handlers: &[FormHandler]) -> Result<String> {
     let arr: Vec<serde_json::Value> = handlers
         .iter()
-        .map(|h| match &h.element {
-            Some(el) => serde_json::json!({
-                "event": h.event,
-                "handler": h.handler,
-                "element": el,
-            }),
-            None => serde_json::json!({"event": h.event, "handler": h.handler}),
+        .map(|h| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("event".to_string(), serde_json::json!(h.event));
+            obj.insert("handler".to_string(), serde_json::json!(h.handler));
+            if let Some(el) = &h.element {
+                obj.insert("element".to_string(), serde_json::json!(el));
+            }
+            // Пометку `kind` пишем только командам: у событий она по умолчанию,
+            // и лишний ключ в каждой строке — это рост `handlers_json` на всех
+            // формах конфигурации ради значения, которое и так ожидаемо.
+            if h.kind == "command" {
+                obj.insert("kind".to_string(), serde_json::json!("command"));
+            }
+            serde_json::Value::Object(obj)
         })
         .collect();
     Ok(serde_json::to_string(&arr)?)
@@ -191,16 +209,21 @@ pub fn handlers_to_json(handlers: &[FormHandler]) -> Result<String> {
 /// Распарсить XML-описание формы.
 pub fn parse_form_xml(content: &str) -> Result<Vec<FormHandler>> {
     let mut reader = Reader::from_str(content);
-    reader.config_mut().trim_text(true);
+    // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
+    // только после сборки.
+    reader.config_mut().trim_text(false);
 
     let mut out = Vec::new();
     let mut buf = Vec::new();
     let mut current_event_name: Option<String> = None;
+    // Имя команды, внутри которой мы находимся (`<Command name="Кнопка">`).
+    let mut current_command_name: Option<String> = None;
     let mut tag_stack: Vec<String> = Vec::new();
     // Владельцы обработчиков: по элементу формы на каждый открытый тег с
     // атрибутом `name` (`<InputField name="Товар">`, `<Table name="Товары">`).
     // Владелец обработчика — ближайший такой предок; пусто — сама форма.
     let mut owner_stack: Vec<Option<String>> = Vec::new();
+    let mut acc = String::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -209,19 +232,22 @@ pub fn parse_form_xml(content: &str) -> Result<Vec<FormHandler>> {
                 // Атрибут `name` есть и у тега события (там это имя события),
                 // и у тегов элементов формы (там это имя элемента).
                 let mut name_value: Option<String> = None;
-                for attr in e.attributes().with_checks(false) {
-                    if let Ok(a) = attr {
-                        if local_name(a.key.as_ref()) == "name" {
-                            let v = a
-                                .unescape_value()
-                                .map(|s| s.into_owned())
-                                .unwrap_or_default();
-                            name_value = Some(v);
-                        }
+                for a in e.attributes().with_checks(false).flatten() {
+                    if local_name(a.key.as_ref()) == "name" {
+                        let v = a
+                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                            .map(|s| s.into_owned())
+                            .unwrap_or_default();
+                        name_value = Some(v);
                     }
                 }
                 if local == "Event" {
                     current_event_name = name_value;
+                    owner_stack.push(None);
+                } else if local == "Command" {
+                    // Команда формы: имя команды видно в интерфейсе как кнопка,
+                    // а процедуру-обработчик задаёт вложенный `<Action>`.
+                    current_command_name = name_value;
                     owner_stack.push(None);
                 } else {
                     owner_stack.push(name_value.filter(|v| !v.is_empty()));
@@ -231,21 +257,8 @@ pub fn parse_form_xml(content: &str) -> Result<Vec<FormHandler>> {
             Ok(Event::End(e)) => {
                 let local = local_name(e.name().as_ref());
                 if local == "Event" {
-                    current_event_name = None;
-                }
-                tag_stack.pop();
-                owner_stack.pop();
-            }
-            Ok(Event::Text(text)) => {
-                let parent = tag_stack.last().map(|s| s.as_str()).unwrap_or("");
-                if parent == "Event" {
+                    let handler_name = std::mem::take(&mut acc).trim().to_string();
                     if let Some(event_name) = &current_event_name {
-                        let handler_name = text
-                            .unescape()
-                            .map(|s| s.into_owned())
-                            .unwrap_or_default()
-                            .trim()
-                            .to_string();
                         if !handler_name.is_empty() && !event_name.is_empty() {
                             // Ближайший предок с именем — сам тег `Event`
                             // владельцем не считается (он уже вытолкнут в None).
@@ -254,10 +267,54 @@ pub fn parse_form_xml(content: &str) -> Result<Vec<FormHandler>> {
                                 event: form_event_to_russian(event_name).to_string(),
                                 handler: handler_name,
                                 element,
+                                kind: "event",
                             });
                         }
                     }
+                } else if local == "Action" {
+                    // `<Action>` внутри `<Command>`: процедура-обработчик
+                    // команды формы. Платформа зовёт её так же, как событие, —
+                    // вызова в коде нет, и без этой ветки такая процедура
+                    // выглядела неиспользуемой.
+                    let handler_name = std::mem::take(&mut acc).trim().to_string();
+                    if let Some(cmd) = current_command_name.clone() {
+                        if !handler_name.is_empty() && !cmd.is_empty() {
+                            out.push(FormHandler {
+                                event: cmd,
+                                handler: handler_name,
+                                element: None,
+                                kind: "command",
+                            });
+                        }
+                    }
+                } else {
+                    acc.clear();
                 }
+                if local == "Event" {
+                    current_event_name = None;
+                }
+                if local == "Command" {
+                    current_command_name = None;
+                }
+                tag_stack.pop();
+                owner_stack.pop();
+            }
+            Ok(Event::Text(text)) => {
+                let parent = tag_stack.last().map(|s| s.as_str()).unwrap_or("");
+                if parent == "Event" || parent == "Action" {
+                    let txt = text.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                    acc.push_str(&txt);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                let parent = tag_stack.last().map(|s| s.as_str()).unwrap_or("");
+                if parent == "Event" || parent == "Action" {
+                    acc.push_str(&general_ref_text(&r));
+                }
+            }
+            Ok(Event::Empty(_)) => {
+                current_event_name = None;
+                acc.clear();
             }
             Ok(Event::Eof) => break,
             Err(e) => {
@@ -347,7 +404,14 @@ pub const FORM_LINK_KINDS: &[&str] = &["form_attr", "form_param", "form_main_tab
 fn form_type_to_ref(t: &str) -> String {
     // Длинные суффиксы раньше коротких: `RecordSet` не должен пройти как `Record`.
     const SUFFIXES: &[&str] = &[
-        "RecordSet", "RecordManager", "RecordKey", "Record", "Object", "Manager", "List", "Selection",
+        "RecordSet",
+        "RecordManager",
+        "RecordKey",
+        "Record",
+        "Object",
+        "Manager",
+        "List",
+        "Selection",
     ];
     let trimmed = t.trim();
     if let Some(rest) = trimmed.strip_prefix("cfg:") {
@@ -374,14 +438,22 @@ struct FieldAcc {
 /// Номер строки (1-based), на которой лежит байтовая позиция `pos`.
 fn line_at(content: &str, pos: usize) -> usize {
     let end = pos.min(content.len());
-    content.as_bytes()[..end].iter().filter(|&&b| b == b'\n').count() + 1
+    content.as_bytes()[..end]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+        + 1
 }
 
 /// Значение атрибута `name` открывающего тега, если есть.
 fn attr_name(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
     for attr in e.attributes().with_checks(false).flatten() {
         if local_name(attr.key.as_ref()) == "name" {
-            return Some(attr.unescape_value().map(|s| s.into_owned()).unwrap_or_default());
+            return Some(
+                attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                    .map(|s| s.into_owned())
+                    .unwrap_or_default(),
+            );
         }
     }
     None
@@ -462,7 +534,11 @@ pub fn parse_form_refs_xml(content: &str) -> Result<FormRefs> {
                             _ => None,
                         };
                         if let Some((from_path, kind)) = acc {
-                            fields.push(FieldAcc { from_path, kind, types: Vec::new() });
+                            fields.push(FieldAcc {
+                                from_path,
+                                kind,
+                                types: Vec::new(),
+                            });
                             has_acc = true;
                         }
                     }
@@ -477,7 +553,8 @@ pub fn parse_form_refs_xml(content: &str) -> Result<FormRefs> {
                 if let Some((local, _, has_acc)) = stack.pop() {
                     if has_acc {
                         if let Some(f) = fields.pop() {
-                            out.edges.extend(edges_from_types(f.from_path, &f.types, f.kind));
+                            out.edges
+                                .extend(edges_from_types(f.from_path, &f.types, f.kind));
                         }
                     }
                     if local == "QueryText" {
@@ -627,7 +704,14 @@ mod refs_tests {
     fn edge_tuples(r: &FormRefs) -> Vec<(String, String, &'static str, bool)> {
         r.edges
             .iter()
-            .map(|e| (e.from_path.clone(), e.to_object.clone(), e.link_kind, e.is_composite))
+            .map(|e| {
+                (
+                    e.from_path.clone(),
+                    e.to_object.clone(),
+                    e.link_kind,
+                    e.is_composite,
+                )
+            })
             .collect()
     }
 
@@ -636,12 +720,30 @@ mod refs_tests {
         let r = parse_form_refs_xml(FORM).unwrap();
         let edges = edge_tuples(&r);
         // Объектный тип основного реквизита приведён к ссылке.
-        assert!(edges.contains(&("Объект".into(), "Document.Заказ".into(), "form_attr", false)), "{edges:?}");
+        assert!(
+            edges.contains(&("Объект".into(), "Document.Заказ".into(), "form_attr", false)),
+            "{edges:?}"
+        );
         // Составной тип — два ребра с признаком составного.
-        assert!(edges.contains(&("Контрагент".into(), "Catalog.Контрагенты".into(), "form_attr", true)));
-        assert!(edges.contains(&("Контрагент".into(), "Catalog.Организации".into(), "form_attr", true)));
+        assert!(edges.contains(&(
+            "Контрагент".into(),
+            "Catalog.Контрагенты".into(),
+            "form_attr",
+            true
+        )));
+        assert!(edges.contains(&(
+            "Контрагент".into(),
+            "Catalog.Организации".into(),
+            "form_attr",
+            true
+        )));
         // Колонка таблицы — путь `Реквизит.Колонка`; примитивная колонка ребра не даёт.
-        assert!(edges.contains(&("Таблица.Склад".into(), "Catalog.Склады".into(), "form_attr", false)));
+        assert!(edges.contains(&(
+            "Таблица.Склад".into(),
+            "Catalog.Склады".into(),
+            "form_attr",
+            false
+        )));
         assert!(!edges.iter().any(|(p, _, _, _)| p == "Таблица.Сумма"));
         // Параметр формы.
         assert!(edges.contains(&("Склад".into(), "Catalog.Склады".into(), "form_param", false)));
@@ -652,7 +754,15 @@ mod refs_tests {
     fn dynamic_list_main_table_and_query() {
         let r = parse_form_refs_xml(FORM).unwrap();
         let edges = edge_tuples(&r);
-        assert!(edges.contains(&("Список".into(), "Document.Реализация".into(), "form_main_table", false)), "{edges:?}");
+        assert!(
+            edges.contains(&(
+                "Список".into(),
+                "Document.Реализация".into(),
+                "form_main_table",
+                false
+            )),
+            "{edges:?}"
+        );
         // `<Type>` поля внутри настроек списка типом реквизита не считается.
         assert!(!edges.iter().any(|(_, t, _, _)| t == "Catalog.Пользователи"));
         // Сам DynamicList — не ссылка на объект.
@@ -664,19 +774,28 @@ mod refs_tests {
         assert!(text.starts_with("ВЫБРАТЬ"));
         assert!(text.contains("Справочник.Склады"));
         // Обращения из текста: путь на 4-й строке текста → 21-я строка файла.
-        let usages = crate::code_usages::extract_query_usages(text, *line, "form_query");
-        let real = usages.iter().find(|u| u.object_ref == "Document.Реализация").unwrap();
+        let usages = crate::code_usages::extract_query_text_usages(text, *line, "form_query");
+        let real = usages
+            .iter()
+            .find(|u| u.object_ref == "Document.Реализация")
+            .unwrap();
         assert_eq!(real.line, 21);
     }
 
     #[test]
     fn form_type_suffixes_normalized() {
-        assert_eq!(form_type_to_ref("cfg:DocumentObject.Заказ"), "cfg:DocumentRef.Заказ");
+        assert_eq!(
+            form_type_to_ref("cfg:DocumentObject.Заказ"),
+            "cfg:DocumentRef.Заказ"
+        );
         assert_eq!(
             form_type_to_ref("cfg:InformationRegisterRecordSet.Курсы"),
             "cfg:InformationRegisterRef.Курсы"
         );
-        assert_eq!(form_type_to_ref("cfg:CatalogRef.Склады"), "cfg:CatalogRef.Склады");
+        assert_eq!(
+            form_type_to_ref("cfg:CatalogRef.Склады"),
+            "cfg:CatalogRef.Склады"
+        );
         assert_eq!(form_type_to_ref("cfg:DynamicList"), "cfg:DynamicList");
         assert_eq!(form_type_to_ref("xs:string"), "xs:string");
     }
@@ -689,10 +808,12 @@ mod refs_tests {
         .unwrap();
         assert!(r.edges.is_empty());
         assert!(r.queries.is_empty());
-        assert!(parse_form_refs_file(std::path::Path::new("/non/existent.xml"))
-            .unwrap()
-            .edges
-            .is_empty());
+        assert!(
+            parse_form_refs_file(std::path::Path::new("/non/existent.xml"))
+                .unwrap()
+                .edges
+                .is_empty()
+        );
     }
 }
 
@@ -717,6 +838,18 @@ mod tests {
     fn parses_three_handlers() {
         let handlers = parse_form_xml(SAMPLE).unwrap();
         assert_eq!(handlers.len(), 3);
+    }
+
+    /// Имя обработчика с XML-сущностью приходит несколькими событиями, но
+    /// должно дать ровно один обработчик с полной строкой.
+    #[test]
+    fn сущность_в_имени_обработчика_сохраняется() {
+        let xml = r#"<Form><Events>
+          <Event name="OnOpen">Открытие &amp; Проверка</Event>
+        </Events></Form>"#;
+        let handlers = parse_form_xml(xml).unwrap();
+        assert_eq!(handlers.len(), 1);
+        assert_eq!(handlers[0].handler, "Открытие & Проверка");
     }
 
     #[test]
@@ -775,6 +908,49 @@ mod tests {
         assert_eq!(field.element.as_deref(), Some("СуммаДокумента"));
     }
 
+    /// Команды формы: `<Command name="Кнопка"><Action>Процедура</Action>`.
+    /// Платформа зовёт эту процедуру так же, как событие, — вызова в коде нет,
+    /// и без разбора команд она выглядела неиспользуемой, а кнопка на форме —
+    /// «мёртвой».
+    #[test]
+    fn parses_form_command_action() {
+        let xml = r#"<?xml version="1.0"?>
+<Form>
+  <Commands>
+    <Command name="ЗаполнитьПоШаблону" id="1">
+      <Title><v8:item><v8:content>Заполнить по шаблону</v8:content></v8:item></Title>
+      <Action>ЗаполнитьПоШаблонуОбработчик</Action>
+      <CurrentRowUse>DontUse</CurrentRowUse>
+    </Command>
+    <Command name="Подтвердить" id="3">
+      <Action>Подтвердить</Action>
+    </Command>
+  </Commands>
+  <Events>
+    <Event name="OnOpen">ПриОткрытии</Event>
+  </Events>
+</Form>"#;
+        let handlers = parse_form_xml(xml).unwrap();
+        assert_eq!(
+            handlers.len(),
+            3,
+            "два обработчика команд и одно событие: {handlers:?}"
+        );
+        let cmd = handlers
+            .iter()
+            .find(|h| h.event == "ЗаполнитьПоШаблону")
+            .expect("команда обязана разобраться");
+        assert_eq!(cmd.kind, "command");
+        assert_eq!(cmd.handler, "ЗаполнитьПоШаблонуОбработчик");
+        assert_eq!(cmd.element, None);
+        // Заголовок команды обработчиком не становится.
+        assert!(!handlers.iter().any(|h| h.handler == "Заполнить по шаблону"));
+        // Помечаем только команды: у событий ключа `kind` в JSON нет.
+        let json = handlers_to_json(&handlers).unwrap();
+        assert_eq!(json.matches("\"kind\"").count(), 2, "пометка у двух команд");
+        assert!(json.contains("\"kind\":\"command\""));
+    }
+
     #[test]
     fn form_events_translated_in_both_dump_formats() {
         // Имя события переводится, имя процедуры остаётся как в модуле.
@@ -816,11 +992,13 @@ mod tests {
                 event: "OnOpen".into(),
                 handler: "ПриОткрытии".into(),
                 element: None,
+                kind: "event",
             },
             FormHandler {
                 event: "OnChange".into(),
                 handler: "СуммаПриИзменении".into(),
                 element: Some("Сумма".into()),
+                kind: "event",
             },
         ];
         let json = handlers_to_json(&handlers).unwrap();

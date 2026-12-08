@@ -46,13 +46,11 @@ pub fn form_bindings(storage: &Storage, function_name: &str) -> Vec<Value> {
 /// повторяться (локальная функция с именем процедуры общего модуля). Поэтому
 /// каждый кандидат сверяется с описанием его формы. Обход прекращается на
 /// второй подтверждённой: дальше ответ всё равно один и тот же.
-fn confirmed_bindings(
-    conn: &Connection,
-    function_name: &str,
-) -> Vec<(FormLocation, Vec<Value>)> {
+fn confirmed_bindings(conn: &Connection, function_name: &str) -> Vec<(FormLocation, Vec<Value>)> {
     let sql = "SELECT f.path FROM functions fn \
                JOIN files f ON f.id = fn.file_id \
-               WHERE fn.name = ?1 AND f.path LIKE '%/Forms/%' \
+               WHERE fn.name = ?1 \
+                 AND (f.path LIKE '%/Forms/%' OR f.path LIKE '%/CommonForms/%') \
                ORDER BY f.path";
     let Ok(mut stmt) = conn.prepare(sql) else {
         return Vec::new();
@@ -118,27 +116,59 @@ impl FormLocation {
     /// Всё остальное (модуль объекта, общий модуль, модуль команды) — `None`.
     fn from_module_path(path: &str) -> Option<Self> {
         let parts: Vec<&str> = path.split('/').collect();
-        let forms_at = parts.iter().position(|p| *p == "Forms")?;
-        // Нужны папка вида-объекта и сам объект слева, имя формы справа.
-        if forms_at < 2 || forms_at + 1 >= parts.len() {
-            return None;
-        }
-        let folder = parts[forms_at - 2];
-        let object = parts[forms_at - 1];
-        let form_name = parts[forms_at + 1];
-        let tail = &parts[forms_at + 2..];
-        let form_root = parts[..=forms_at + 1].join("/");
-        let descriptor_path = match tail {
-            ["Ext", "Form", "Module.bsl"] => format!("{}/Ext/Form.xml", form_root),
-            ["Module.bsl"] => format!("{}/Form.form", form_root),
+        let (dir, edt) = form_dir(&parts)?;
+        let root = dir.join("/");
+        let descriptor_path = if edt {
+            format!("{}/Form.form", root)
+        } else {
+            format!("{}/Ext/Form.xml", root)
+        };
+        let (owner_full_name, form_name) = match dir {
+            // Общая форма: владельца вида-объекта у неё нет — владелец и есть
+            // папка вида, а имя формы совпадает с именем объекта: ровно так эта
+            // форма записана в `metadata_forms` (`CommonForms.<Имя>` / `<Имя>`).
+            [.., "CommonForms", name] => (format!("CommonForms.{}", name), *name),
+            // Нужны папка вида-объекта и сам объект слева от `Forms`.
+            [.., folder, object, "Forms", form_name] => {
+                (format!("{}.{}", folder, object), *form_name)
+            }
             _ => return None,
         };
         Some(Self {
-            owner_full_name: format!("{}.{}", folder, object),
+            owner_full_name,
             form_name: form_name.to_string(),
             descriptor_path,
         })
     }
+}
+
+/// Папка формы по сегментам пути её модуля и признак раскладки 1C:EDT.
+///
+/// Разбор идёт с конца пути: имя формы — последний сегмент папки, перед ним
+/// `Forms` (форма объекта) или `CommonForms` (общая форма). Первое вхождение
+/// `Forms` в путь искать нельзя — так называют и объекты, и папки над выгрузкой.
+pub(crate) fn form_dir<'a>(parts: &'a [&'a str]) -> Option<(&'a [&'a str], bool)> {
+    let (dir, edt) = match parts {
+        [dir @ .., "Ext", "Form", "Module.bsl"] => (dir, false),
+        [.., "src", _, _, "Forms", _, "Module.bsl"] => (&parts[..parts.len() - 1], true),
+        // Конфигуратор так выгружает общий модуль или сервис, названный как
+        // папка форм. У формы EDT собственное имя тоже может быть `Ext`.
+        [.., "CommonModules" | "HTTPServices" | "WebServices", "Forms" | "CommonForms", "Ext", "Module.bsl"] =>
+        {
+            return None;
+        }
+        [dir @ .., "Module.bsl"] => (dir, true),
+        _ => return None,
+    };
+    matches!(dir, [.., "Forms" | "CommonForms", _]).then_some((dir, edt))
+}
+
+/// Путь — модуль формы объекта или общей формы, в раскладке Конфигуратора или
+/// 1C:EDT. То же правило, по которому форму ищет [`form_bindings`]; владелец
+/// слева от `Forms` здесь не нужен (внешняя обработка в корне репозитория).
+pub(crate) fn is_form_module_path(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
+    form_dir(&parts).is_some()
 }
 
 /// Обработчики формы, назначенные на процедуру с этим именем.
@@ -178,9 +208,17 @@ fn bindings_of_form(conn: &Connection, form: &FormLocation, function_name: &str)
         .map(|h| {
             let event = h.get("event").and_then(|v| v.as_str()).unwrap_or("");
             let element = h.get("element").and_then(|v| v.as_str());
+            // Вид привязки: событие формы или команда формы. Платформа зовёт
+            // процедуру в обоих случаях, но имя у команды своё — и в ответе это
+            // должно читаться, иначе «событие ЗаполнитьБилеты» сбивает с толку.
+            let binding = match h.get("kind").and_then(|v| v.as_str()) {
+                Some("command") => "command",
+                _ => "event",
+            };
             let mut rec = json!({
                 "kind": "form_binding",
-                "caller": caller_label(form, event, element),
+                "binding": binding,
+                "caller": caller_label(form, event, element, binding),
                 "callee": h.get("handler").cloned().unwrap_or(Value::Null),
                 "event": event,
             });
@@ -195,17 +233,22 @@ fn bindings_of_form(conn: &Connection, form: &FormLocation, function_name: &str)
         .collect()
 }
 
-/// Человекочитаемое «кто вызывает»: форма, событие и — если обработчик
+/// Человекочитаемое «кто вызывает»: форма, вид привязки и — если обработчик
 /// назначен элементу, а не самой форме — имя элемента.
-fn caller_label(form: &FormLocation, event: &str, element: Option<&str>) -> String {
+fn caller_label(form: &FormLocation, event: &str, element: Option<&str>, binding: &str) -> String {
+    let what = if binding == "command" {
+        "команда"
+    } else {
+        "событие"
+    };
     match element {
         Some(el) => format!(
-            "Форма {}/{}, элемент {}, событие {}",
-            form.owner_full_name, form.form_name, el, event
+            "Форма {}/{}, элемент {}, {} {}",
+            form.owner_full_name, form.form_name, el, what, event
         ),
         None => format!(
-            "Форма {}/{}, событие {}",
-            form.owner_full_name, form.form_name, event
+            "Форма {}/{}, {} {}",
+            form.owner_full_name, form.form_name, what, event
         ),
     }
 }
@@ -224,9 +267,10 @@ mod tests {
 
     #[test]
     fn configurator_module_path_resolves_to_form_xml() {
-        let loc =
-            FormLocation::from_module_path("base/Catalogs/Контрагенты/Forms/ФормаЭлемента/Ext/Form/Module.bsl")
-                .expect("модуль формы конфигуратора должен разбираться");
+        let loc = FormLocation::from_module_path(
+            "base/Catalogs/Контрагенты/Forms/ФормаЭлемента/Ext/Form/Module.bsl",
+        )
+        .expect("модуль формы конфигуратора должен разбираться");
         assert_eq!(loc.owner_full_name, "Catalogs.Контрагенты");
         assert_eq!(loc.form_name, "ФормаЭлемента");
         assert_eq!(
@@ -237,8 +281,9 @@ mod tests {
 
     #[test]
     fn edt_module_path_resolves_to_form_file() {
-        let loc = FormLocation::from_module_path("src/Documents/Заказ/Forms/ФормаДокумента/Module.bsl")
-            .expect("модуль формы EDT должен разбираться");
+        let loc =
+            FormLocation::from_module_path("src/Documents/Заказ/Forms/ФормаДокумента/Module.bsl")
+                .expect("модуль формы EDT должен разбираться");
         assert_eq!(loc.owner_full_name, "Documents.Заказ");
         assert_eq!(
             loc.descriptor_path,
@@ -249,23 +294,119 @@ mod tests {
     #[test]
     fn non_form_modules_are_rejected() {
         // Модуль объекта, общий модуль и модуль команды формой не являются.
-        assert!(FormLocation::from_module_path(
-            "base/Catalogs/Контрагенты/Ext/ObjectModule.bsl"
-        )
-        .is_none());
         assert!(
-            FormLocation::from_module_path("base/CommonModules/ОбщегоНазначения/Ext/Module.bsl")
+            FormLocation::from_module_path("base/Catalogs/Контрагенты/Ext/ObjectModule.bsl")
                 .is_none()
         );
+        assert!(FormLocation::from_module_path(
+            "base/CommonModules/ОбщегоНазначения/Ext/Module.bsl"
+        )
+        .is_none());
         assert!(FormLocation::from_module_path(
             "base/Catalogs/Контрагенты/Forms/ФормаЭлемента/Ext/Form/Command/Module.bsl"
         )
         .is_none());
     }
 
+    /// Общая форма: владельца вида-объекта у неё нет, владелец — сама папка
+    /// вида, а имя формы совпадает с именем объекта.
+    #[test]
+    fn common_form_module_path_resolves() {
+        let loc =
+            FormLocation::from_module_path("base/CommonForms/ОбщаяФормаВыбора/Ext/Form/Module.bsl")
+                .expect("модуль общей формы должен разбираться");
+        assert_eq!(loc.owner_full_name, "CommonForms.ОбщаяФормаВыбора");
+        assert_eq!(loc.form_name, "ОбщаяФормаВыбора");
+        assert_eq!(
+            loc.descriptor_path,
+            "base/CommonForms/ОбщаяФормаВыбора/Ext/Form.xml"
+        );
+        // Общий модуль общей формой не становится.
+        assert!(
+            FormLocation::from_module_path("base/CommonModules/Общее/Ext/Module.bsl").is_none()
+        );
+    }
+
+    /// Команда формы в ответе называется командой, а не событием.
+    #[test]
+    fn command_binding_label_says_command() {
+        let form = FormLocation {
+            owner_full_name: "Documents.X".to_string(),
+            form_name: "ФормаДокумента".to_string(),
+            descriptor_path: "base/Documents/X/Forms/ФормаДокумента/Ext/Form.xml".to_string(),
+        };
+        assert_eq!(
+            caller_label(&form, "Заполнить", None, "command"),
+            "Форма Documents.X/ФормаДокумента, команда Заполнить"
+        );
+        assert_eq!(
+            caller_label(&form, "ПриОткрытии", None, "event"),
+            "Форма Documents.X/ФормаДокумента, событие ПриОткрытии"
+        );
+        assert_eq!(
+            caller_label(&form, "ПриИзменении", Some("Сумма"), "event"),
+            "Форма Documents.X/ФормаДокумента, элемент Сумма, событие ПриИзменении"
+        );
+    }
+
     #[test]
     fn forms_at_root_without_owner_are_rejected() {
         // Без папки вида-объекта и объекта слева владельца не собрать.
         assert!(FormLocation::from_module_path("Forms/Ф/Module.bsl").is_none());
+        // Но модулем формы такой путь остаётся: так лежит форма внешней обработки,
+        // выгруженной в корень репозитория.
+        assert!(is_form_module_path("Forms/Ф/Module.bsl"));
+        assert!(is_form_module_path(
+            "Загрузка/Forms/Форма/Ext/Form/Module.bsl"
+        ));
+    }
+
+    /// `Forms` и `CommonForms` бывают именами объектов: форму определяет хвост
+    /// пути, а не первое вхождение сегмента.
+    #[test]
+    fn object_named_like_forms_folder_is_parsed_by_path_tail() {
+        let loc = FormLocation::from_module_path(
+            "base/Catalogs/Forms/Forms/ФормаЭлемента/Ext/Form/Module.bsl",
+        )
+        .expect("форма справочника с именем Forms");
+        assert_eq!(loc.owner_full_name, "Catalogs.Forms");
+        assert_eq!(loc.form_name, "ФормаЭлемента");
+        assert_eq!(
+            loc.descriptor_path,
+            "base/Catalogs/Forms/Forms/ФормаЭлемента/Ext/Form.xml"
+        );
+        let loc =
+            FormLocation::from_module_path("src/Catalogs/CommonForms/Forms/ФормаСписка/Module.bsl")
+                .expect("форма справочника с именем CommonForms");
+        assert_eq!(loc.owner_full_name, "Catalogs.CommonForms");
+        assert_eq!(loc.form_name, "ФормаСписка");
+        // Общий модуль с именем `Forms` — не форма `Ext` в раскладке EDT.
+        assert!(!is_form_module_path(
+            "base/CommonModules/Forms/Ext/Module.bsl"
+        ));
+    }
+
+    #[test]
+    fn edt_form_named_ext_retains_its_descriptor() {
+        for (root, owner) in [
+            ("src/Catalogs/Products/Forms/Ext", "Catalogs.Products"),
+            ("src/CommonForms/Ext", "CommonForms.Ext"),
+        ] {
+            let path = format!("{root}/Module.bsl");
+            let loc = FormLocation::from_module_path(&path).expect("EDT form named Ext");
+            assert_eq!(loc.owner_full_name, owner);
+            assert_eq!(loc.form_name, "Ext");
+            assert_eq!(loc.descriptor_path, format!("{root}/Form.form"));
+            assert!(is_form_module_path(&path));
+        }
+        assert!(is_form_module_path("Forms/Ext/Module.bsl"));
+        for path in [
+            "base/CommonModules/Forms/Ext/Module.bsl",
+            "base/HTTPServices/CommonForms/Ext/Module.bsl",
+            "base/WebServices/Forms/Ext/Module.bsl",
+        ] {
+            assert!(FormLocation::from_module_path(path).is_none(), "{path}");
+            assert!(!is_form_module_path(path), "{path}");
+        }
     }
 }

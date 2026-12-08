@@ -49,6 +49,8 @@ impl IndexTool for GetRegisterWritersTool {
          тип объекта определять заранее не нужно. Точнее разбора кода проведения \
          (источник — декларативный состав движений документа). Каждая сторона \
          ограничена 500 именами (при обрезке — writers_truncated/writes_to_truncated). \
+         found показывает наличие имени в перечне метаданных. При отсутствии \
+         имени и движений похожие имена приводятся в did_you_mean. \
          For BSL/1C repositories only."
     }
 
@@ -97,7 +99,7 @@ impl IndexTool for GetRegisterWritersTool {
 
             // Имя приводим к записи из конфигурации: иначе иной регистр кириллицы
             // давал `writers: []` — «у регистра нет ни одного регистратора».
-            let object = crate::tools::canonical_object_name(conn, &object);
+            let (object, found) = crate::tools::resolve_object(conn, &object);
 
             // writers — кто пишет в этот объект как в регистр (to_object = object).
             let (writers, writers_truncated) = match query_recorders(conn, &object, Side::Writers) {
@@ -124,7 +126,8 @@ impl IndexTool for GetRegisterWritersTool {
             // пересчитывает массив — LLM занижает длину длинных списков (43→40).
             // Считаем ДО перемещения векторов в json!.
             let count_by_type = |v: &[String]| -> serde_json::Map<String, Value> {
-                let mut m: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+                let mut m: std::collections::BTreeMap<String, usize> =
+                    std::collections::BTreeMap::new();
                 for name in v {
                     let t = name.split('.').next().unwrap_or("").to_string();
                     *m.entry(t).or_insert(0) += 1;
@@ -136,21 +139,26 @@ impl IndexTool for GetRegisterWritersTool {
             let writers_by_type = count_by_type(&writers);
             let writes_to_by_type = count_by_type(&writes_to);
 
-            crate::tools::wrap_with_meta(
-                "get_register_writers",
-                json!({
-                    "object": object,
-                    "writers": writers,
-                    "writers_count": writers_count,
-                    "writers_count_by_type": writers_by_type,
-                    "writers_truncated": writers_truncated,
-                    "writes_to": writes_to,
-                    "writes_to_count": writes_to_count,
-                    "writes_to_count_by_type": writes_to_by_type,
-                    "writes_to_truncated": writes_to_truncated,
-                }),
-                Vec::new(),
-            )
+            let mut result = json!({
+                "object": object,
+                "writers": writers,
+                "writers_count": writers_count,
+                "writers_count_by_type": writers_by_type,
+                "writers_truncated": writers_truncated,
+                "writes_to": writes_to,
+                "writes_to_count": writes_to_count,
+                "writes_to_count_by_type": writes_to_by_type,
+                "writes_to_truncated": writes_to_truncated,
+            });
+            // Пустые списки у объекта, которого нет в перечне, — не «движений
+            // нет», а неверное имя: отличаем одно от другого.
+            let empty = writers_count == 0 && writes_to_count == 0;
+            if let Some(hint) =
+                crate::tools::mark_object_found(conn, &mut result, &object, found, empty)
+            {
+                result["hint"] = json!(hint);
+            }
+            crate::tools::wrap_with_meta("get_register_writers", result, Vec::new())
         })
     }
 }
@@ -186,7 +194,9 @@ fn query_recorders(
     };
     let mut stmt = conn.prepare(sql)?;
     // CAP+1 — чтобы отличить «ровно CAP» от «есть ещё».
-    let rows = stmt.query_map(params!["default", object, CAP + 1], |r| r.get::<_, String>(0))?;
+    let rows = stmt.query_map(params!["default", object, CAP + 1], |r| {
+        r.get::<_, String>(0)
+    })?;
     let mut out = Vec::new();
     for row in rows {
         out.push(row?);

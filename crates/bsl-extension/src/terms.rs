@@ -344,7 +344,11 @@ impl MetaBlock {
 fn trimmed_line<S: AsRef<str>>(lines: &[S], idx: usize) -> Option<&str> {
     let raw = lines.get(idx)?.as_ref();
     // BOM ядро снимает при чтении, но disk-путь читает файл сам — страхуемся.
-    let raw = if idx == 0 { raw.trim_start_matches('\u{feff}') } else { raw };
+    let raw = if idx == 0 {
+        raw.trim_start_matches('\u{feff}')
+    } else {
+        raw
+    };
     Some(raw.trim())
 }
 
@@ -440,7 +444,7 @@ pub fn extract_module_header<S: AsRef<str>>(lines: &[S]) -> Option<ModuleHeader>
     match trimmed_line(lines, i) {
         // Конец файла — модуль из одного комментария; это шапка.
         None => {}
-        Some(t) if t.is_empty() => {}
+        Some("") => {}
         Some(t) => {
             let low = fold_text(t);
             let module_level = low.starts_with('#')
@@ -518,7 +522,10 @@ mod tests {
     #[test]
     fn yo_folds_to_e_everywhere() {
         // Идентификаторы: «РасчётСебестоимости» нормализуется без ё.
-        assert_eq!(split_identifier("РасчётСебестоимости"), vec!["расчет", "себестоимости"]);
+        assert_eq!(
+            split_identifier("РасчётСебестоимости"),
+            vec!["расчет", "себестоимости"]
+        );
         // Свободный текст (синонимы, комментарии): та же свёртка.
         assert_eq!(fold_text("Учёт партий"), "учет партий");
     }
@@ -539,7 +546,10 @@ mod tests {
             split_identifier("ПолучитьHTTPОтвет"),
             vec!["получить", "http", "ответ"]
         );
-        assert_eq!(split_identifier("Форма2Элемент"), vec!["форма", "2", "элемент"]);
+        assert_eq!(
+            split_identifier("Форма2Элемент"),
+            vec!["форма", "2", "элемент"]
+        );
     }
 
     #[test]
@@ -560,7 +570,10 @@ mod tests {
             object_from_module_path("base/CommonModules/РаботаСоСкидками/Ext/Module.bsl"),
             Some(("CommonModule", "РаботаСоСкидками".to_string()))
         );
-        assert_eq!(object_from_module_path("Configuration/ManagedApplicationModule.bsl"), None);
+        assert_eq!(
+            object_from_module_path("Configuration/ManagedApplicationModule.bsl"),
+            None
+        );
     }
 
     #[test]
@@ -574,7 +587,10 @@ mod tests {
         ];
         // Процедура на строке 5 (1-based).
         let c = extract_leading_comment(&lines, 5).expect("комментарий есть");
-        assert_eq!(c.prose, "Уточняет данные по штрихкоду. Параметры: Штрихкод - Строка.");
+        assert_eq!(
+            c.prose,
+            "Уточняет данные по штрихкоду. Параметры: Штрихкод - Строка."
+        );
         assert_eq!(c.head, "Уточняет данные по штрихкоду.");
         assert!(c.tags.is_empty());
         assert_eq!(c.len_chars, c.prose.chars().count());
@@ -584,11 +600,7 @@ mod tests {
 
     #[test]
     fn comment_stops_at_code() {
-        let lines = vec![
-            "КонецПроцедуры",
-            "",
-            "Процедура Другая()",
-        ];
+        let lines = vec!["КонецПроцедуры", "", "Процедура Другая()"];
         // Пустая строка над процедурой → комментария нет.
         assert!(extract_leading_comment(&lines, 3).is_none());
     }
@@ -614,7 +626,10 @@ mod tests {
         assert_eq!(c.tags, vec!["весы", "настройки"]);
         assert_eq!(
             c.depends,
-            vec!["регистрсведений.безопасноехранилищеданных", "общегоназначения"]
+            vec![
+                "регистрсведений.безопасноехранилищеданных",
+                "общегоназначения"
+            ]
         );
         // Проза обрезана пределом, а `@`-строк в ней нет ни одной.
         assert!(c.prose.chars().count() <= PROSE_LIMIT_CHARS);
@@ -665,7 +680,10 @@ mod tests {
         ];
         let h = extract_module_header(&lines).expect("шапка есть");
         assert_eq!(h.tags, vec!["весы", "служба", "настройки", "интеграция"]);
-        assert_eq!(h.head(), "Общий модуль «КРБ_ИнтеграцияВесов» (флаг: Сервер).");
+        assert_eq!(
+            h.head(),
+            "Общий модуль «КРБ_ИнтеграцияВесов» (флаг: Сервер)."
+        );
         assert!(h.prose.contains("Читает настройки"));
         // @layer в тегах не участвует и в прозе не остаётся.
         assert!(!h.prose.contains("@layer"));
@@ -675,12 +693,16 @@ mod tests {
     #[test]
     fn module_header_absent_cases() {
         // Файл начинается с #Область — шапки нет.
-        assert!(extract_module_header(&["#Область ПрограммныйИнтерфейс", "Процедура П()"]).is_none());
+        assert!(
+            extract_module_header(&["#Область ПрограммныйИнтерфейс", "Процедура П()"]).is_none()
+        );
         // Комментарий первой процедуры без шапки: блок сразу переходит
         // в объявление, пустой строки между ними нет.
         assert!(extract_module_header(&["// Делает что-то.", "Процедура П() Экспорт"]).is_none());
         // То же с аннотацией компиляции между комментарием и процедурой.
-        assert!(extract_module_header(&["// Делает что-то.", "&НаСервере", "Процедура П()"]).is_none());
+        assert!(
+            extract_module_header(&["// Делает что-то.", "&НаСервере", "Процедура П()"]).is_none()
+        );
         // Пустой модуль (только BOM) — шапки нет.
         assert!(extract_module_header(&["\u{feff}"]).is_none());
         let empty: [&str; 0] = [];
@@ -718,7 +740,10 @@ mod tests {
             &[],
         );
         // Синоним «Номенклатура» дублирует слова объекта → схлопнут.
-        assert_eq!(t, "уточнить штрихкод, номенклатура, уточняет штрихкод товара");
+        assert_eq!(
+            t,
+            "уточнить штрихкод, номенклатура, уточняет штрихкод товара"
+        );
 
         let t2 = build_terms("RefineBarcode", None, None, None, &[]);
         assert_eq!(t2, "refine barcode");

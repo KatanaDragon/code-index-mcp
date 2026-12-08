@@ -22,18 +22,22 @@
    [[paths]]
    alias = "<alias>"
    ip = "<win-host>"
-   port = 8013
+   port = 8011
    ```
 
-**После правки** — рестарт обоих процессов `bsl-indexer.exe`:
-- `schtasks /End /TN CodeIndexDaemon && schtasks /Run /TN CodeIndexDaemon` поднимает оба (`daemon run` + `serve --port 8013`).
-- Дополнительно `Stop-Process -Id <mcp-cache-ci-pid> -Force` (на 8011) — иначе у клиентов остаются stale MCP sessions; supervisor его респавнит за пару секунд.
+**После правки** — перезапуск не нужен (с v1.1.0):
+- демон сам следит за `daemon.toml` и через полсекунды после сохранения начинает индексировать новый путь или перестаёт отслеживать убранный — без перезапуска. Ручной запасной путь — `"C:/tools/code-index/bsl-indexer.exe" daemon reload`. Если убрать каталог во время полной сборки надстройки 1С, остановка ждёт её окончания; вернуть тот же каталог в это время не получится — повторите сохранение или `daemon reload` позже.
+- `serve` сам следит за `serve.toml` и `daemon.toml` и перечитывает их через полсекунды после сохранения; открытые MCP-сессии клиентов не рвутся. Применить вручную и увидеть итог — `POST http://127.0.0.1:8011/reload`, ответ `{reloaded, generation, added, removed, changed, restart_required, error}`. Итог последней перечитки — поле `config_reload` инструмента `health`.
+- Порядок правки: сначала `daemon.toml`, потом `serve.toml`. Локальный алиас из `serve.toml` без записи в `daemon.toml` не применяется — serve оставляет прежнюю таблицу и пишет причину в `error`.
+- Только перезапуском `serve` применяются `[me].ip`, `[pool]`, а также перечень инструментов (`[tools].enabled`), массовый режим и прочие настройки `[mcp]` и лимиты ответа (`[cap]`). Перечитка называет разошедшиеся секции в поле `restart_required` и пишет о них в журнал: раньше правка `[mcp]` выглядела применённой — в журнале стояло «перечитана без изменений».
 
 **Симптомы пропуска `serve.toml`:** daemon индексирует, SQLite в `<repo>/.code-index/` собирается, `get_stats(repo=None)` через прямой curl на daemon-port даёт `status: ready` — но `mcp__code-index__get_stats(repo="<alias>")` отвечает `"Неизвестный repo '<alias>'"`, потому что serve его не зарегистрировал.
 
 Этот пункт зафиксирован после реального инцидента 2026-05-14 при добавлении `librechat-src` (правил только daemon.toml). Карточка feedback `#1179` в rag-query.
 
 ## ⚡ HOT-RELOAD DAEMON CONFIG — НИКАКОГО РЕСТАРТА НЕ НУЖНО
+
+> С v1.1.0 демон перечитывает `daemon.toml` сам. Команда ниже нужна, только чтобы применить правку немедленно и увидеть ответ.
 
 **ПОСЛЕ ПРАВКИ `daemon.toml` (добавил новый репо, поменял языки, изменил лимиты) — НЕ ПЕРЕЗАПУСКАЙ DAEMON ЧЕРЕЗ `schtasks /End && /Run` И НЕ УБИВАЙ ПО PID. У DAEMON ЕСТЬ HOT-RELOAD CONFIG:**
 
@@ -66,6 +70,16 @@
    curl -v http://127.0.0.1:8011/mcp
    ```
    На streamable HTTP вернётся что-то структурированное, не connection refused.
+
+   Ответ `403` на `/mcp` — две разные причины, различать по телу.
+   `Forbidden: Host header is not allowed` — заголовок `Host` не разрешён:
+   проходят loopback-значения и адрес привязки, остальные имена перечисляются
+   в `[me].allowed_hosts` файла `serve.toml` либо в `CODE_INDEX_ALLOWED_HOSTS`
+   через запятую (список читается при старте — после правки перезапустить
+   `serve`; что разрешено сейчас, видно в `serve.log` строкой
+   `MCP /mcp принимает Host: [...]`). `{"error":"forbidden","peer":"..."}` —
+   IP клиента не в whitelist федерации: допустимы loopback и адреса из
+   `[[paths]]`.
 
 3. Health daemon (порт из `daemon.json`):
    ```bash
@@ -126,11 +140,11 @@
 
 ## Обновление tools/list при изменении backend (новые базы 1С, новые tools)
 
-**Проблема.** Все три инстанса универсального бинарника `mcp-cache-ci` (локальный `127.0.0.1:8011` перед `code-index serve`, `mcp-cache-1c` на ВМ rag `:8010` перед `1c-router`, `mcp-cache-rag` на ВМ rag `:8019` перед `rag-query`) **кэшируют ответ `tools/list`**. Когда в backend появляется новый tool ИЛИ меняется JSONSchema существующего (например, расширяется enum `base` в `mcp__1c__execute_query` после добавления новой базы в `bases.json` 1c-router) — клиенты MCP **продолжают видеть старую схему** через кэш-прокси, даже после рестарта самого backend.
+**Проблема.** Ответ `tools/list` кэшируется на пути к клиенту. У `code-index serve` это **встроенный кэш** (с 0.42 отдельного прокси `mcp-cache-ci` нет — кэш живёт внутри serve), у стека 1С — прокси `mcp-cache-1c` на ВМ `:8010` перед `1c-router`, у RAG — `mcp-cache-rag` на ВМ `:8019` перед `rag-query`. Когда в backend появляется новый tool ИЛИ меняется JSONSchema существующего (например, расширяется enum `base` в `mcp__1c__execute_query` после добавления новой базы в `bases.json` 1c-router) — клиенты MCP **продолжают видеть старую схему** через кэш-прокси, даже после рестарта самого backend.
 
 Дополнительно: **MCP-клиент Claude Code** (VSCode-расширение, headless `claude -p`) читает `tools/list` ровно один раз при инициализации сессии и держит схему в памяти. После того как кэш-прокси обновился, клиент всё равно показывает старый enum — нужно перезапустить и его.
 
-**Канонический симптом** (зафиксирован 2026-05-15 при добавлении `tdk-bp-shadow` в 1c-router):
+**Канонический симптом** (зафиксирован 2026-05-15 при добавлении нового алиаса базы в 1c-router):
 
 - На стороне backend (`http://127.0.0.1:8014/mcp/`, прямой запрос к 1c-router) `tools/list` возвращает свежий enum со всеми базами.
 - На стороне кэш-прокси (`http://127.0.0.1:8010/mcp/`, mcp-cache-1c) — старый enum без новой базы.
@@ -139,14 +153,14 @@
 **Корректная процедура обновления — три шага в строгом порядке:**
 
 1. **Рестарт backend-сервера** (тот, кто реально пересоздаёт tools/list-схему):
-   - Для 1c-router (после правки `bases.json`): `ssh rag@<vm-rag> "cd /home/rag/docker-mcp && docker compose restart 1c-router"`
-   - Для rag-query (после нового tool): `ssh rag@<vm-rag> "cd /home/rag/docker-mcp && docker compose restart rag-query"`
+   - Для 1c-router (после правки `bases.json`): `ssh <vm-user>@<vm-host> "cd <vm-home>/docker-mcp && docker compose restart 1c-router"`
+   - Для rag-query (после нового tool): `ssh <vm-user>@<vm-host> "cd <vm-home>/docker-mcp && docker compose restart rag-query"`
    - Для code-index serve: рестарт `bsl-indexer.exe serve` (через mcp-supervisor: `Stop-Process -Id <pid>` + supervisor поднимет за пару секунд; либо `schtasks /End /TN CodeIndexDaemon && schtasks /Run /TN CodeIndexDaemon` — поднимет и daemon, и serve).
 
 2. **Рестарт соответствующего mcp-cache-***: иначе он будет отдавать клиентам старый кэш `tools/list`:
-   - `mcp-cache-1c` (ВМ rag, перед 1c-router): `ssh rag@<vm-rag> "cd /home/rag/docker-mcp && docker compose restart mcp-cache-1c"`
-   - `mcp-cache-rag` (ВМ rag, перед rag-query): `ssh rag@<vm-rag> "cd /home/rag/docker-mcp && docker compose restart mcp-cache-rag"`
-   - локальный `mcp-cache-ci` (перед code-index): `Stop-Process -Name mcp-cache-ci -Force` (mcp-supervisor поднимет за ~3 сек).
+   - `mcp-cache-1c` (на ВМ, перед 1c-router): `ssh <vm-user>@<vm-host> "cd <vm-home>/docker-mcp && docker compose restart mcp-cache-1c"`
+   - `mcp-cache-rag` (на ВМ, перед rag-query): `ssh <vm-user>@<vm-host> "cd <vm-home>/docker-mcp && docker compose restart mcp-cache-rag"`
+   - у code-index прокси нет: кэш живёт внутри serve, поэтому достаточно рестарта самого serve из шага 1.
 
 3. **Перезагрузить MCP-клиент Claude Code**: VSCode-расширение перечитает `tools/list` при инициализации новой сессии. Способы:
    - В VSCode-расширении: закрыть и снова открыть проект (или Reload Window).
@@ -156,7 +170,7 @@
 
 ```bash
 # Backend (порт 8014 — 1c-router): отдаёт ли свежий enum?
-ssh rag@<vm-rag> "curl -sS -X POST -H 'Content-Type: application/json' \
+ssh <vm-user>@<vm-host> "curl -sS -X POST -H 'Content-Type: application/json' \
   -H 'Accept: application/json,text/event-stream' \
   -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"x\",\"version\":\"1\"}}}' \
   http://127.0.0.1:8014/mcp/ -D /tmp/h.txt -o /dev/null && \
@@ -171,7 +185,7 @@ ssh rag@<vm-rag> "curl -sS -X POST -H 'Content-Type: application/json' \
        http://127.0.0.1:8014/mcp/ | sed -n 's/^data: //p'"
 
 # Cache-прокси (порт 8010 — mcp-cache-1c, stateless с 0.3.0): без session-id
-ssh rag@<vm-rag> "curl -sS -X POST -H 'Content-Type: application/json' \
+ssh <vm-user>@<vm-host> "curl -sS -X POST -H 'Content-Type: application/json' \
   -H 'Accept: application/json,text/event-stream' \
   -d '{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}' \
   http://127.0.0.1:8010/mcp/"
@@ -217,10 +231,10 @@ C:/tools/code-index/code-index.exe index C:/Repo1C
 
 | Что менялось в коде | Что перезапускать | Переиндексация |
 |---|---|---|
-| **Только MCP-слой выдачи** (тексты hint'ов, формат ответа tool'а, описания инструментов в `mcp/mod.rs`/`tools.rs`, новые/изменённые tool'ы) | **ТОЛЬКО `serve` + `mcp-cache-ci`.** `daemon` НЕ трогать. | НЕ нужна — индекс на диске не меняется |
-| **Парсер / схема SQLite / логика индексации** (`xml/*`, `index_extras.rs`, `schema.rs`, `terms.rs`) | `daemon` + `serve` + `mcp-cache-ci` | Нужна (`index --force` или дельта-скан daemon) |
+| **Только MCP-слой выдачи** (тексты hint'ов, формат ответа tool'а, описания инструментов в `mcp/mod.rs`/`tools.rs`, новые/изменённые tool'ы) | **ТОЛЬКО `serve`** — кэш `tools/list` встроен в него. `daemon` НЕ трогать. | НЕ нужна — индекс на диске не меняется |
+| **Парсер / схема SQLite / логика индексации** (`xml/*`, `index_extras.rs`, `schema.rs`, `terms.rs`) | `daemon` + `serve` | Нужна (`index --force` или дельта-скан daemon) |
 
-**Почему это важно (инцидент 0.33, 2026-06-11):** при рестарте `daemon` сбрасывает runtime-статус ВСЕХ путей в `not_started` и заново идёт по очереди со сверкой mtime (даже без изменений файлов). Гейт `bail_if_not_ready` не пускает запросы к пути, пока сверка до него не дошла — на 8 BSL-репо это десятки минут ожидания НА ПУСТОМ МЕСТЕ, если правка была только в выдаче. Для MCP-правок: подменил бинарник → `supervisor_restart code-index-serve` + `supervisor_restart mcp-cache-ci`, и индекс сразу `ready` (serve открывает готовую SQLite мгновенно).
+**Почему это важно (инцидент 0.33, 2026-06-11):** при рестарте `daemon` сбрасывает runtime-статус ВСЕХ путей в `not_started` и заново идёт по очереди со сверкой mtime (даже без изменений файлов). Гейт `bail_if_not_ready` не пускает запросы к пути, пока сверка до него не дошла — на 8 BSL-репо это десятки минут ожидания НА ПУСТОМ МЕСТЕ, если правка была только в выдаче. Для MCP-правок: подменил бинарник → `supervisor_restart code-index-serve`, и индекс сразу `ready` (serve открывает готовую SQLite мгновенно).
 
 Live-smoke MCP-правки можно делать на ЛЮБОМ уже `ready` репо нужного языка (для BSL — `dev`/`wms`), не дожидаясь конкретного.
 

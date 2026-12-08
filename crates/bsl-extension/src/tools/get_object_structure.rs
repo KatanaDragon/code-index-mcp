@@ -40,7 +40,7 @@ impl IndexTool for GetObjectStructureTool {
          (attributes/dimensions/resources/tabular_sections) присутствуют всегда (пустые — []). \
          Это единственный источник структуры объекта — XML объектов НЕ индексируется как \
          текст, не ищите его через list_files/grep_text. For BSL/1C repositories only. \
-         МАССОВЫЙ РЕЖИМ ('full_names'): батчи список ТОЛЬКО когда точно нужен ВЕСЬ набор и структура одного объекта не отменит надобность в остальных (например, разбираешь уже подтверждённый список). Если ОТБИРАЕШЬ, какие из объектов релевантны, или результат одного может сделать остальные ненужными — НЕ батчи, запрашивай по одному с остановкой по ходу. Сомневаешься — по одному. Ответ на батч — {results:[...]} в том же порядке. КРИТЕРИЙ-СЕЛЕКТОР ('name_like' + опц. 'meta_type'): когда нужны структуры ВСЕХ объектов одной темы — не зови по одному и не перечисляй имена, передай подстроку имени: name_like='ЭДО' вернёт структуры всех объектов, чьё имя содержит 'ЭДО', ОДНИМ вызовом. Сочетай с sections= (узкие секции на каждый объект). Лимит 50 объектов (truncated=true, если совпало больше — уточни критерий). Ответ — {matched:N, truncated, results:[...]}. РАЗМЕР ОТВЕТА: опознание найденного (full_name/meta_type/name/synonym) сохраняется всегда — при нехватке бюджета опускаются тяжёлые секции ВНУТРИ элементов (`<секция>_omitted` + `<секция>_count`), список объектов не пропадает. Дёшево искать — 'names_only=true' (только паспорта); нужны полные секции — повтори вызов с 'max_response_bytes' побольше."
+         МАССОВЫЙ РЕЖИМ ('full_names'): батчи список ТОЛЬКО когда точно нужен ВЕСЬ набор и структура одного объекта не отменит надобность в остальных (например, разбираешь уже подтверждённый список). Если ОТБИРАЕШЬ, какие из объектов релевантны, или результат одного может сделать остальные ненужными — НЕ батчи, запрашивай по одному с остановкой по ходу. Сомневаешься — по одному. Ответ на батч — {results:[...]} в том же порядке. КРИТЕРИЙ-СЕЛЕКТОР ('name_like' + опц. 'meta_type'): когда нужны структуры ВСЕХ объектов одной темы — не зови по одному и не перечисляй имена, передай подстроку имени: name_like='ЭДО' вернёт структуры всех объектов, чьё имя ИЛИ синоним содержит 'ЭДО', ОДНИМ вызовом. Совпадение Unicode-регистронезависимое (кириллица тоже), '%' и '_' работают как в LIKE, причина совпадения приходит в 'matched_by'. Сочетай с sections= (узкие секции на каждый объект). Лимит 50 объектов (truncated=true, если совпало больше — уточни критерий). Ответ — {matched:N, truncated, results:[...]}. РАЗМЕР ОТВЕТА: опознание найденного (full_name/meta_type/name/synonym) сохраняется всегда — при нехватке бюджета опускаются тяжёлые секции ВНУТРИ элементов (`<секция>_omitted` + `<секция>_count`), список объектов не пропадает. Дёшево искать — 'names_only=true' (только паспорта); нужны полные секции — повтори вызов с 'max_response_bytes' побольше."
     }
 
     fn input_schema(&self) -> Value {
@@ -62,7 +62,7 @@ impl IndexTool for GetObjectStructureTool {
                 },
                 "name_like": {
                     "type": "string",
-                    "description": "КРИТЕРИЙ-СЕЛЕКТОР: подстрока имени объекта (без префикса типа). Вернёт структуры ВСЕХ объектов, чьё имя содержит подстроку, ОДНИМ вызовом — вместо серии вызовов по одному. Применяй, когда нужны все объекты одной темы (name_like='ЭДО' → все объекты ЭДО). Сочетай с sections= (узкие секции) и при необходимости meta_type=. Лимит 50 объектов (truncated=true, если совпало больше — уточни подстроку). Регистр учитывается."
+                    "description": "КРИТЕРИЙ-СЕЛЕКТОР: подстрока имени ИЛИ синонима объекта (без префикса типа). Вернёт структуры ВСЕХ объектов, чьё имя либо синоним содержит подстроку, ОДНИМ вызовом — вместо серии вызовов по одному. Применяй, когда нужны все объекты одной темы (name_like='ЭДО' → все объекты ЭДО). Сочетай с sections= (узкие секции) и при необходимости meta_type=. Лимит 50 объектов (truncated=true, если совпало больше — уточни подстроку). Регистр НЕ учитывается, кириллица тоже (сравнение Unicode-регистронезависимое). '%' означает любую последовательность символов, '_' — ровно один символ, остальные символы буквальны (обратная косая черта НЕ экранирует). Причина совпадения приходит в каждом объекте полем 'matched_by': ['name'], ['synonym'] либо ['name', 'synonym']; объект возвращается один раз."
                 },
                 "meta_type": {
                     "type": "string",
@@ -101,10 +101,12 @@ impl IndexTool for GetObjectStructureTool {
     ) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
             // Узкая выборка секций (sections): без параметра — все секции.
-            let sections: Option<Vec<String>> = args
-                .get("sections")
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
+            let sections: Option<Vec<String>> =
+                args.get("sections").and_then(|v| v.as_array()).map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                });
             // Явный режим «только имена». Отдельный вход, потому что sections=[]
             // означает «все секции» (обратная совместимость, тест
             // apply_sections_filters_top_level_keys) — попросить одни имена
@@ -115,10 +117,7 @@ impl IndexTool for GetObjectStructureTool {
                 .unwrap_or(false);
             // Смещение страницы — работает, когда запрошена ровно одна секция
             // (sections=['enum_values'] и т.п.). Продолжение выдачи, а не выбор.
-            let offset = args
-                .get("offset")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize;
+            let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             // Бюджет размера этого ответа: клиентский max_response_bytes
             // поверх серверного, но не выше серверного потолка.
             let budget = code_index_core::mcp::cap::resolve_request_budget(
@@ -126,6 +125,34 @@ impl IndexTool for GetObjectStructureTool {
                     .and_then(|v| v.as_u64())
                     .map(|n| n as usize),
             );
+            let resolve = {
+                let root = ctx.root_path.map(std::path::Path::to_owned);
+                let repo = ctx.repo.to_owned();
+                let sections = sections.clone();
+                move |storage: &code_index_core::storage::Storage, name: &str, offset, budget| {
+                    let mut value = resolve_one(
+                        storage.conn(),
+                        &repo,
+                        name,
+                        sections.as_deref(),
+                        names_only,
+                        offset,
+                        budget,
+                    );
+                    if value.get("did_you_mean").is_some() {
+                        if let Some(hint) = code_index_core::mcp::tools::empty_index_hint(storage) {
+                            value["hint"] = json!(hint);
+                        }
+                    } else if !names_only && value.get("error").is_none() {
+                        crate::tools::add_descriptor_freshness(
+                            storage,
+                            root.as_deref(),
+                            &mut value,
+                        );
+                    }
+                    value
+                }
+            };
             // Критерий-селектор (name_like) приоритетен: сервер сам разворачивает
             // плоский предикат в список объектов и отдаёт их структуры за 1 ход
             // (общая конвенция объектно-ключевых инструментов). Массовый режим
@@ -143,6 +170,8 @@ impl IndexTool for GetObjectStructureTool {
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty());
                 // Развернуть критерий в список full_name (одно соединение, до mass_map).
+                // Вместе с именами приходит причина совпадения (`matched_by`): объект
+                // мог совпасть по имени, по синониму или по обоим сразу.
                 let expanded = {
                     let storage = match ctx.storage.get().await {
                         Ok(s) => s,
@@ -152,14 +181,24 @@ impl IndexTool for GetObjectStructureTool {
                             }));
                         }
                     };
-                    crate::tools::expand_object_criterion(
+                    crate::tools::expand_object_criterion_matched(
                         storage.conn(),
                         name_like,
                         meta_type,
-                        NAME_LIKE_CAP,
+                        code_index_core::storage::search_support::search_limit()
+                            .unwrap_or(NAME_LIKE_CAP)
+                            .min(NAME_LIKE_CAP),
                     )
+                    .map(|(objects, truncated)| {
+                        let hint = if objects.is_empty() {
+                            code_index_core::mcp::tools::empty_index_hint(&storage)
+                        } else {
+                            None
+                        };
+                        (objects, truncated, hint)
+                    })
                 };
-                let (full_names, truncated) = match expanded {
+                let (matched_objects, truncated, empty_hint) = match expanded {
                     Ok(t) => t,
                     Err(e) => {
                         return crate::tools::wrap_error(json!({
@@ -167,45 +206,73 @@ impl IndexTool for GetObjectStructureTool {
                         }));
                     }
                 };
-                if full_names.is_empty() {
+                if matched_objects.is_empty() {
                     json!({
                         "matched": 0,
                         "results": [],
-                        "hint": format!(
-                            "Критерий name_like='{}'{} не нашёл объектов. Проверь подстроку/тип \
-                             (регистр учитывается) или используй search_terms для поиска по теме.",
+                        "truncated": truncated,
+                        "complete": !truncated,
+                        "hint": empty_hint.map(str::to_owned).unwrap_or_else(|| format!(
+                            "Критерий name_like='{}'{} не нашёл объектов. Совпадение ищется \
+                             внутри имени ИЛИ синонима без учёта регистра (кириллица тоже); \
+                             '%' — любая последовательность, '_' — один символ, остальные \
+                             символы буквальны. Проверь подстроку/тип или используй \
+                             search_terms для поиска по теме.",
                             name_like,
                             meta_type
                                 .map(|m| format!(", meta_type='{}'", m))
                                 .unwrap_or_default()
-                        )
+                        ))
                     })
                 } else {
-                    let matched = full_names.len();
-                    let repo_label = ctx.repo.to_string();
-                    let sections_c = sections.clone();
+                    let matched = matched_objects.len();
+                    let (full_names, matched_by): (Vec<String>, Vec<&'static str>) =
+                        matched_objects
+                            .into_iter()
+                            .map(|(fqn, by)| (fqn, by.as_str()))
+                            .unzip();
+                    let matched_names = full_names.clone();
                     let rows = code_index_core::mcp::tools::mass_map(
                         ctx.storage,
                         full_names,
                         move |st, fqn| {
                             // Страницы (offset/budget) — только для одиночного объекта: в массовом
-// режиме размером управляет shrink_search_results, и постраничная выдача
-// внутри каждого элемента сделала бы ответ невнятным.
-resolve_one(st.conn(), &repo_label, &fqn, sections_c.as_deref(), names_only, 0, 0)
+                            // режиме размером управляет shrink_search_results, и постраничная выдача
+                            // внутри каждого элемента сделала бы ответ невнятным.
+                            resolve(st, &fqn, 0, 0)
                         },
                     )
                     .await;
+                    // `mass_map` сохраняет порядок и длину входа, поэтому причина
+                    // совпадения переносится в свой объект по позиции. Ошибка
+                    // (объект не прочитался) причины совпадения не несёт.
                     let results: Vec<Value> = rows
                         .into_iter()
-                        .map(|r| match r {
-                            Ok(v) => v,
-                            Err(e) => json!({ "error": e }),
+                        .zip(matched_by)
+                        .zip(matched_names)
+                        .map(|((r, by), full_name)| match r {
+                            Ok(mut v) => {
+                                if let Some(obj) = v.as_object_mut() {
+                                    obj.insert(
+                                        "matched_by".to_string(),
+                                        json!(by.split('+').collect::<Vec<_>>()),
+                                    );
+                                }
+                                v
+                            }
+                            Err(e) => json!({
+                                "error": e, "full_name": full_name,
+                                "matched_by": by.split('+').collect::<Vec<_>>(),
+                            }),
                         })
                         .collect();
                     json!({ "matched": matched, "truncated": truncated, "results": results })
                 }
-            } else if let Some(arr) = args.get("full_names").and_then(|v| v.as_array())
-            {
+            } else if let Some(arr) = args.get("full_names").and_then(|v| v.as_array()) {
+                let cap =
+                    code_index_core::storage::search_support::search_limit().unwrap_or(arr.len());
+                let truncated = arr.len() > cap;
+                let arr = &arr[..arr.len().min(cap)];
                 // Конкуррентно: каждый элемент берёт своё соединение из пула и
                 // исполняется в spawn_blocking (mass_map). Нестроковые элементы
                 // получают {error} на своей позиции без обращения к пулу.
@@ -227,14 +294,12 @@ resolve_one(st.conn(), &repo_label, &fqn, sections_c.as_deref(), names_only, 0, 
                     .iter()
                     .filter_map(|v| v.as_str().map(|s| s.to_string()))
                     .collect();
-                let repo_label = ctx.repo.to_string();
-                let sections_c = sections.clone();
                 let rows =
                     code_index_core::mcp::tools::mass_map(ctx.storage, items, move |st, fqn| {
                         // Страницы (offset/budget) — только для одиночного объекта: в массовом
-// режиме размером управляет shrink_search_results, и постраничная выдача
-// внутри каждого элемента сделала бы ответ невнятным.
-resolve_one(st.conn(), &repo_label, &fqn, sections_c.as_deref(), names_only, 0, 0)
+                        // режиме размером управляет shrink_search_results, и постраничная выдача
+                        // внутри каждого элемента сделала бы ответ невнятным.
+                        resolve(st, &fqn, 0, 0)
                     })
                     .await;
                 for (pos, row) in positions.into_iter().zip(rows) {
@@ -243,7 +308,11 @@ resolve_one(st.conn(), &repo_label, &fqn, sections_c.as_deref(), names_only, 0, 
                         Err(e) => json!({ "error": e }),
                     };
                 }
-                json!({ "results": results })
+                if code_index_core::storage::search_support::search_limit().is_some() {
+                    json!({ "results": results, "truncated": truncated })
+                } else {
+                    json!({ "results": results })
+                }
             } else if let Some(fqn) = crate::tools::object_value(&args) {
                 let storage = match ctx.storage.get().await {
                     Ok(s) => s,
@@ -253,15 +322,7 @@ resolve_one(st.conn(), &repo_label, &fqn, sections_c.as_deref(), names_only, 0, 
                         }));
                     }
                 };
-                resolve_one(
-                    storage.conn(),
-                    ctx.repo,
-                    fqn,
-                    sections.as_deref(),
-                    names_only,
-                    offset,
-                    budget.applied,
-                )
+                resolve(&storage, fqn, offset, budget.applied)
             } else {
                 json!({
                     "error": "missing parameter: передайте 'full_name' — полное имя вида '<MetaType>.<Name>' (строка)"
@@ -272,25 +333,20 @@ resolve_one(st.conn(), &repo_label, &fqn, sections_c.as_deref(), names_only, 0, 
             // частично), затем wrap БЕЗ cap. Так enum_synonyms (сотни ключей)
             // выкидывается с count, а enum_values/имена остаются полными.
             if !code_index_core::mcp::cap::is_structural_tool("get_object_structure") {
-                return crate::tools::wrap_with_meta(
-                    "get_object_structure",
-                    result_value,
-                    Vec::new(),
-                );
+                let paths = crate::tools::descriptor_paths(&result_value);
+                return crate::tools::wrap_with_meta("get_object_structure", result_value, paths);
             }
             // Ответ-ПОИСК (name_like/full_names) ужимается иначе, чем структура
             // одного объекта: там самая тяжёлая секция — сам массив results, и
             // общий omit выбрасывал его первым же шагом, оставляя клиенту три
             // числа вместо списка найденного. Опознание объектов неприкосновенно.
             if result_value.get("results").is_some() {
-                let (result_value, shrink) = code_index_core::mcp::cap::shrink_search_results(
-                    result_value,
-                    budget.applied,
-                );
+                let (result_value, shrink) =
+                    code_index_core::mcp::cap::shrink_search_results(result_value, budget.applied);
                 // Маркеры ставим свои: общий OMIT_HINT здесь не годится (советует
                 // grep_code/grep_body и не называет ни размера, ни ручки).
-                let mut out =
-                    crate::tools::wrap_with_meta_structural(result_value, Vec::new(), false);
+                let paths = crate::tools::descriptor_paths(&result_value);
+                let mut out = crate::tools::wrap_with_meta_structural(result_value, paths, false);
                 if let Some(obj) = out.as_object_mut() {
                     if shrink.sections_omitted {
                         obj.insert("response_sections_omitted".to_string(), json!(true));
@@ -318,7 +374,8 @@ resolve_one(st.conn(), &repo_label, &fqn, sections_c.as_deref(), names_only, 0, 
             // проставил omit выше. Нужны, чтобы подсказка называла КОНКРЕТНУЮ
             // секцию и готовый вызов, а не общий совет.
             let omitted_sections = omitted_section_names(&result_value);
-            let mut out = crate::tools::wrap_with_meta_structural(result_value, Vec::new(), omitted);
+            let paths = crate::tools::descriptor_paths(&result_value);
+            let mut out = crate::tools::wrap_with_meta_structural(result_value, paths, omitted);
             if let Some(obj) = out.as_object_mut() {
                 // Готовый вызов собираем только для одиночного объекта: в массовом
                 // режиме страницы по секции выключены намеренно.
@@ -534,11 +591,8 @@ fn resolve_one(
             let attrs_value = match (sections, attrs_value) {
                 (Some(secs), Value::Object(mut map)) if secs.len() == 1 => {
                     if let Some(Value::Array(items)) = map.remove(secs[0].as_str()) {
-                        let mut page = code_index_core::mcp::cap::page_by_bytes(
-                            items,
-                            offset,
-                            budget,
-                        );
+                        let mut page =
+                            code_index_core::mcp::cap::page_by_bytes(items, offset, budget);
                         let items = std::mem::take(&mut page.items);
                         map.insert(secs[0].clone(), Value::Array(items));
                         page_meta = Some((secs[0].clone(), page));
@@ -579,54 +633,7 @@ fn resolve_one(
             out
         }
         Err(rusqlite::Error::QueryReturnedNoRows) => {
-            // fuzzy-подсказка: объект не найден — предложим похожие по
-            // префиксу имени. Ловит опечатки в середине слова, напр.
-            // 'Document.РеализацияТоваровИУслуг' → 'РеализацияТоваровУслуг'
-            // (префикс 'Реализ' совпадает). Слабое место #5 прогона УТ-11.
-            let (mtype, short) = match full_name.split_once('.') {
-                Some((t, n)) => (Some(t.to_string()), n.to_string()),
-                None => (None, full_name.to_string()),
-            };
-            // Сравнение по образцу идёт по ключу `full_name_key` (нижний регистр):
-            // SQLite кириллицу не сворачивает, и на различии ТОЛЬКО в регистре
-            // прежний подбор по `name LIKE` не давал ни одной подсказки — при том
-            // что объект отличается одной буквой.
-            let prefix: String = short.chars().take(6).collect::<String>().to_lowercase();
-            let like_prefix = format!("%.{}%", prefix);
-            let mut suggestions: Vec<String> = Vec::new();
-            // 1) тот же meta_type + префикс имени
-            if let Some(ref t) = mtype {
-                if let Ok(mut s) = conn.prepare(
-                    "SELECT full_name FROM metadata_objects \
-                                 WHERE repo = 'default' AND meta_type = ?1 AND full_name_key LIKE ?2 \
-                                 ORDER BY name LIMIT 8",
-                ) {
-                    if let Ok(rows) =
-                        s.query_map(params![t, like_prefix], |r| r.get::<_, String>(0))
-                    {
-                        suggestions.extend(rows.flatten());
-                    }
-                }
-            }
-            // 2) добор по подстроке имени без учёта meta_type
-            if suggestions.len() < 8 {
-                let sub: String = short.chars().take(8).collect::<String>().to_lowercase();
-                let like_sub = format!("%{}%", sub);
-                if let Ok(mut s) = conn.prepare(
-                    "SELECT full_name FROM metadata_objects \
-                                 WHERE repo = 'default' AND full_name_key LIKE ?1 \
-                                 ORDER BY name LIMIT 8",
-                ) {
-                    if let Ok(rows) = s.query_map(params![like_sub], |r| r.get::<_, String>(0)) {
-                        for fqn in rows.flatten() {
-                            if !suggestions.contains(&fqn) {
-                                suggestions.push(fqn);
-                            }
-                        }
-                    }
-                }
-            }
-            suggestions.truncate(8);
+            let suggestions = crate::tools::similar_object_names(conn, full_name);
             json!({
                 "error": format!("object '{}' not found in repo '{}'", full_name, repo_label),
                 "did_you_mean": suggestions,
@@ -684,16 +691,35 @@ mod tests {
         )
         .unwrap();
 
-        let v = resolve_one(&conn, "ut", "Catalog.СоглашенияСКлиентами", None, true, 0, 0);
+        let v = resolve_one(
+            &conn,
+            "ut",
+            "Catalog.СоглашенияСКлиентами",
+            None,
+            true,
+            0,
+            0,
+        );
         assert_eq!(v["full_name"], json!("Catalog.СоглашенияСКлиентами"));
         assert_eq!(v["meta_type"], json!("Catalog"));
         assert_eq!(v["name"], json!("СоглашенияСКлиентами"));
         assert_eq!(v["synonym"], json!("Соглашения с клиентами"));
-        assert!(v.get("attributes").is_none(), "структура не должна отдаваться");
+        assert!(
+            v.get("attributes").is_none(),
+            "структура не должна отдаваться"
+        );
         assert!(v.get("counts").is_none());
 
         // names_only=false → структура на месте (прежнее поведение).
-        let full = resolve_one(&conn, "ut", "Catalog.СоглашенияСКлиентами", None, false, 0, 0);
+        let full = resolve_one(
+            &conn,
+            "ut",
+            "Catalog.СоглашенияСКлиентами",
+            None,
+            false,
+            0,
+            0,
+        );
         assert_eq!(full["counts"]["attributes"], json!(2));
     }
 
@@ -727,8 +753,14 @@ mod tests {
         // после появления страниц по секции это стало неправдой, и выпущенная
         // возможность оставалась невидимой для модели.
         let hint = code_index_core::mcp::cap::OMIT_HINT;
-        assert!(!hint.contains("недоступен"), "подсказка не должна отрицать доступность: {hint}");
-        assert!(hint.contains("sections=[<секция>]"), "нужен путь к секции: {hint}");
+        assert!(
+            !hint.contains("недоступен"),
+            "подсказка не должна отрицать доступность: {hint}"
+        );
+        assert!(
+            hint.contains("sections=[<секция>]"),
+            "нужен путь к секции: {hint}"
+        );
         assert!(hint.contains("offset="), "нужно упоминание страниц: {hint}");
     }
 
@@ -753,12 +785,26 @@ mod tests {
         .unwrap();
 
         let secs = vec!["enum_values".to_string()];
-        let first = resolve_one(&conn, "ut", "Enum.ХозяйственныеОперации", Some(&secs), false, 0, 3_000);
+        let first = resolve_one(
+            &conn,
+            "ut",
+            "Enum.ХозяйственныеОперации",
+            Some(&secs),
+            false,
+            0,
+            3_000,
+        );
         let shown = first["enum_values_shown"].as_u64().unwrap() as usize;
-        assert!(shown > 0 && shown < 100, "страница набирается по бюджету: {shown}");
+        assert!(
+            shown > 0 && shown < 100,
+            "страница набирается по бюджету: {shown}"
+        );
         assert_eq!(first["enum_values_total"], json!(100));
         assert_eq!(first["enum_values_has_more"], json!(true));
-        assert_eq!(first["attributes"]["enum_values"].as_array().unwrap().len(), shown);
+        assert_eq!(
+            first["attributes"]["enum_values"].as_array().unwrap().len(),
+            shown
+        );
         let hint = first["hint"].as_str().unwrap();
         assert!(
             hint.contains(&format!("offset={}", shown)),
@@ -766,10 +812,21 @@ mod tests {
         );
 
         // Продолжение со смещения доходит до конца набора.
-        let last = resolve_one(&conn, "ut", "Enum.ХозяйственныеОперации", Some(&secs), false, 90, 3_000);
+        let last = resolve_one(
+            &conn,
+            "ut",
+            "Enum.ХозяйственныеОперации",
+            Some(&secs),
+            false,
+            90,
+            3_000,
+        );
         assert_eq!(last["enum_values_offset"], json!(90));
         assert_eq!(last["enum_values_shown"], json!(10));
         assert_eq!(last["enum_values_has_more"], json!(false));
-        assert!(last.get("hint").is_none(), "конец набора — продолжать некуда");
+        assert!(
+            last.get("hint").is_none(),
+            "конец набора — продолжать некуда"
+        );
     }
 }

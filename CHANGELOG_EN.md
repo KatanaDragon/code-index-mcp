@@ -7,6 +7,34 @@ Versioning — [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+**The KA build is rebased on the author's v1.19.12 release: every contour change is carried over; the sections below list what the author does not have.**
+
+> Context. `build/ka-combined` was 245 commits behind the author (base v1.0.1): 1C parsing fixes, RUSTSEC dependency updates, faster indexing, `daemon.toml` reload without restart, `posting_map`, `get_dcs_schema`, structural tools, the git layer and more. Cherry-picking did not work — almost every fix builds on earlier ones. `v1.19.12` was merged into `build/ka-1.19` with the overlaps reconciled by hand.
+
+### Reconciled with the author's changes
+
+- **`daemon.toml` reload.** The author adds and stops directories without a daemon restart; we restart a changed entry (`index_dir`, `debounce_ms`, `quick_window_ms`, `batch_ms`, `language`, limits). One function now does both: a removed path stops, a changed one restarts only after the old worker exits, and a path whose worker failed to start drops out of the state and is retried on the next reload. The response carries both `changed` and `restart_required`.
+- **Worker.** The stop reason goes through the author's `fail_worker` (log + status), the per-worker stop is their `shutdown_received`. Our `probe_db`, «path unavailable» for a missing root, the SQLite temp directory check and the `paths::canonicalize` helper are kept.
+- **An unavailable database does not take serve down** — the guard moved into the author's `build_federated_repo_map` (server start). A hot serve reload is still rejected as a whole if a database fails to open, as upstream.
+- **Call graph.** The author's `path_glob` and `ambiguous_name` combine with our `Module.Name` resolution: the qualified-procedure anchor first, then language and glob. In `find_path` the author's receiver-call binding works together with our qualified `to` check; edge `callee` is the call as written. A bare name is still expanded with `Module.Name` forms in the core (CLI `get-callers`); the MCP layer adds variable-based calls through the author's processor and drops duplicates by id.
+- **Greps.** `scope="all"` works with the author's `glob=` synonym, the `pattern=` hint and criteria diagnostics; `grep_all` follows two-stage readiness.
+- **Terms pass.** `@tags` and module headers sit on the author's bulk path with FTS triggers dropped (`with_fts_bulk`).
+- **Resumable XML phases.** Form references are written in the «forms» phase over the single `RepoScan` walk; `EXTRAS_PHASES_VERSION` is 5 so phases rebuild on databases of the previous binary.
+- **`exclude_dirs` from the index directory.** The author's extension walks and `list_files` read `config.json` from `<root>/.code-index`, losing custom exclusions when `index_dir` lives outside the sources; they now read the worker's index directory.
+
+### Removed
+
+- **Our `dcs_query` rows in `metadata_code_usages`.** The author parses composition schemas fully (`dcs_schemas`, `dcs_datasets`, `data_links` edges of kind `dcs_query`), so `find_references` would show the same link twice. Only the query line inside `Template.xml` is lost. Dynamic list manual queries (`form_query`) stay, and the author's code-usage rebuilds no longer erase them.
+
+### Limitations
+
+- The author's `code-index-copy` and `code-index-guard` look for the index in `<root>/.code-index` and do not know `index_dir`; they are not part of the KA build (`bsl-indexer` only).
+
+### Verification
+
+- `cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features -- -D warnings` — clean.
+- `cargo test --workspace --all-targets` — 1384 passed, 0 failed.
+
 **`Module.Name` in the call graph means that module's procedure, not a string: `get_callers`, `get_callees`, `get_call_tree` and `find_path` now see its unprefixed calls from inside the module.**
 
 > Context. Compared with BSL LS in MCP mode on the KA and ship indexes: `call_hierarchy` finds every call, while `get_callers("КРБ_ГСМ.ТребуетсяЗаполнениеСтроки")` returned 0 and `get_callees("КРБ_ГСМ.НоменклатураОстатков")` returned 0 too. A dotted name was matched literally, but a call from inside its own module is stored as the bare `Name`, and `calls.caller` never carries the module. The empty-result hint led straight into this trap by recommending `Module.Name` "to cut off same-named procedures". Specification — `docs/tz-qualified-call-graph.md`.
@@ -135,6 +163,1122 @@ The schema version does not change: `link_kind` is free text and no migration is
 
 - Unit tests: category merge cross-checked against separate calls, shared limit marking the skipped category, remote payload merge, `scope` value parsing. `cargo test --workspace --all-targets` — 821 passed, 0 failed.
 - Live check on a 125k-file 1C dump: `grep_code(pattern="КРБ_Тягачи", scope="all")` — 10 files, `by_category` code 6 / text 4, matching the sum of three separate calls; `limit=3` — `truncated=true` flagged for both categories; `grep_text` without `scope` answers as before; `scope="everything"` is rejected.
+## [1.19.12] - 2026-12-07
+
+### Fixed
+
+- The daemon resolves direct calls to common and manager modules from other files again when an exported procedure is added, removed, or renamed (#70).
+- Designer and EDT indexing distinguish parent directory and object names from layout directories for modules, forms, and commands (#71).
+- The BSL graph resolves direct calls and calls through a variable to an exported manager method when the factory returns the manager for the original dotted name and the manager module is unambiguous (#72).
+- Rebuild existing BSL indexes with `index --force` to apply the fixes (index data version 12).
+
+### Performance
+
+- When detecting EDT, the indexer checks candidate paths directly and skips scanning object directories that have no format marker.
+- Incremental call graph resolution uses existing SQLite indexes to look up manager methods and match procedure names case-insensitively.
+- Full call graph builds deduplicate calls before looking up file paths, and extension override resolution uses the call graph index.
+- Function definition lookup by Unicode-normalized name uses a SQLite index. This speeds up `get_callees` for calls without a definition in the project. The daemon adds the index when it opens an existing database.
+
+- Incremental call graph updates read dependent procedure edges by source file (#72).
+- Full call graph builds read procedure bodies for manager-only methods when the caller uses a factory. A manager module body edit with unchanged exports preserves dependent call targets (#72).
+
+### Security
+
+- Updated `serde_json` to 1.0.157 to address RUSTSEC-2026-0649 and RUSTSEC-2026-0650 (#73).
+
+## [1.19.11] - 2026-12-05
+
+### Fixed
+
+- `search_function` and `search_class` (and the CLI commands `search-function`, `search-class`) put first the definitions whose name equals a single-name query, case-insensitively; `bm25` used to rank above them functions with a longer name sharing the prefix. The definition came first for 364 names out of 400 on 1C:ERP Holding Management 3.3.4.7 and for 379 out of 400 on a configuration based on 1C:ERP WE ENG, where `ScheduleAccessUpdate` was 18th; now it comes first for all of them. With `path_glob` exact-name definitions under the path are looked up separately and go first too: with many definitions elsewhere they used to miss the prefetch, and `OnCreateAtServer` in `Documents/SalesOrder/**` returned nothing. With `path_glob` the prefetch is ranked on the full-text index alone and full rows are read only for the rows it keeps, and exact names under a mask with a literal path prefix are looked up among the functions of the files under it: on 1C:ERP Holding Management 3.3.4.7 a full path or a narrow folder answers 5-8 times faster than on v1.19.10. No reindex is needed.
+
+- In BSL, a call such as `Query.Execute().Select()` remains in the call graph without a target when the receiver is unknown. A call through `CommonModule("Name")` links to an exported method of the named common module when the factory is verified. Index data version 10 requires `index --force` to repair existing BSL call graphs. [#67](https://github.com/Regsorm/code-index-mcp/issues/67)
+
+- Setting `reserve_for_short_requests = true` in the `[pool]` section of `serve.toml` keeps one connection in each repository pool available to requests other than broad `grep_code`, `grep_text`, and `grep_body` searches. This mode is off by default. With a pool size of 1, requests to that pool share its single connection. [#69](https://github.com/Regsorm/code-index-mcp/issues/69)
+
+- Service checks of the index state no longer wait for a busy connection pool: the data version note on a response, including a cached one, the `data_version` and `empty` fields of `health` and the extras-layer readiness check before the 1C tools are read on a separate connection. On 1C:ERP Holding Management 3.3.4.7 under 16 concurrent full-text searches a cached `grep_code` response used to arrive after 106 s and a brief `health` after 105 s; now as fast as without load (0.7-1.8 s in two runs) and in 0.02 s. Calls that need a connection for the work itself still wait for it in the shared queue.
+
+## [1.19.10] - 2026-12-04
+
+### Fixed
+
+- Symbol and text searches, file and 1C object lookups, rights, and event subscriptions explain empty responses when the index contains zero files. `search_terms` suggests rebuilding a missing term index only when files are present (#63).
+- The call graph resolves calls to a common module made through a variable, `Модуль = ОбщегоНазначения.ОбщийМодуль("Имя"); Модуль.Метод()` (also `CommonModule`), when every assignment in the procedure yields the same module and the variable is not reassigned; such a call used to be dropped, so `get_callers` showed no callers from optional SSL subsystems. On ERP Управление холдингом 3.3.4.7 16,007 calls now resolve (`get_callers('РазделыДляОбъекта')` returns 52 instead of 0), on a configuration based on 1C:ERP WE ENG 2,812 (`get_callers('SectionsForObject')` returns 22 instead of 0). The daemon also recomputes such an address in other files when an edit to a common module changes it: a method gains or loses `Export`, or the factory function or the global variables of the application module change. Reindexing is required (`index --force`).
+- `code-index-copy` no longer inherits git variables that point at another repository (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and related ones). `git rebase -x` and git hooks pass them to child processes: the tool created the branch and the worktree in the other repository or overwrote its index.
+- The tests of `code-index-core` and `code-index-copy` set up their temporary repositories without these variables. Run through `git rebase -x` from a linked worktree, they wrote `core.bare = true`, an author and commits into the repository they were started from.
+- A single helper, `git_tools::git_command`, removes the variables for serve, `code-index-copy` and the `git_tools` tests. The list follows `git rev-parse --local-env-vars`: serve now also removes `GIT_CONFIG`, `GIT_GRAFT_FILE`, `GIT_SHALLOW_FILE`, `GIT_IMPLICIT_WORK_TREE` and `GIT_REPLACE_REF_BASE`. `GIT_NO_REPLACE_OBJECTS` (turns replace refs off) and configuration variables (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`) are still inherited.
+
+## [1.19.9] - 2026-12-03
+
+### Fixed
+
+- An index with zero files could be `ready` while a search showed the usual filter-miss hint. `get_stats` and full `health` now report `empty`. `health(brief=true)` counts empty, ready local indexes. `grep_code`, `grep_text`, `grep_body`, and `list_files` report when the index contains zero files (#63).
+- A parameter parsing error hid the unknown key. MCP now lists unknown and accepted keys and suggests `path` for `read_file` calls with `file_path`. `grep_body` explains when path or language filters select no files and skips reading bodies. For a path that does not exist, the Windows median/P95 was 157/177 ms versus 193/212 ms on v1.19.8, with 11 uncached calls per version (#64).
+
+## [1.19.8] - 2026-12-02
+
+### Fixed
+
+- Object tools accept the plural form of a metadata type: `Documents.ЗаказКлиента` and `Документы.ЗаказКлиента` resolve to `Document.ЗаказКлиента`, as `Документ.ЗаказКлиента` already did. The plural form is how `metadata_forms.owner_full_name` and `metadata_modules.object_name` name an object (the dump folder), while links, usages and rights are stored in the singular, so a name taken from one table returned zero in the others. On ERP Управление холдингом 3.3.4.7 `get_register_writers('Documents.ЗаказКлиента')` returned 0 registers instead of 12, `find_references` 0 code usages instead of 1,676, `get_data_links`, `posting_map`, `find_data_path` and the `source` filter of `get_event_subscriptions` came back empty, and `get_object_profile` and `get_object_structure` reported the object as not found. The forms come from the collection manager table and the dump folders, so `CommonModules.X`, `Roles.X` and `РегистрыСведений.X` work too.
+- `get_register_writers`, `find_references` and `get_data_links` return `found` — whether the object is in the metadata list, as `get_object_profile` does. An object that does not exist used to return the same zeros as an object without links. With `found: false` and an empty answer the response also carries `did_you_mean` with similar names and a hint.
+- `bsl_sql` preserves Russian type names inside SQL literals, such as patterns searching source code. Russian prefixes at the start of a literal still normalize for compound names, `LIKE` patterns, and concatenation. `normalized_literals` lists the replacements. Set `normalize_object_literals: false` to use the SQL as written. Values passed through `params` are preserved in both modes.
+- `get_callers` reports platform handlers in EDT modules and common forms, including EDT forms named `Ext`. Same-named procedures in common modules and services retain their previous classification.
+- No reindexing is required for these fixes.
+
+## [1.19.7] - 2026-12-02
+
+### Fixed
+
+- `grep_code`, `grep_text`, `read_file` and `git_show_file` skip the initial UTF-8 BOM. The `^` anchor matches the start of the first line.
+- `get_function`, `search_function`, `find_symbol` and `get_file_summary` return `override_type` and `override_target` for extension overrides.
+- `find_symbol` returns file paths for variables and imports. Searches for 1C variables match case variants and honour language and path filters and the multi-repository search limit.
+- `get_role_rights` accepts role names case-insensitively, the `Роль.` prefix and Russian names for child object types.
+- `get_form_handlers` matches owner, form and element names case-insensitively with Unicode normalization. `get_event_subscriptions` does the same for events and handler modules. Responses retain spelling from the index.
+
+## [1.19.6] - 2026-12-02
+
+### Fixed
+
+- `posting_map` suppresses duplicate write flags next to a direct write in the same procedure. When the map cannot fit every write, pass `writes.next_offset` as `writes_offset` to continue. `registers_without_code` accounts for matching writes and mentions beyond the visible rows. The tool reports incomplete coverage while the full-text index is being built.
+- `get_event_subscriptions` preserves `limit` and an explicitly requested `max_response_bytes` in the next-page hint.
+- The page window `offset..offset + limit` taken before splitting by the response budget is a shared `page_window` in `cap.rs`, used by `get_data_links` and `get_event_subscriptions`. Behaviour is unchanged.
+
+## [1.19.5] - 2026-12-01
+
+### Fixed
+
+- `get_role_rights` reports unrecognized arguments in `unknown_params`. Queries by `role` support `limit` and `offset`. Grants, row-level restrictions and explicit denials for an object stay on the same page (#54).
+
+## [1.19.4] - 2026-12-01
+
+### Fixed
+
+- At depths greater than one, `get_data_links` checks for an edge beyond the end of the page. A partial walk reports another page when it can confirm that another edge exists.
+
+- `posting_map` recognises two more ways of writing register records. The first is `RegisterRecords.<Register>.Load(Table)` / `Движения.<Регистр>.Загрузить(Таблица)`, which fills a record set from a value table; the call was already indexed but was not counted as a write. The second is the flag `RegisterRecords.<Register>.Write = True` / `Движения.<Регистр>.Записывать = Истина`: the platform writes such a set after posting, and the set is often filled by a shared mechanism that takes the register name as a parameter. The flag is an assignment and is absent from the call graph, so it is looked up in procedure bodies within the same scope (`member` = `Write = True`). Previously such registers ended up in `registers_without_code`. On ERP Holding Management 3.3.4.7 the `writes` layer gained 260 registers in 157 of 897 documents, on the standard 1C:ERP WE ENG 2.5.18.69 33 registers in 13 documents. No reindexing required.
+- `get_data_links` pages through objects with thousands of links to the end. The walk collected at most `limit × 10` edges and ignored `offset`: on ERP Holding Management 3.3.4.7, `Catalog.Организации` (2,676 incoming links) returned an empty page at `offset` 1000, and the hint pointed to the same `offset` again, so an agent went round in circles. The walk now collects edges up to the end of the requested page (the overall cap of 20,000 is unchanged), an empty page no longer promises another one, and the truncation hint names the actual cap instead of 20,000.
+- `limit` in `get_data_links` bounds the page, as the parameter description says: previously `limit: 10` returned 100 edges, as many as fitted into the response budget. The next-page hint passes `limit` on.
+
+## [1.19.3] - 2026-12-01
+
+### Fixed
+
+- `get_role_rights` recognises Russian names for common commands, common forms and other objects, including nested subsystems. Index data version 8 adds explicit denials, RLS markers and default role settings for Designer and EDT dumps.
+- `read_file` and `stat_file` accept backslash paths and report `indexed_at` as RFC 3339 UTC. `list_files` accepts `glob` as an alias for `pattern`. `grep_code` and `grep_text` explain when their filters select no files.
+- The `grep_text` hint distinguishes 1C object XML descriptors from `Ext/Form.xml` text markup.
+- A form named `Form` appears once in the index, with its module assigned to the correct owner. The call graph connects common-form events to their handlers. Index data version 8 requires reindexing.
+
+- `get_function` and `get_class` with a name in a different case find every definition. The case-insensitive fallback took the first hundred results of a prefix full-text search over all columns and only then compared the name: for a common name the hundred was filled by neighbours with the same beginning and by bodies that call it, and some definitions were silently lost (`отключить` — 7 of 19 on ERP Holding Management 3.3.4.7). Candidates are now searched in the name column only, without a limit.
+- BSL function and class lookup includes alternate casing when an exact name exists. `find_symbol` applies its limit after filtering by path.
+
+## [1.19.2] - 2026-11-30
+
+### Fixed
+
+- Adjacent string literals (`Формат(Ч, "" "ЧГ=")`) no longer break module parsing. 1C concatenates literals placed next to each other, but the grammar has no rule for it: inside call arguments a procedure "stretched" over the following declarations and they disappeared from the index. Normalisation before parsing replaces the space between the literals with `+`; the text length is unchanged. On ERP Holding Management 3.3.4.7, 9 procedures of one form module are back in the index.
+- The index data version is raised to 7: indexes built before the parsing fixes of #42–#45 are marked stale, and the tools suggest `index --force`.
+- A compile directive and an extension annotation before a method are collected together, in any order and across comments. Previously only the nearest sibling counted: with `&НаКлиенте` + `&Перед("…")` the directive was lost, an annotation followed by a directive or by a comment on the same line was not recognised as an override, and a directive above a comment block did not reach the procedure description. Reindexing is required.
+- The call graph ballast (`PLATFORM_BALAST`) knows the English variant of the language: `FillPropertyValues`, `BeginTransaction`, `Add`, `Count`, `Structure` and other counterparts of the Russian names from the 8.3.24 syntax helper; for `ОписаниеОповещения` and `ВыполнитьОбработкуОповещения` both platform spellings. The guards are unchanged: a name exported in the configuration and a resolved edge are not removed. Unresolved edges of an English configuration drop by 91 %. Reindexing is required.
+- The "call from a form → the form's object module" rule does not bind calls from `&AtClient` procedures or through a `Module<Name>` variable of a common module, as it already did not for `&НаКлиенте` and `Модуль<Имя>`.
+- The metadata collection list gains the English `FilterCriteria` and `DefinedTypes`: every Russian collection now has its counterpart.
+- Russian reference types in string literals are completed from the syntax helper: `…Список` and `…Выборка` for catalogs, documents, registers, charts, business processes and tasks, `ОтчетОбъект`, `ОтчетМенеджер`, `ОбработкаОбъект`, `ОбработкаМенеджер`, `КонстантаМенеджер`. The English forms were already recognised.
+- The form event `OnIntervalEditEnd` (Gantt chart field) maps to its Russian name `ПриОкончанииРедактированияИнтервала`.
+
+## [1.19.1] - 2026-11-30
+
+### Fixed
+
+- Handlers the platform calls by name are aligned with the 8.3.24 syntax helper for object, manager, record set, value manager, command and form modules, in both the Russian and the English variant of the language. In an English configuration `get_callers` previously recognised none of them (`Posting`, `BeforeWrite`, `OnCreateAtServer` and others) and reported no callers. In a Russian configuration it missed, among others, `ПриКомпоновкеРезультата` in reports, `ОбработкаПолученияПредставления` and `ОбработкаПолученияПолейПредставления` in managers, and `ПослеЗаписиНаСервере`, `ПослеЗаписи` and `ОбработкаПроверкиЗаполненияНаСервере` in forms. The value manager table listed choice events instead of the constant events (`BeforeWrite`, `OnWrite`, `FillCheckProcessing`). Names absent from the syntax helper are removed — for example `ПослеЗаписи` in an object module and `ОбработкаВыбора` in a manager module — because a procedure with such a name was reported as a platform handler. Reindexing is unnecessary.
+- A command module from a Designer dump (`.../Commands/<command>/Ext/CommandModule.bsl`, `CommonCommands/<command>/Ext/CommandModule.bsl`) is recognised as a command module, and `ОбработкаКоманды` / `CommandProcessing` in it is a platform handler.
+- `posting_map` finds the posting handler of the English language variant (`Posting`) and builds the map from the call graph instead of the heuristic.
+- `#Вставка`/`#Удаление` markers in a `&ИзменениеИКонтроль` body are blanked before the module is parsed, as the `bsl-parse` method scanner already did. When the markers sat between the lines of a multi-line query text, the grammar broke the string literal: the query text turned into calls (`ЗНАЧЕНИЕ`, `ISNULL`), real calls after the string were lost, and in a module under `#Если … Тогда` the whole method disappeared. Code inside `#Удаление` blocks no longer yields calls. Affected extension modules need reindexing (`index --force`).
+- `posting_map` sees register record writes in the English variant of the language: `RegisterRecords.<Register>.Add` / `.Write`, `RegisterRecords.Write` and `RegisterRecords.Add`. Previously the `writes` layer was empty for an English configuration whatever its code. `…Overridable` modules are excluded from the heuristic alongside `…Переопределяемый`.
+- Template calls `GetTemplate` / `GetCommonTemplate` and the receivers `ThisObject` / `Object` go to the same `metadata_code_usages` channels as `ПолучитьМакет` / `ПолучитьОбщийМакет`. Previously every template of an English configuration looked unused.
+- Every Russian name in the list of platform functions and collections (`platform_globals`) has its English counterpart from the 8.3.24 syntax helper (`NStr`, `ValueIsFilled`, `StrReplace`, `TypeOf` and others). Previously such calls in an English configuration stayed unresolved call-graph edges instead of `call_type = 'platform'`. No names beyond the Russian list were added.
+- Platform call classification and template channels are filled at indexing time: existing indexes of English configurations need reindexing (`index --force`).
+
+## [1.19.0] - 2026-11-29
+
+### Added
+
+- Read-only tools declare `readOnlyHint: true` in `tools/list`. MCP clients can use the hint when scheduling independent calls in parallel (#40).
+
+### Fixed
+
+- `query_call_sites` with only `callee` selects modules from the `calls` index and checks their context in the source code. This finds platform method calls such as `ЗаписьЖурналаРегистрации` and calls from modules omitted by a partial call graph. Reindexing is unnecessary.
+- `query_call_sites` reports the full number of candidate modules in `files_candidates` and, when it exceeds the parse limit, `candidates_truncated: true` with a hint to narrow the query. Previously at most 50 candidates were selected, so `files_candidates` never exceeded 50 and the truncation flag and hint never appeared.
+
+## [1.18.0] - 2026-11-26
+
+### Added
+
+- `get_function` reports `mtime`, `indexed_at` and the result of comparing the indexed file with disk (`stale`). `get_object_structure` and `get_object_profile` report these fields in `descriptor_freshness` when they can identify a single object descriptor (#37).
+- `health` with `brief: true` returns the MCP version, daemon status and repository counts without listing aliases or paths. Calls without arguments return the full report (#38).
+
+### Fixed
+
+- `unknown_repo` and `health.aliases_note` explain when to restart `serve`, how to register a local alias in both federation configuration files and which HTTP port handles `POST /reload` (#39).
+
+## [1.17.2] - 2026-11-24
+
+### Fixed
+
+- #36: `tools/list` schemas for `find_symbol`, `get_object_structure`, `grep_code`, `grep_text` and `list_files` compile with LLGuidance. In 1.17.1 the compiler rejected five schemas containing `not`, and clients converting the root `anyOf` produced an unsupported `oneOf`. The schema description explains how to choose `repo` or `repos`, and the server enforces the rule on each call.
+- Updated `url` to 2.5.9 to address RUSTSEC-2026-0592.
+- The daemon, logs, index, and Git MCP tools use `jiff` in place of `chrono`, preserving their existing date and time formats. The `rmcp` SDK uses a pinned revision with the changes from SDK PR #1474, with `chrono` support disabled (RUSTSEC-2026-0543).
+
+## [1.17.1] - 2026-11-15
+
+### Fixed
+
+- #34: `grep_code` and `grep_text` now expose conflicting criteria through `search_param_conflict`, naming the selected and ignored keys with bounded value previews. Reproduced on 1.17.0: `pattern` combined with `regex="true"` returned matches for `true` without explanation. Search priorities and results stay unchanged; booleans are still rejected. Diagnostics are included in final multi-repo response budgeting and survive empty results, cache hits, session deduplication, federation and multi-repo. Verified by 1198 workspace tests and 26 HTTP MCP check groups against local and remote indexes; the old server confirms the missing diagnostic.
+
+## [1.17.0] - 2026-11-15
+
+### Added
+
+- The `name_like` criterion selector of `get_object_structure` now normalizes to NFC and compares Unicode-case-insensitively (Cyrillic and Latin in any case) instead of relying on SQLite `LIKE`, which folds case for ASCII only. `LIKE` semantics are preserved: `%` is any sequence, `_` is exactly one Unicode character, every other character is literal and a backslash does not escape. The criterion is matched against the object name AND synonym; the reason of the match travels in every found object as `matched_by` (`["name"]`, `["synonym"]` or `["name", "synonym"]`), and an object is returned once. The 50-object cap, `truncated`, `full_name`/`full_names`, `names_only`, `sections`, `offset` and response budgeting are unchanged. Fixes #30.
+- `file_annotations` in `grep_code`, `grep_text`, `grep_body`, `search_function`, `search_class`, `search_text`, `find_symbol` and `list_files` responses: for every source path of the returned findings it tells whether the file declares itself derived with an explicit phrase in its leading comment block (`НЕ редактировать`, `DO NOT EDIT`, `auto-generated`, `generated file`, `derived file`, `АВТОИЗВЛЕЧЕНИЕ`). The header is read from the index only (`file_contents`/`text_contents`), never from disk and without migrations: at most 20 physical lines and 4 KiB of text per file, at most 64 KiB of compressed prefix per file, 100 paths, 256 KiB compressed and 256 KiB uncompressed per request; multi-repo groups share these limits. BOM, CRLF, indentation, line and block comments and a skipped shebang are handled; scanning stops at the first executable text, so a marker inside code, inside a string literal or in a deep comment is not a sign. A file name or a lone `derived` word is not a sign either. An unverifiable header (no stored content, oversize, corrupt blob, exhausted budget) yields `derived_status: "unknown"` with a reason — a false `derived: false` never appears; incomplete verification is reported separately (`file_annotations_incomplete`) and the hint is emitted only for confirmed derived files. `source_path` is not emitted: a reliable link to the source is not established yet. Fixes #35.
+- Shared bounded-search infrastructure — the `storage::search_support` module: a single pass budget (`SearchBudget`) and usage counter (`SearchUsage`) of actually visited files, compressed and uncompressed bytes, found lines and the stop reason. Single-repository `grep_code`/`grep_text` keep their existing limits and semantics.
+- With initial `shown=0`, `grep_code` and `grep_text` make one opposite-category pass (`file_contents` ↔ `text_contents`) with the same normalized regex, glob and language, directly through storage. It allows 256 files, 8 MiB compressed, 8 MiB uncompressed and 20 matching lines; next to `result`, `other_category` reports category/tool/matched/complete and incompleteness reasons. With `complete=false`, matched is only a lower bound. Positive results extend existing hints; a complete zero in both categories adds neither the field nor a new hint, while an incomplete zero explicitly identifies an area not fully checked. Diagnostic paths participate in cache dependencies. Fixes #31.
+- Set searches using a `repos` list or a `repo` alias mask for five tools: `grep_code`, `grep_text`, `list_files`, `find_symbol`, `get_object_structure`. One registered-alias snapshot, at most eight entries, stable deduplication and sorted mask expansion; invalid selectors are rejected before execution. Sequential fan-out returns `result.repos` with `repo/status/payload`, explicit errors and skips, shared `shown/limit/truncated/complete`, and no promise of an exact overall total. Shared limit 1–500 (default 100), objects 1–50 (default 50); shared scans allow 4096 files, 64 MiB compressed and 64 MiB uncompressed, including the extra grep, at most 30 seconds and tool_timeout. The byte budget covers the entire response and stays finite when the server cap is disabled; warnings survive truncation. The internal federated `bounded_search` validates the whitelist, locality and explicit budgets and bounds response reads by time and bytes; older nodes yield group errors without an unbounded fallback. Sets are not cached, deduplication is scoped to tool/repository, and `content.text` and `structuredContent` agree. Fixes #32.
+
+### Changed
+
+- Upgrade every participating federation node for multi-repository searches: a node without `bounded_search` returns an explicit group error.
+
+- The stale data version warning is now attached to successful responses of tools that read extracted facts, not only to errors: next to `result` you get `data_version_stale: true`, `data_version` (`built`, `current`, `message`, plus a ready-to-run `command` for a local repository) and a short `data_version_hint` that does not replace the tool's own `hint`. The legacy `result.stale_index` field on errors is kept for compatibility. None of these fields appear on a fresh index. Fixes #33. The annotation covers core, extension, federation and individual set groups; cache hits recheck the version and clear the warning after a rebuild. Remote paths are never handed to local clients as executable commands.
+
+### Security
+
+- Updated `rmcp` to 3.9 and `rusqlite` to 0.41 (`libsqlite3-sys` 0.39 / SQLite 3.54), addressing RUSTSEC-2026-0462 (unbounded MCP client HTTP response buffering) and RUSTSEC-2026-0459 (uninitialized memory exposure when opening a database with an incompatible WAL). The index schema is unchanged; no reindex is required.
+
+## [1.16.0] — 2026-11-08
+
+### Added
+
+- Repository admin web panel for server deployments — `deploy/admin-panel`. Shows repositories from `daemon.toml` with daemon status, source and index sizes, free disk space; adds a repository from git, a ZIP archive or an existing directory, runs `git pull`, deletes a repository; shows the daemon log and an MCP connection block. Python 3.11+ (on 3.10 — with the `tomli` package), meant to run behind a reverse proxy; sample systemd units, sudoers and nginx config included. Binaries unchanged. Discussion — #28.
+- Note on the Linux inotify limit for large dumps (`create_watcher: OS file watch limit reached`) — in the panel README.
+
+## [1.15.6] — 2026-10-27
+
+### Fixed
+
+- Incremental indexing no longer reports a false "drift ≥1.5×" and no longer runs a full `ANALYZE` after every `.bsl` edit. The table size was read from the first `sqlite_stat1` row, which belongs to a partial index (`idx_pcg_callee_key` holds only edges with a resolved callee), so unchanged data looked like a 1.5× growth. The size is now the maximum across the table's index rows; a full index matches `count(*)`. Fixes #27.
+- When drift is real, statistics are recalculated only for the drifted graph tables (`proc_call_graph`, `data_links`) instead of the whole database: about 1.4 s instead of 4.9 s on a 5.7 GB database.
+
+### Compatibility
+
+- The database schema, storage format and indexer are unchanged; no reindex is required.
+
+## [1.15.5] — 2026-10-27
+
+### Fixed
+
+- Exports with NFD file names: object, form and module names match NFC names from XML, preserving structures and posting links. File paths retain their original spelling while path and glob searches account for Unicode normalization. An ambiguous normalized path requires the exact file name. Fixes #26.
+- The indexer logs structures that could not be matched to the object registry instead of counting them as successfully filled.
+- Upgraded `zstd` to 0.14.3, `zstd-safe` to 8.2.0 and `zstd-sys` to 2.1.2 to address RUSTSEC-2026-0391, -0398, -0403 and -0410.
+
+### Compatibility
+
+- Index data version is 6. Recovering structures and links missing from an older NFD export requires a full `bsl-indexer index <path> --force` reindex, after stopping processes using that index.
+
+## [1.15.4] — 2026-10-24
+
+**Dependency update driven by the security gate: `tokio` bumped from 1.53.1 to 1.54.1.**
+
+### Changed
+
+- **`tokio` 1.53.1 → 1.54.1.** The `cargo deny` (`advisories`) gate in CI flagged RUSTSEC-2026-0386: `AsyncFd::new` and related constructors violate I/O safety (unsound). The fix requires 1.53.3 or newer; the advisory appeared after the green 1.15.2 run, so the change ships as its own patch release.
+
+### Compatibility
+
+- Only the dependency lock file changes: the source code, the database schema and the storage format are untouched, so no reindex is required. Tool behaviour is identical to 1.15.3.
+
+## [1.15.3] — 2026-10-24
+
+**The full subscription list of an object now arrives in full: `get_event_subscriptions` gained pages and a response budget.**
+
+### Fixed
+
+- `get_event_subscriptions`: the output is now paged — `offset` and `max_response_bytes` parameters, `subscriptions_shown`/`_total`/`_offset`/`_has_more` markers next to the array, and a `hint` with the ready next call (the filters of the current call are carried into it). Before this, the full subscription list of an object could not be obtained: `limit` (50 by default) cut the set, while the size guard halved the heaviest array — on a base with 97 subscriptions 48 records remained with `count: 97`, and there was no way to reach the rest. `count` now equals the number of records actually returned, and the page size is set by the response budget. The tool is no longer in `DEFAULT_CAP_TOOLS`: it manages its own size, like `get_data_links`. Fixes #25.
+
+### Compatibility
+
+- No reindex required: the database schema, the storage format and the indexer are unchanged — the change lives in the response layer. The parameters are additive, and `limit` keeps its meaning of rows per page.
+
+## [1.15.2] — 2026-10-23
+
+### Fixed
+
+- `get_event_subscriptions`: `source` now resolves `TypeSet` sets, nested defined types and Object/Manager/RecordSet sources. Extension subscriptions are read regardless of configuration-root depth; same-named subscriptions in different scopes no longer collide. Responses add `matched_via`, `matched_source`, `defined_type`, `owner`, `extension`, `complete` and warnings for unresolved sources; `exact_only` restricts matching to explicit types. Existing rows are preserved during schema migration; rebuild older indexes for the new data (data version 5). Fixes #24.
+
+## [1.15.1] — 2026-10-23
+
+**Dependency fixes and two git-layer improvements.**
+
+### Fixed
+
+- `webpki-roots` 1.0.10 and `rustls-webpki` 0.103.16 close RUSTSEC-2026-0381 and RUSTSEC-2026-0382 (certificate paths through distrusted emSign intermediates). CI failed on `cargo deny`; API and the dependency tree are unchanged.
+
+### Changed
+
+- `git_changes_by_object`: `meta_type` is now derived for `metadata_modules` rows as well — from the first part of the qualified name (`Documents.Name` → `Document`, `Catalogs.Name.Form.Form` → `Catalog`); for form modules this is the owner type.
+- All five git tools accept `tz` — an offset for naive dates (`+03:00`, `UTC`). Without it the local zone of the executing machine is used, as before; `timezone` in the response shows the applied offset.
+
+## [1.15.0] — 2026-10-22
+
+**Git layer: history, changes and file content by revision straight from MCP.**
+
+### Added
+
+- Five tools: `git_log` (commit history, `total` before truncation), `git_changed_files` (statuses, renames, binaries, `empty_range`), `git_changes_by_object` (grouping by `metadata_modules` objects or by the `base/<Category>/<Name>/…`, `extensions/<Name>/…` and `External/<Name>/…` layout, `ungrouped` for the rest), `git_diff` (unified diff of one file) and `git_show_file` (historical blob with a line range). All of them keep deterministic order, require positive limits and truncate by Unicode characters with `truncated` and `hint`.
+- `[[paths]].git` and `[[paths]].git_path` settings: enabled only by `git = true`; a path without the flag is ignored with a warning. Settings are applied before the transport starts in both single and federated mode, hot-reloaded by the watcher without a restart (clearing the flag returns the disabled state), and git changes participate in `repo_changed`.
+- Dates (`YYYY-MM-DD`, `YYYY-MM-DD HH:MM`, `YYYY-MM-DDTHH:MM`) are expanded in the local zone of the executing machine: `to`/`rev` at 23:59:59, `from` at 00:00:00; `to` is resolved against `HEAD` first, then `from` against the resolved `to`. Responses keep the original input, `resolved_hash`/`hash`, `date`, `subject`, `resolved_as`, `timezone` and `resolved_at`.
+- Paths are index-root relative; for a subdirectory git runs with `--relative`, so changes outside the indexed subdirectory stay invisible. A bare repository uses `--git-dir` and repository-root paths. A shallow clone is refused with a `git fetch --unshallow` hint; the network and lazy object fetching are disabled.
+
+### Limitations
+
+- Database schema, migrations and the indexer are unchanged; no new dependencies were added (chrono, globset and tempfile were already wired). No reindexing is required.
+
+## [1.14.1] — 2026-10-20
+
+**Five findings against 1.14.0: the file path in `get_function`/`get_class` records, exclusion defaults, a new `[[paths]]` not reaching `serve`, the hint on `pattern=`, and the freshness of a read copy.**
+
+### Added
+
+- **A `path` field in every `FunctionRecord` and `ClassRecord`.** `get_function` and `get_class` now return the file path next to `line_start`/`line_end`: with several same-named bodies, line numbers alone address nothing, and the answer read as two functions in one module (in 1C that is a compile error). The body comes from the file named in the record; a separate `grep_code` is no longer needed.
+- **An `exclude_dirs` field in `get_stats`.** The effective walk exclusion set — the built-in list plus the repository's `.code-index/config.json`. Without `repo` the list sits at the top level of the answer, with `repo` it is inside the repository entry. The built-in composition no longer has to be established by probing directories. `exclude_dirs_note` next to it says the list is read from disk now: the daemon worker applies the configuration it read at its own start, so editing `config.json` needs a daemon restart.
+- **A `restart_required` field in the `daemon reload` answer.** When `[[paths]]` changed, the answer says outright that `serve` holds its alias list from its own start: `--path` mode needs a `serve` restart, federated mode needs `/reload`.
+- **An `aliases_note` field in `health`.** The same fact is named in the status summary: where the alias list came from and what to do after editing `daemon.toml`.
+- **An `mtime` field in `read_file`.** Together with `indexed_at` (no longer stripped from the answer) it lets the caller compare the read copy with the disk and avoid applying an edit to stale text.
+
+### Fixed
+
+- **`path` is accepted as a synonym of `path_glob`** in `get_function`, `get_class` and `find_symbol`: previously the key was dropped silently, the file filter did not apply, and the answer looked correct.
+- **Built-in walk exclusions now include `obj`, `out`, `publish`, `.vs`, `.worktrees`.** A repository with several git worktrees used to be indexed mostly as its own copies (83 % of files from `.worktrees` in the reporter's measurement), and default search went through other branches. `bin` is deliberately NOT part of the defaults: in Rust (`src/bin`), Python and Node (`bin/cli.js`) it is a directory with real code — a .NET repository, where `bin` is output only, is better off adding it to its own `.code-index/config.json`.
+- **`init` prints the effective exclusion list**, so the generated config shows what is skipped without editing it.
+- **`unknown_repo` explains the alias snapshot:** the message says the list was taken when `serve` started and editing `daemon.toml` alone does not change it.
+- **An empty `grep_code` answer names the cause.** If the search went through `pattern=` and the value contains regex metacharacters (`|`, `(`, `[`, `.`, `{`, `?`, `\`), the hint says `pattern` is a literal substring and only `regex=` searches for an alternative. The oversize caveat now carries the number of files skipped by size (zero means size is not the reason) instead of a generic phrase.
+
+### Compatibility
+
+- No reindex is required: the database schema and the storage format are untouched, the response fields are additive.
+- The new exclusions apply from the next walk: copies already indexed from `obj`/`out`/`publish`/`.vs`/`.worktrees` stay in the database until a full pass — such a repository needs `index --force`, otherwise old records still reach the output.
+
+## [1.14.0] — 2026-10-15
+
+**Metadata-property references: the report's main data composition schema is no longer reported as unused.**
+
+### Added
+
+- **New `metadata_property` edge kind in `data_links`.** An object property whose value is a reference to another metadata object now lands in the link graph: `<MainDataCompositionSchema>Report.X.Template.ОсновнаяСхемаКомпоновкиДанных</...>` in the Designer dump and `<mainDataCompositionSchema>` in the 1C:EDT dump produce the same edge `Report.X → Report.X.Template.ОсновнаяСхемаКомпоновкиДанных` with `from_path = MainDataCompositionSchema`. Code never fetches such a template — the platform opens it via the property — so regulated-report schemas used to fall into the dead-code recipe in the `bsl_sql` description. A value that is not shaped like a reference (empty property, scalar, extension-dump identifier) yields no edge; the edge is visible in `get_data_links`, `find_references`, `get_object_profile` and `bsl_sql`.
+
+### Compatibility
+
+- **Reindexing is required** (`index --force`): the data version number is raised to 4 and the extras phase-semantics version to 2, so the "data links" phase is rebuilt on the next full pass. The table schema is unchanged, but an index built by an earlier version has no `metadata_property` edges, and regulated-report templates still show up as unused objects.
+
+## [1.13.1] — 2026-10-15
+
+**Dependency update driven by the security gate: the TLS library carried four advisories.**
+
+### Changed
+
+- **`rustls` 0.23.45 → 0.23.46.** The `cargo deny` gate (`advisories`) in CI flagged four vulnerabilities in the TLS library pulled in through `reqwest` → `hyper-rustls` (the network path used by procedure enrichment): RUSTSEC-2026-0346 (the `Debug` impls of client session values expose TLS secrets), RUSTSEC-2026-0347 (buffered application data is sent to the outer server after ECH rejection), RUSTSEC-2026-0348 (Brotli certificate decompression can allocate up to 1 GiB before authentication), RUSTSEC-2026-0349 (an unauthenticated ServerHello can downgrade later connections to classical key exchange). The fixes require 0.23.46 or newer.
+- **`yoke-derive` 0.8.3 → 0.8.4.** The previous version was yanked — `cargo deny` warned about it separately.
+
+### Compatibility
+
+- Only the dependency lock file changes: the source code, the database schema and the storage format are untouched, so no reindex is required. Tool behaviour is identical to 1.13.0.
+
+## [1.13.0] — 2026-10-15
+
+**A silent filter and a silent re-read: the response now says a key was not applied, the re-read says a restart is required.**
+
+### Added
+
+- **`unknown_params` in the tool response.** A key the tool does not have was dropped while parsing the arguments, silently: a call with a foreign filter name (`glob` instead of `path_glob`, `start_line` instead of `line_start`) looked healthy while the filter was not applied. The response now carries `unknown_params` — what was not recognised — and `unknown_params_note` listing the keys the tool does accept. The call is not rejected: the server still answers with data. The check follows the core tool schema; 1C tools have hand-written schemas and for some of them the key name is deliberately insignificant, so no warning is emitted there — a false signal is worse than silence.
+- **`path_glob` and `ambiguous_name` for `get_callers`/`get_callees`.** For same-named methods (`Dispose`, `RunAsync`, `new`) the calls of different definitions arrive as one list, and the graph edge carries no class (receiver type). `path_glob` narrows the result by the path of the call's SOURCE file (SQL pushdown; for 1C the same filter also drops qualified calls and declarative bindings), while `ambiguous_name` reports how many definitions share the name — with `qualified_name`, path and line. When the filter is what emptied the result, the hint names the filter rather than only the function name.
+
+### Changed
+
+- **Key synonyms.** `glob` is accepted as `path_glob` in `grep_code`, `grep_text` and `grep_body`, `start_line`/`end_line` as `line_start`/`line_end` in `read_file`, and `depth` as `max_depth` in `get_call_tree`. The canonical key wins when both are present.
+- **Re-reading `daemon.toml` names the sections it does not apply.** `[mcp]`, `[tools]` and `[cap]` are read once, when `serve` is built; an edit to them now lands in `restart_required` and in the log (a WARN naming the sections). Previously the log said "re-read without changes" and an edit to `mass_mode_tools` looked applied. Values of the parsed config are compared, so editing a comment or spelling out a default value does not require a restart.
+- **The empty `grep_code` hint** no longer claims the key was named wrongly: it lists the accepted keys (`regex`, `pattern`, the `query` synonym).
+
+### Compatibility
+
+- No reindex required: the database schema and the storage format are unchanged — the changes live in the response layer.
+
+## [1.12.0] — 2026-10-14
+
+**Objects with no references: which references were counted, which forms are not indexed, and why "no references" is not a verdict.**
+
+### Added
+
+- **Template, picture, style and common-module channels: new usage kinds and an XML phase.** `metadata_code_usages` gains the kinds `template_call`, `common_template_call`, `template_call_via_manager`, `template_call_via_receiver`, `common_picture`, `style_item`, `common_module_via_literal`. Templates are collected from four sources: string metadata paths in query texts, the bare form `ПолучитьМакет("X")`, `ПолучитьОбщийМакет("X")` and the method form `Справочники.X.ПолучитьМакет("Y")`; common pictures (`БиблиотекаКартинок.X`/`CommonPicture.X`), style items (`ЦветаСтиля.X`/`ШрифтыСтиля.X`) and string access to a common module (`ОбщийМодуль("X")`) are indexed as well. References from the XML dump (forms, styles) are collected by a separate idempotent phase: 63 thousand rows on a typical configuration — 83% of the total growth of metadata object references.
+- **The "what is unused" recipe lives in the `bsl_sql` description.** No separate dead-code tool is added: the answer is by nature a list of candidates, not a fact, and its place is the description of an existing tool rather than a new line in the system prompt of every session. The recipe (objects with no incoming links, no role rights and no code references) and the list of uncovered forms moved into the `bsl_sql` description.
+- **Unrecognised template calls are counted instead of passing silently.** A template call with a computed name (`ПолучитьМакет(Expression)`, a concatenation, a second argument) is written as a marker row `template_call_non_literal` with the module owner in `object_ref`. The "what is unused" recipe uses it to move the templates of such an owner into a separate bucket — computed references: the name is composed at runtime (the regulated-report engine), and a static index cannot see it. On a typical configuration this changes the remainder from 12,694 candidates to 2,129, and report templates from 11,608 to 1,494; the query with this bucket runs in 1.4 s versus 0.4 s without it.
+
+### Compatibility
+
+- **A one-off re-index is required.** The new usage kinds and the XML phase read `metadata_code_usages`: on a base of the previous composition the new kinds stay absent until `bsl-indexer index <path> --force` is run. Raising `INDEX_DATA_VERSION` is the release-side step.
+
+### Changed
+
+- **The template and common-picture channel is unified on one model.** The usage kinds `template`, `common_template`, `picture` and the `owner_ref` parameter of `extract_code_usages` (the 1.10.0 channel, where the owner was resolved at indexing time) are gone: the canonical model is the one from this release — `template_call*`, `common_template_call`, `common_picture`, `style_item`, with the owner resolved at indexing time (via the module path), the XML phase, and counters for uncovered forms. For already-built bases this means: `bsl_sql` no longer shows the removed kinds, and `get_object_profile.usage_channels` counts template references for the owning object as `template_call*` (the method form `Справочники.X.ПолучитьМакет("Y")` is visible to the owner by its key; the bare form and receiver-expression calls are written as a resolved reference `<Owner>.Template.<Name>`). After a re-index, rows with the removed kinds disappear from `metadata_code_usages`.
+
+## [1.11.0] — 2026-10-13
+
+**Call context and code skeleton: tools that answer WHERE a call sits — in a loop, in an exception handler, at which depth — not just who calls whom.**
+
+### Added
+
+- **`query_call_sites` — calls with their place in the code.** It answers *where* a procedure is called from: inside a loop (`in_loop`), inside a `Попытка` / try block (`in_exception`), and at which nesting depth (`depth`). No tool distinguished this before: `get_callees` returned a flat list, so "what runs in a loop during posting" had to be answered by reading an 800–2000 line module — 10–15k tokens per procedure of a single document. Narrowing is mandatory: `callee`, `caller` or `path`; without it the tool returns an error explaining why, because a broad query would have to parse the whole configuration. At most 50 modules are parsed per call, and that number is reported honestly (`files_scanned`, `files_limit`, `candidates_truncated`).
+- **`get_node_structure` — the skeleton of a procedure.** Loops, try blocks and branches with line numbers and nesting depth, bounded by `max_depth`; when cut, an explicit `depth_truncated` marker plus a hint to raise the limit.
+- **`get_line_context` — what is on a line.** The enclosing procedure, every block containing the line, and the `in_loop` / `in_exception` / `depth` flags. Useful when the line is already known from another tool's answer or from an error message.
+- **Structural parsing in the core — `parse_structure`.** A single tree walk yields both the blocks and the call context; the callee name is produced by exactly the same rule that feeds the call graph (otherwise the context would not be found for qualified calls such as `Модуль.Метод`).
+- **Procedure-local variables in `get_node_structure`.** The response now carries `variables` — variables declared inside the procedure itself (name and declaration line) — and `module_variables` for module-level ones. The core does not collect local variables while indexing (only module-level ones reach the `variables` table), so "what is declared in this procedure" had to be answered by reading the module.
+
+### Changed
+
+- **The structural layer is not stored in the database — a decision, not a trade-off.** Measurements across six configurations (a typical trade-management one, two accounting ones, a payroll one, a warehouse one and one more accounting base) showed that parsing a module costs 1.4–2.4 ms, while a stored artifact would take 0.64–0.67 % of the source volume. The artifact was dropped: database growth is **zero**, no one-off rebuild per base is needed, and the data version stays 2. The price is stated plainly: the tools parse modules on demand (0.15–0.4 s per call) and require a narrowed query.
+
+### Compatibility
+
+- The database schema did not change and the data version was not raised: no rebuild is required, and rolling back to the previous version needs none either.
+- Module text is read from what the database already stores (`file_contents`) or from disk; on an older base there is no "empty" answer — the structure comes from the current content.
+
+## [1.10.0] — 2026-10-13
+
+**Names bound to addresses: platform entry points stopped being invisible, calls to platform global functions stopped posing as unresolved code, and template references stopped getting lost.**
+
+### Added
+
+- **Addresses for platform call-graph edges.** Edges of type `form_event` (form event), `subscription` (event subscription) and `extension_override` (extension override) used to be collected without a target address: `callee_proc_key` was empty for every one of them — on a typical trade configuration that is 73,065 + 368 + 42 edges, i.e. 100 %. The address is derived from data already present in the index: the form module comes from `metadata_modules` (an entry of the form `<owner>.Form.<form>`), the subscription handler comes from the subscription row itself (the common-module name is normalised: `CommonModule.X` → `CommonModules.X`), the override comes from `functions.override_type`. The "empty address beats a false one" rule holds: where more than one procedure in a file bears the name, no address is written. This works both on a full rebuild and on an incremental update. After the rebuild, 2,561 form-event edges (3.5 %), one subscription and one override remain without an address.
+- **A separate `platform` edge class.** Calls to platform global functions (`ПоказатьВопрос`, `Число`, `СтрЧислоВхождений`, `НРег`, `НачалоДня`, …) no longer look like unresolved code: in a configuration they have no address by nature. Classification uses a list of 196 names and applies only when the configuration defines no procedure with that name — a user procedure carrying a platform name does not lose its incoming calls. On a typical trade configuration this is 470,415 edges, and the share of unaddressed code edges dropped from 13.3 % to 2.4 %.
+- **Declarative bindings in `get_callers` — no longer forms only.** Besides form event handlers, the tool now answers for subscriptions (listing the source objects) and for extension overrides in both directions: "this procedure overrides a base one" and "this procedure is overridden by an extension". A separate kind covers handlers the platform calls by naming convention: document posting and unposting, fill, write events, command handler, manager form choice. The module kind is derived from the file path, because the same name means different things in an object module and in a common module. Before this change `get_callers` answered "0 edges" for a subscription handler, and for a posting handler it returned name matches from unrelated modules while saying nothing about the platform.
+- **A reference channel for templates and common pictures.** `ПолучитьМакет("X")` inside an object module now yields a reference to that object's template; the owner comes from the module path, and for a call with a receiver (`Справочники.X.ПолучитьМакет(...)`) from the receiver. `ПолучитьОбщийМакет("X")` and `БиблиотекаКартинок.X` are recorded as separate kinds. The argument is taken only as a literal immediately inside the parentheses: a call with a variable and a commented-out call produce no link — a false link is worse than a miss, because the template would look used. Before the change, code references to templates did not exist at all (0 of 14,491); now there are 2,596 to 1,985 templates, plus 6,884 references to 825 common pictures and 196 to 118 common templates.
+- **`usage_channels` section in `get_object_profile`.** Next to the data links in an object's passport: how many references came from code and through which channels, and how many platform entry points lead into the object's modules. It exists so that "no references" is not confused with "the channel was not collected".
+
+- **Form commands are entry points, just like events.** A command handler (`<Command name="Button"><Action>Procedure</Action>`) is called by the platform, not by code, and is now parsed together with events: the procedure gets an address in the form module, appears in `get_callers` bindings and stops looking unused. Such records are marked `binding: "command"` and read as "команда <Name>" (command) rather than "событие" (event). Forms with commands: 6,041 out of 7,911; the form-event layer grew from 73,065 edges to 118,053 (+44,988 — the commands). Commands are collected from the Configurator layout (`Form.xml`); the EDT layout does not collect commands yet.
+- **Common form handlers are found.** Bindings were looked up by a path containing a `Forms` segment, while a common form module lives under `CommonForms/` — so neither events nor commands of common forms were found at all. The path is now parsed for them too: the owner is the kind folder itself (`CommonForms.<Name>`, exactly as recorded in `metadata_forms`).
+- **`get_call_tree` walking up sees platform entry points.** The upward walk adds edges absent from the `calls` table: a form event, a form command, an event subscription, an extension override, a handler bound by naming convention. Previously the walk stopped at the handler procedure — there was nothing "above" it.
+
+### Changed
+
+- **Case-insensitive address resolution.** In 1C `Провести` and `провести` are the same name, while for the database they are different strings (SQLite's `lower()` does not fold Cyrillic). The "lowercase name → address" map is built in Rust, and an address is written only for a single candidate.
+- **Data version raised to 2.** The table schema did not change, but the composition of the graph did: a version 1 database still reads, yet answers from it will be the old ones. The tools report the mismatch themselves (`stale_index`) and name the rebuild command.
+
+### Compatibility
+
+- **A one-off full pass is required:** `bsl-indexer index <path> --force`. Without it the graph stays as before — with "no callers" where a binding exists.
+- The table schema did not change; rolling back to the previous version does not require a rebuild.
+
+### Verification
+
+- **Gates:** `cargo fmt --all`, `cargo clippy --all-targets --all-features -- -D warnings` — clean; `cargo test --workspace --all-targets` — 0 failures.
+- **Full rebuild of the test configuration** (a typical accounting configuration with extensions, 88,284 files): 226 s in total — core 103 s, extras 110 s (of which the call graph took 72 s), disk flush 13 s. Resulting graph: 1,629,697 edges.
+- **Layers after the rebuild:** `direct` 1,082,114 (25,986 without an address, i.e. 2.4 %), `platform` 470,415, `form_event` 73,065 (2,561 without an address, 3.5 %), `subscription` 368 (1 without an address), `extension_override` 42 (1 without an address).
+- **Live smoke.** A subscription handler: used to be "0 edges" — now it returns a `subscription` edge listing 40 source objects. A posting handler: name matches are now accompanied by "the platform calls this by convention: document posting" records with module paths. An object passport: `usage_channels` reports 1,042 code references by kind and 501 form events as entry points into the object's modules.
+- **Incremental reindex (a check over 100 files).** A trailing space was appended to every file (30 object modules containing template calls and 70 document modules); the daemon processed them in 11.4 s, extras in 7.0 s. The first run of this check found a defect: a repeated per-file index pass failed on the graph's UNIQUE key — the per-file cleanup removed an edge only as `direct`, while the `platform` mark from the previous pass remained, so the extras update ended with the warning "the extras layer was not rebuilt". Fixed: the cleanup now removes the file's edges entirely, and the classifier additionally guards against a stale mark; on the fixed version the run was repeated clean, and the regression is covered by a test performing two consecutive passes over the same file.
+
+- **Form commands, common forms and the call tree** (added after the first acceptance run, re-verified by a full and a partial rebuild). Full rebuild of the test configuration: 213 s, graph of 1,674,685 edges; the form-event layer has 118,053 edges, 3,956 of them without an address (3.4 %). `get_callers` for a form command handler returns the binding "Форма <owner>/<form>, команда <name>" (`binding: command`); for a common form command handler, "Форма CommonForms.<name>/<name>, команда <name>" (empty before the fix). `get_call_tree` with `direction=up` for a posting handler returns 45 edges, 5 of them "Платформа вызывает по соглашению: проведение документа" with module paths.
+- **Partial reindex on the final build.** The same 100 files were processed in 12.9 s (core 3.4 s, extras 9.4 s); metrics before and after matched exactly: 280,523 code usages (7,325 of them in these files, 107 template ones), 3,063 procedures in them, 474,373 address-less edges in non-direct layers, 470,415 `platform` edges, 25,986 address-less `direct` edges.
+- **Node check (federation).** The local gnu build was deployed to the federation node (image `bsl-indexer:1.10.0-local`), both containers healthy, version 1.10.0. A full reindex of a small configuration there (542 files) took 586 ms, graph of 2,266 edges; the rebuilt base shows the new composition (`platform` 1,307, `direct` 957, `subscription` 2). A partial reindex of 40 files updated the extras in place in 531 ms (847 ms in total), no warnings. The node's other bases keep the previous composition until a one-off `index --force`: the mismatch is visible in stats and in the health summary through the `data_version` field (`built` vs `current`), the `stale_index` note comes with error responses, and a data answer is returned as is — with the previous graph composition.
+
+## [1.9.0] — 2026-10-12
+
+**Posting mechanism map: `posting_map` shows where movements are formed and separates actual writes from register mentions.**
+
+### Added
+
+- **BSL tool `posting_map` (the 34th tool).** For a document (`Document.SalesInvoice`) it answers "how are this document's movements formed and where in the code does that happen", joining four layers of the index: `declared` — registers of the declarative movement set (recorder edges of `data_links`); `path` — files and procedures reachable from the posting handler over the call graph (`depth` 1..6); `writes` — actual movement writes; `mentions` — where the declared registers occur in code (`metadata_code_usages`).
+- **The `writes` layer is built from call names, not from mentions.** `Движения.<Register>.Добавить` / `.Записать` are stored in the `calls` table as whole call names, so the register name needs no guessing. Every row carries the procedure (by the `functions.line_start..line_end` range), the file, the line and `level`: `register` for an action on a specific register, `collection` for one on the whole movement collection (`Движения.Записать` is flagged `whole_set`; `Движения.Добавить` adds a set by name, the name living in the call argument and being statically unavailable). Reads and lookups (`.Найти`, `.Количество`, set properties) never enter the layer.
+- **The layers never mix: a mention is not a write.** `registers_without_code` lists declared registers absent from both writes and mentions — their movements are formed by a generic mechanism by metadata name.
+
+### Changed
+
+- **The module-type filter now applies to the mentions layer only.** Previously the manager module was excluded from the map entirely — along with balance-query noise, real movement writes were lost. Measured on a live configuration, 72% of movement writes live in common modules of accounting subsystems (803 calls versus 184 in object modules and 131 in manager modules), yet for documents such as opening-balance entry and register adjustments the posting code sits exactly in the manager module. `include_manager_module` now controls the `mentions` layer only, while `writes` is always visible in the manager module.
+- **The tool works without a posting handler.** When `ОбработкаПроведения` is found neither in the object module nor in the manager module, the response carries `heuristic=true` and `scope="heuristic"`: the graph constraint is dropped (forms and overridable modules are excluded from the selection) while the writes layer keeps working — writes are visible without the graph. A similarly named procedure is never substituted as the entry point (on a scheduled operation that substitution produced a map of two files and zero writes while 97 registers were declared, yet the answer looked precise); it stays a hint in `warnings`.
+
+### Compatibility
+
+- The database schema is unchanged and no reindex is required: the tool reads the already-built `data_links`, `proc_call_graph`, `metadata_code_usages`, `calls`, `functions`, `files`, `metadata_modules`.
+- Existing tools are untouched: `get_register_writers` still returns only the declarative movement set, and `find_references` returns code usages without procedure names and without separating reads from writes.
+
+### Verification
+
+- **Gates:** `cargo fmt --all`, `cargo clippy --all-targets --all-features -- -D warnings` — clean; `cargo test --workspace --all-targets` — 0 failures. Eight new tests: call-name parsing (register/collection, reads and set properties filtered out), attribution of a write to its procedure and register, ignoring foreign registers, keeping the manager module in `writes` while dropping it from `mentions`, collection-level calls, forms being outside the call-graph scope, the composition of `registers_without_code`, and falling back to heuristic mode when no posting handler exists.
+- **Live smoke on a local database (88,284 files, the same index the production `serve` uses).** A goods-receipt document (56 declared registers): an entry point in the object module, 87 files and 626 procedures reachable, 200 write rows (all in common modules of accounting subsystems) in 1.8 s. An opening-balance document (54 registers): two writes from the manager module are visible in `writes`, and not a single row from it in `mentions`. A document whose manager module both writes movements and mentions registers: with `include_manager_module=true` mentions go 50 → 72, 18 of them from the manager module, while the writes layer is unchanged (52 either way).
+- **A defect found by the smoke and fixed before release.** A scheduled operation (97 declared registers) used to take a similarly named manager-module procedure as its entry point and return a map of two files and zero writes under `scope = call_graph` — an answer that looked precise while being wrong. That procedure is now a hint in `warnings` only, and the tool goes `heuristic = true`: 200 write rows, 7 of them in the manager module.
+- **Edge case:** a non-document object (`Catalog.Организации`) — `declared = 0`, empty layers, two clear warnings, no error.
+
+## [1.8.6] — 2026-10-08
+
+**`serve` over HTTP admits clients by network address: `/mcp` no longer rejects a foreign `Host`.**
+
+### Fixed
+
+- **A `serve` node listening on a network address rejected every external MCP client.** The `/mcp` route is protected against DNS rebinding: rmcp admits only the `Host` values listed in its configuration, and that list defaults to loopback only (`localhost`, `127.0.0.1`, `::1`). `serve_http` passed the default configuration and there was no way to extend the list: a client connecting by the server's address (`--host 0.0.0.0` or `[me].ip` in `serve.toml`) got `403 Forbidden: Host header is not allowed`, with `rejected request with disallowed Host header (possible DNS rebinding attempt)` in the log. The federation layout hid this: inter-node traffic goes over `/federate/*`, which does not pass through rmcp, and MCP clients connected to `127.0.0.1`. Now the defaults are extended with the bind address (`--host` or `[me].ip`, except `0.0.0.0` and `::`), the `[me].allowed_hosts` list from `serve.toml`, and the `CODE_INDEX_ALLOWED_HOSTS` environment variable (the same values, comma-separated; it also works in single-repository mode, where `serve.toml` is not read). The check is never disabled: a value neither listed nor among the defaults still gets `403`.
+
+### Compatibility
+
+- A `serve.toml` without `[me].allowed_hosts` parses as before; where clients connect over loopback, behaviour is unchanged.
+- The list is assembled at service startup: editing `[me].allowed_hosts` or the environment variable is applied by restarting `serve` — as with `[me].ip` and `[pool]`.
+
+### Verification
+
+- **A locally built release `bsl-indexer` 1.8.6 against the same index and database as the live serve; for contrast, the same node and the same registry on the 1.8.5 release asset.** Before the fix: a `Host` header carrying the node's address — `403 Forbidden: Host header is not allowed`, with `rejected request with disallowed Host header` in the log; a name added to the list was rejected the same way. After the fix: the node's address — 200 and a correct `initialize`, a name from `[me].allowed_hosts` — 200, an unlisted name — 403 with the same log line, `127.0.0.1` — 200. The bind address is added automatically: a node listening on a network address with a registry **without** `[me].allowed_hosts` accepts that address in the header (with and without the port) — 200, while an unlisted name gets 403; the list in the log starts with the loopback defaults and contains the node's address. The environment variable was verified in single-repository mode (`--path`, no `serve.toml`): a name from `CODE_INDEX_ALLOWED_HOSTS` — 200, an unlisted one — 403, without the variable — 403. Network-address probes went directly, bypassing the test stand's proxy.
+- **Service routes are unaffected:** `/federate/get_stats` and `/cache-stats` answered 200 with a foreign `Host` before the fix too — they do not pass through rmcp's check; behaviour is preserved.
+- **Tests:** `cargo fmt --all` and `cargo clippy --all-targets --all-features -- -D warnings` — clean; `cargo test --workspace --all-targets` — 0 failed. 5 new: the composition of the `Host` list (wildcard addresses, the bind address, config without duplicates, environment string parsing) and parsing of `[me].allowed_hosts` in `serve.toml` along with backward compatibility.
+- **Federation node (Linux, containers):** before the update a request to `/mcp` by the node's network address returned 403, after it — 200 with a correct handshake; an unlisted name still gets 403, and federation over `/federate/*` works. A real MCP client (the official SDK) completes a full session over the network: handshake, tool list, and two calls returning real data from the node. A client from an address outside the allowed list gets `{"error":"forbidden","peer":"..."}` — the second, independent protection layer.
+
+## [1.8.5] — 2026-09-27
+
+**The release's Linux archives run on glibc 2.17 and newer — including Ubuntu 22.04.**
+
+### Fixed
+
+- **The Linux archives (`code-index`, `bsl-indexer`, `code-index-guard`, `code-index-copy`) did not start on systems older than GitHub's build image.** They were built on `ubuntu-latest` and required its glibc 2.39; on Ubuntu 22.04 (glibc 2.35) they failed with `GLIBC_2.39 not found`. The Linux archives are now built with `cargo-zigbuild` for the `x86_64-unknown-linux-gnu.2.17` target — the lowest bound Rust supports — and run on any system with glibc 2.17 or newer. After the build the release checks which glibc version every archive requires and fails if it is newer than 2.17.
+
+### Compatibility
+
+- The programs' code is unchanged, the database and response formats are the same. Windows and macOS archives are built as before.
+
+### Verification
+
+- The same build (zig 0.16.0, cargo-zigbuild, `.2.17` target) before publishing: all four programs require no newer than `GLIBC_2.17` and run on Ubuntu 22.04 (glibc 2.35); the 1.8.4 release Linux archive did not start on that system.
+
+## [1.8.4] — 2026-09-27
+
+**`code-index-copy`: a file edited at the source is always re-indexed in the copy.**
+
+### Fixed
+
+- **In `--worktree` mode a file edited in the source working tree with the same size could stay in the copy's index with the source's content.** The copy gets the committed version while the database holds the source's edited content; such a file's time is not aligned, but the daemon compares times to the second. If the source edit and the copy creation fell within the same second, the copy file's time matched the one recorded in the database and the copy's daemon did not re-read it. Now the rows of such files are removed from the copy's database (with overwriting), and the daemon indexes them as new, whatever the time. Their number is a new report field `db_paths_stale`; `db_paths_removed` still counts files absent from the copy.
+
+### Compatibility
+
+- The database and response formats are unchanged. The `code-index-copy` report gains the `db_paths_stale` field.
+
+### Verification
+
+- `cargo fmt --all`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --workspace --all-features` — 1027 tests, 0 failed. The `modified_same_size_is_not_aligned` test now sets the copy file's time to the source's (the worst case) and requires the indexer to re-read it; on 1.8.3 code it fails. In the 1.8.3 release CI this test failed on Linux and Windows: the test steps fit into one second.
+
+## [1.8.3] — 2026-09-27
+
+**New program `code-index-copy`: a copy of a project together with its ready index. The copy's index is not rebuilt — on start the copy's daemon only reconciles files against the database.**
+
+### Added
+
+- **`code-index-copy <source> <dest>`** — a separate workspace program (`crates/code-index-copy`), no Python and no external dependencies except `git`. It copies the root of a git working tree and carries the index database over:
+  - **two copy modes**: by default — copying the files under git control, preserving modification times (working state, including uncommitted edits); `--worktree --branch <branch> [--commit <commit>]` — a `git worktree` on a new branch, project hooks are not run, line endings follow the source, and modification times are aligned with the source for files of the same size not edited relative to the commit;
+  - **database transfer** of `.code-index/index.db` via the SQLite backup API: a running daemon holds the database, so a plain file copy could be inconsistent;
+  - **cleanup of the copy's database** from files absent in the copy (source files outside git) — through the core, with freed cells overwritten (`secure_delete`), then the full-text tables are optimized;
+  - **copy index configs** (`--index-home --port --alias [--language]`): `daemon.toml` with a `[[cache_targets]]` line pointing at the copy's server and `serve.toml`. Without that line the daemon does not notify the server about reindexing, and the server keeps returning a cached old answer for up to an hour;
+  - **report** — one JSON line on stdout: mode, file counters (copied, skipped, aligned, not aligned with the reason), whether the database was transferred, how many paths were removed, the time of every step. Exit codes: 0 — done; 2 — arguments; 3 — the source is not the root of a git working tree; 4 — destination occupied; 5 — file or config copy failure; 6 — database preparation failure. On failure — `error.stage` and verbatim `error.message`, everything created by this run is rolled back (the branch — only via `git branch -d`). No database at the source is not a failure: code 0, the copy's index will be built from scratch.
+- `Storage::set_secure_delete` and `Storage::optimize_fts_tables` in the core — for cleaning the copy's database; the daemon and the server do not call them.
+
+### Compatibility
+
+- The database and response formats are unchanged, no reindex is needed. `bsl-indexer` and `code-index` behave as in 1.8.2.
+- `code-index-copy` does not start the copy's daemon and server itself — that is up to the caller.
+
+### Verification
+
+- `cargo fmt --all`, `cargo clippy --all-targets --all-features -- -D warnings` (also for the `x86_64-unknown-linux-gnu` target), `cargo test --workspace --all-features` — 1027 tests, 0 failed; program tests: both copy modes, a file outside git does not reach the copy's database, an edited file is not aligned, a source without a database, configs, refusal on an occupied destination.
+- Live check on Windows: after the copy the copy's daemon re-parsed no file, the copy's database holds no paths outside git, an edit in the copy is visible through the server after 0.1–0.2 s.
+
+| Project | Mode | Copy with database | Copy index ready |
+|---|---|---|---|
+| project of ~600 files | copy | 1.6 s | 1.8 s |
+| project of ~600 files | worktree | 1.8 s | 1.6 s |
+| 1C dump of ~60k files, database ~3.7 GB | copy | 61 s | 4 s |
+| 1C dump of ~60k files, database ~3.7 GB | worktree | 93 s | 4 s |
+
+  For comparison: building the index of the same 1C dump copy from scratch takes 113 s. The time of a dump copy is almost entirely writing files to disk.
+- Linux node (build before publishing), the same 1C dump: copy — 44 s, worktree — 71 s; every file of the copy's database matches the disk in time and size — nothing for the copy's daemon to re-read, no paths outside git in the database. LFS files absent from the source working tree are skipped and counted in the report.
+
+## [1.8.2] — 2026-09-27
+
+**`find_path_bsl` reports in `from_key` the procedure the found path starts from.**
+
+### Fixed
+
+- **`from_key` in the `find_path_bsl` response pointed at an intermediate procedure.** On a path of two or more edges it held the caller of the last edge rather than the first — both for a full `<path>::<name>` key and for a bare name, when the server tries several start keys. The path (`path`) itself was correct, only the `from_key` field was wrong; it is now the caller of the first edge.
+- **The benchmark harness `tests/perf_compare.py` could take down the working index.** Before the daemon benchmark it killed every `bsl-indexer` process by image name, including the working daemon and server, and deleted `.code-index` in the given folder even when a running daemon held it. It now stops only its own processes by PID, and before deleting `.code-index` it checks that no other process holds the database, refusing otherwise with advice to benchmark a copy.
+
+### Compatibility
+
+- The response format is unchanged, no reindex is needed.
+
+### Verification
+
+- `cargo fmt --all`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --workspace --all-features` — 1017 tests, 0 failed. New test: a bare name with several start keys, `from_key` is the start of the found path; on 1.8.1 code it and the extended two-hop test fail.
+- Stock trade configuration: a two-edge path from a posting handler — `from_key` matches the start of the path for both a full key and a bare name; a call without a path answers `found: false` as before.
+- Benchmark harness: a database opened by another process is not deleted (refused with a message); a free one is detected as free.
+- Linux federation node (local build before publishing): the same path through federation — `from_key` is correct; a call without a path on a second 1C database — normal response.
+
+## [1.8.1] — 2026-09-27
+
+**The first module edit after the daemon starts updates the call graph in 0.24 s instead of 5.5 s (cold database of a stock trade configuration, 57k files); on a working installation — 0.39 s instead of 15.5. The graph after a batch matches 1.8.0 row for row.**
+
+### Fixed
+
+- **Call-graph layers were rebuilt by scanning every edge on each `.bsl` edit.** In 1.8.0 the full index on the call kind was replaced by a partial one (`WHERE call_type <> 'direct'`), and SQLite uses a partial index only when the query condition explicitly implies it. Deleting the extension-override, subscription and form-event layers scanned all 614k edges, and inserting overrides scanned all 261k functions. The partial-index condition is now part of the query, and overrides get a partial index `idx_functions_override`: 5.28 → 0.023 s on a cold database, 0.50 → 0.006 s on a warm one.
+- **Batch call resolution built temporary maps over every exported procedure in the database.** It now looks up the name and owner indexes directly: 0.93 → 0.001 s cold, 0.22 → 0.001 s warm. The resolved targets match the full resolution.
+
+### Compatibility
+
+- Data and response formats are unchanged, no reindex is needed; the `idx_functions_override` index is created in place on first start.
+
+### Verification
+
+- `cargo fmt --all`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --workspace --all-features` — 1016 tests, 0 failed. New tests: layer deletion uses the partial index, override insertion uses the new index, batch resolution matches the full one.
+- Copy of a stock trade configuration (57k files), cold database: first edit — graph 5.5 → 0.24 s; batch of 100 modules — graph 3.2 → 2.3 s; graph after the batch — 614,328 edges, row for row identical to 1.8.0.
+- Working installation: first edit after start — graph 15.5 → 0.39 s, subsequent edits — 0.8 s → 40 to 54 ms.
+- Linux federation node (local build before publishing): startup reconciliation of six 1C databases without errors; statistics, search, callers, object profile and call-graph path through federation — green.
+
+## [1.8.0] — 2026-09-27
+
+**Faster indexing, same data. On a stock trade configuration (57k files) fresh CLI indexing takes 98.6 s instead of 132.7 (-26 %), a repeat pass with no changes 37.9 s instead of 142.1 (-73 %), a fresh daemon start 113 s instead of 142, and a batch of 100 changed files is visible to search after 128 s instead of 168.5. Databases built by 1.7.0 and 1.8.0 match across all tables. The speed-up and integrity fixes are a contribution by @OniVe (PR #12).**
+
+### Changed
+
+- **Indexing core — a pipeline instead of sequential phases.** The XML add-on is walked in a single pass; parsing and content compression run in parallel on all cores, SQLite writes go through a serial writer; symbols (functions, classes, calls, variables) are buffered and written with multi-row `INSERT`s; platform ballast and object method edges of the graph are pruned in a single `DELETE`. Result: fresh indexing 462.8 → 376.7 s, add-on 256.2 → 174.3 s.
+- **Deferred full-text build in the daemon.** Right after the core the folder is declared `Ready`: non-search tools work while the FTS is being built; `search_*` answer `{"status":"indexing","layer":"fts"}` until it finishes. Tools are ready in 92 s instead of 467, search — in 179 s instead of 467. The CLI finishes the FTS build if the database is left with the flag after an interruption. Early readiness applies when the database is built or checked directly on disk; a new database in the `auto` mode is usually built in memory by the daemon, and the folder opens all at once at the end of the pass.
+- **A full pass over a large batch at runtime does not defer the full-text index.** The folder is closed until the end of the pass anyway, and a synchronous build is cheaper: indexes and full-text on 57k files take 17.9 s instead of 27.5. A "full-text not built" flag left by an interrupted startup build is completed by the pass — `search_*` no longer stay closed until the daemon restarts.
+- **The repeat pass no longer rebuilds the add-on needlessly.** A complete layer is skipped when nothing changed, and changed files are updated per-file; repeat pass 454.2 → 29.9 s.
+- **Add-on phases resume by input fingerprint:** an interruption in the middle of the layer continues from the last completed phase; the fingerprint covers `.bsl`/`.xml`, template contents (`Ext/Template.*`) and `Ext/Predefined.xml`; extensions are matched case-insensitively.
+
+### Fixed
+
+- **File symbols are no longer lost on an indexing interruption.** The symbol buffer is flushed before every intermediate commit, and each file write runs under a `SAVEPOINT`: previously a crash after a commit left the file marked as indexed without its symbols, and resume skipped it by mtime+hash.
+- **An error in the deferred FTS build rolls back the transaction**, search stays closed until a successful build; in in-memory mode this no longer breaks flushing the database to disk.
+- **Extension tools stay closed while the add-on layer is being built** — on a fresh database from the very start of the core pass, and on the federated entry point; if the completion flag cannot be read, the gate closes rather than opens.
+- **Add-on resume no longer skips phases:** the watermark never decreases and never jumps over a failed phase; for 1C:EDT the layer is always rebuilt in full, because a `.bsl`/`.xml` fingerprint does not see `.mdo`/form edits.
+
+### Compatibility
+
+- The data and response formats are unchanged, no reindexing is required; the schema and indexes are updated in place. The first daemon pass after the upgrade may finish the full-text and add-on build in the background.
+- The new answers `{"status":"indexing","layer":"fts"}` (search, while the full-text index is being built) and `{"status":"indexing","layer":"extras"}` (extension tools, while the extras layer is being computed) mean "retry the call later".
+
+### Verification
+
+- `cargo fmt --all`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --workspace --all-features` — 1013 tests, 0 failed.
+- Data check: a stock trade configuration database (57k files) built by 1.7.0 and 1.8.0 matched across all 25 tables (row counts and contents), across functions, classes and 1.96 million calls tied to file paths, and across full-text search samples.
+- Live measurement on the same configuration (a copy, isolated daemon):
+
+| Case                                          |              1.7.0 |              1.8.0 |
+|-----------------------------------------------|-------------------:|-------------------:|
+| Fresh CLI indexing                            |            132.7 s |             98.6 s |
+| Repeat CLI pass with no changes               |            142.1 s |             37.9 s |
+| Fresh daemon start, until tools answer        |            142.0 s |            113.1 s |
+| Daemon restart on a ready database            |              3.0 s |              3.5 s |
+| Module edit → new text in `read_file`         |     0.11 to 0.15 s |     0.10 to 0.14 s |
+| Batch of 100 files → `search_function`        |            168.5 s |            128.0 s |
+
+- Linux federation node (local build before publishing): the startup check of six 1C databases took 25 s; statistics, search, call graph, object structure and profile through federation — green.
+- The author's `tests/perf_compare.py` harness (v1.5.1 vs this branch, medians of 2 runs, 100,780-file export): fresh indexing 462.8 → 376.7 s, core 206.7 → 202.4 s, add-on 256.2 → 174.3 s, repeat 454.2 → 29.9 s; daemon: non-search tools 467.0 → 92.0 s, `search_function` 467.0 → 178.7 s.
+- The diff went through two audit rounds (core and bsl add-on), all findings are closed; tests added: `SAVEPOINT`/buffer, resume phase chain, EDT without a watermark, fingerprint sensitivity to `Template.dcs`, case-insensitive extensions.
+
+## [1.7.0] — 2026-09-26
+
+**A file edit shows up in the index within a fraction of a second: a single edit takes about 0.1 s instead of 0.55 s, and the 5–6 s stalls while someone reads the database are gone. In 1C folders the edited module text is available in ~0.1 s, the call graph once the extras layer is done. While a change batch is being applied, serve waits for it instead of answering "Applying a batch of changes".**
+
+### Fixed
+
+- **"Ready" no longer waits for the WAL checkpoint.** After every batch the daemon checkpointed the journal and only then marked the folder ready. With an open read transaction on the database the checkpoint waited up to the connection busy timeout — 5 s, the rusqlite default — and gave up silently, so every edit became visible after 5.9 s and serve kept answering "Applying a batch of changes". Status and cache invalidation now happen right after the commit, and the checkpoint runs afterwards without waiting for readers. If a journal of 4096 pages or more cannot be moved into the database, the daemon logs a warning (at most once per 10 minutes per folder).
+- **serve's connection pool no longer returns a connection with an open read.** rusqlite puts a statement back into its cache without resetting it, so an open read could stay inside a pooled connection and block checkpoints for days (on a work machine a journal grew to 81 MB next to a 19 MB database). On return the connection is now cleaned (statement cache flushed, transaction rolled back) or closed if that fails. Checkouts are tracked with a "tool|repo" label; a connection held longer than 60 s is logged by serve with the tool name.
+
+- **An empty graph answer is no longer served from the cache after an edit.** Answers without dependent files (empty result, graph walk) were not evicted by per-file invalidation and lived their 15 s: `get_callers` asked before a call existed kept answering "no callers" for 15 s after the edit, with no refusal. Such answers of the repository are now dropped at the start and at the end of a batch.
+
+### Added
+
+- **Two-stage readiness.** Right after a batch core is committed the folder gets the `reindexing_extras` status: text tools (`read_file`, `get_function`, `get_class`, `grep_*`, `find_symbol`, `get_file_summary`, `list_files`, `stat_file`, `search_function`, `search_class`, `search_text`, `get_imports`) answer immediately, while the call graph and all 1C tools wait for the extras layer (`batch_wait_ms` limit) and return the graph with the edit reflected; if it is not ready in time they refuse instead of silently returning a stale graph. Extension tools previously did not check folder status at all — now they wait for full readiness. Folders without an extras layer are unaffected.
+- **Single-edit window — `quick_window_ms`** (`[[paths]]` in `daemon.toml` or the project's `.code-index/config.json`, default 50 ms). If no event for another file arrives within the window after the first event, the one-file batch is processed right away without waiting for `debounce_ms`. Repeated events for the same file do not switch modes; an event for another file falls back to the regular `debounce_ms` collection capped by `batch_ms`, so bulk changes are handled as before. `0` restores the old behaviour.
+- **Waiting for a change batch — `[mcp].batch_wait_ms`** (default 5000 ms). While the daemon applies a batch to a folder, serve waits for it and answers with fresh data instead of "Applying a batch of changes"; the model does not spend a turn on a retry. Initial indexing is not waited for. `0` disables waiting.
+- **Tool call time limit — `[mcp].tool_timeout_sec`** (default 120 s). A call that does not finish in time is aborted: the client gets an error suggesting a narrower query, and the connection goes back to the pool. The limit aborts calls that are waiting (pool connection, network, federation node); database work running without pauses is not interrupted by the timer. `0` disables the limit.
+
+### Compatibility
+
+- No reindexing required, response format unchanged. The new settings are optional; defaults suit regular use.
+- New `quick_window_ms` values for an already watched folder and `[mcp]` settings take effect after restarting the daemon and serve.
+
+### Verification
+
+- `cargo fmt --all`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --workspace --all-features` — 993 tests, 0 failed.
+- Live "write a file → new text through serve" measurement on the local installation:
+
+| Case                                                     |                    1.6.0 |                  1.7.0 |
+|----------------------------------------------------------|-------------------------:|-----------------------:|
+| Single edit, regular folder                              |              0.53–0.56 s |            0.07–0.11 s |
+| Same with an open read held on the database              |              5.91–5.95 s |            0.07–0.10 s |
+| Two files in a row (batch mode)                          |             about 0.55 s |            0.53–0.56 s |
+
+A 1C module edit on a stock trade configuration (57k files): `read_file` sees it in 0.06–0.12 s, `get_function` right after, `get_callers` returns the updated graph 1.8–1.9 s later (extras layer), with no "Applying a batch of changes" answer. In 1.6.0 not even the module text was served until the extras layer finished.
+
+- Linux federation node (local build before publishing): calls through the local serve to four 1C databases — stats, code search, object structure — pass.
+
+## [1.6.0] — 2026-09-25
+
+**This release ships `code-index-guard` — a `PreToolUse` hook for Claude Code and Codex CLI that steers the model to read code through the index. It denies only where the index actually serves the same file and points to the right tool. Prebuilt binaries for Windows, Linux and macOS are in the release archives.**
+
+### Added
+
+- **`code-index-guard` in the workspace (`crates/code-index-guard`).** A `PreToolUse` hook for Claude Code and Codex CLI: denies native reads, searches and directory walks only for files the index serves, and points to the code-index tool; a new, not yet reindexed, excluded or oversized file passes through. The `--list-roots` mode injects the list of indexed folders into the session context (`SessionStart`); the `--mcp-prefix` flag sets tool names for Codex. The hook used to be built separately and was not part of releases.
+- **Hook event database via the `events_db` key** in `code-index-guard.toml`: one row per decision in the `hook_events` table. Without the key no events are written; there is no default path.
+- **Path case follows the build target** (`PATHS_CASE_INSENSITIVE`): on Windows and macOS paths are compared case-insensitively, as before; on Linux — exactly. Command names and flags (`cat`, `Get-Content`, `-Path`) are case-insensitive everywhere. Checked on a Linux VM: the previous logic gave 4 false denials out of 20 probes on files and folders differing only in case (`README.md` / `readme.md`, `repo` / `Repo`), the new one — 20 of 20; on Windows 74 of 74 probes, as before.
+- **Prebuilt guard archives in releases:** `code-index-guard-windows-x64.zip`, `code-index-guard-linux-x64.tar.gz`, `code-index-guard-macos-arm64.tar.gz` next to the `code-index` and `bsl-indexer` archives.
+
+### Compatibility
+
+- `code-index` and `bsl-indexer` are unchanged in this release: no reindexing needed, the response format is the same, federation nodes need not be updated.
+
+### Verification
+
+- `cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --workspace --all-features` — clean.
+- Guard on Windows: 74 of 74 probes on a working config, decisions are written to the event database. On Linux (static musl build, VM): unit tests 19 of 19, probes 20 of 20, 6 of them on name case.
+
+## [1.5.1] — 2026-09-23
+
+**`get_dcs_schema` no longer crashes the server. A nested data set of a union may have the same name as the union itself — on such a schema building the data set tree recursed forever, and the serving process died of a stack overflow (Windows: `0xC00000FD`). Every connected client lost its connection.**
+
+> Context. The fix was contributed by an external participant (PR #11). Such schemas exist in standard configurations: 4 in "Управление нашей фирмой", 11 in "Бухгалтерия 3.0"; 5 in the test accounting base.
+
+### Fixed
+
+- **The schema data set tree is built by row position, not by parent name.** Each data set enters the tree exactly once, nested data sets are looked up only after their parent in file order, and one level's data sets are collected before descending — a nested set with the same name does not take over its siblings. For schemas without same-name sets the response is unchanged.
+
+### Compatibility
+
+- Only the serving layer changes: no reindexing needed, the response format is the same.
+
+### Verification
+
+- `cargo test --workspace --all-features`: 945 passed, 0 failed, including two new tests — a same-name nested set and a union nested in a union. `cargo fmt --all` and `cargo clippy --all-targets --all-features -- -D warnings`: clean.
+- The previous algorithm reproduces the crash on the same rows: `STATUS_STACK_OVERFLOW`.
+- Live check on the installed server: all five schemas of the test base, including a union with three nesting levels, return the correct tree; a regular schema and a non-existent name answer as before.
+- Through the federation node (Linux) after reindexing the same base (92K files, 5 min): the same five schemas return the correct tree, the server never restarted. A schema of another base with two unions, each holding a nested set with the same name — every set sits under its own union.
+
+## [1.5.0] — 2026-09-22
+
+**The `repo` parameter now has a default. With several repositories, a call without `repo` used to fail with a deserialization error and the client spent a turn retrying. The server now fills in the alias from the new `[mcp].default_repo` setting in `daemon.toml`, or the only repository when there is just one. When there is nothing to fill in, the rejection is the same for every tool and lists the available aliases.**
+
+> Context. Issue #10: 32 "missing field `repo`" rejections in two projects over one week, almost all on the first call of a session. The 1C tools answered with a different text (`tool requires 'repo' parameter`), so one error looked two different ways.
+
+### Added
+
+- **`[mcp].default_repo` setting** in `daemon.toml`: the alias filled into a call without `repo`. If the alias is not in the table, a warning is logged and the call is resolved by the general rules. The repository table is reloaded on the fly, so the default is computed per call.
+- **A single repository is filled in automatically**, no setting needed.
+- **In `tools/list`, the `repo` parameter description lists the available aliases** (up to 20, then "and N more, full list — get_stats"). With a default configured, the description names it and `repo` is removed from the required list.
+
+### Changed
+
+- **One rejection for a missing `repo`** — for regular tools and 1C tools alike: it lists the available aliases and hints at `default_repo`. An empty string and `null` count as missing.
+- With several repositories and no default, the server does not pick the first one: an answer from the wrong base is worse than a rejection.
+- Tools where `repo` is optional (`get_stats`) are unaffected: without `repo` they still answer for all repositories.
+- Also fixed seven findings of the new clippy (1.98) in XML parsing and the call graph — no behaviour change.
+
+### Compatibility
+
+- Calls with an explicit `repo` work as before. Tool parameter structures are unchanged: the value is filled in before arguments are parsed.
+
+### Verification
+
+- `cargo test --workspace --all-features`: 943 passed, 0 failed. `cargo fmt --all` and `cargo clippy --all-targets --all-features -- -D warnings`: clean.
+- Live check on the installed server (dozens of repositories, no default): calls without `repo` to a regular tool and to a 1C tool get the same rejection with the alias list; `get_stats` without `repo` answers as before.
+- A separate server with two repositories and `default_repo`: calls without `repo` and with an empty `repo` return data from the default repository; `repo` is not marked required in `tools/list`.
+
+## [1.4.2] — 2026-09-20
+
+**A rejection of an unknown method is no longer a riddle. Previously a client got a "method not found" code whose message was the method name itself — there was no way to tell from it whether the server keeps working and what to do next. The response now names the unsupported method, lists the protocol methods the server does answer, and states that the connection stays open.**
+
+> Context. Some clients send their own requests that the protocol does not define — sometimes right after the connection is established, before the ready notification. The server rejects them and carries on, but the old rejection looked like a breakage: one word with the method name and nothing else. Whoever reported such a case spent hours tracking down the cause.
+
+### Changed
+
+- **The rejection text for an unsupported method.** The response code is the same, "method not found" (-32601). The message now carries the method name, the list of protocol methods the server answers (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`), and a note that the connection keeps working. The same list arrives in the `data` field — it can be parsed without reading the text.
+- **A warning with the method name goes to the server log** — it shows which request arrived and from which client to expect a repeat.
+
+### Compatibility
+
+- Protocol behaviour is unchanged: same response code, the connection stays alive as before.
+- The connection drop on an outside request sent before the ready notification was a separate defect of the protocol library, fixed in 1.2.4 along with its upgrade. It is not affected here.
+
+### Verification
+
+- `cargo test --workspace --all-features`: 928 passed, 0 failed. `cargo fmt --all` and `cargo clippy --all-targets --all-features -- -D warnings`: clean.
+- Live check against the installed server: a four-message exchange — connect, outside request, ready notification, tool list request. The outside request gets the new rejection text, the connection is not dropped, and the tool list arrives right after.
+- Releases 1.2.2 and 1.2.3 drop the connection on the same exchange, 1.2.4 and later do not. Checked against the published builds of those releases, not against sources.
+
+## [1.4.1] — 2026-09-20
+
+**The index now says for itself that it was built by an older builder. A database carries a data version number: it is compared with the number baked into the binary, and on a mismatch `get_stats`, `health` and BSL tool responses carry an explanation and a ready-to-run rebuild command. Previously there was no way to tell "this object is not in the configuration" from "its data was never collected" — the tool answered the same in both cases.**
+
+> Context. The database schema migrates itself when a new binary first opens it, but data for new tables does not appear on its own: the fast path by file time and size treats files as unchanged. After 1.4.0 this looked like composition schema parsing working fine yet answering "not found" for every report. The data version number makes that state visible without changing the fact that a rebuild stays voluntary and manual.
+
+### Added
+
+- **Index data version number.** An integer in the binary, mirrored in a service table of the database. Raised by hand and only when a change alters what data is collected or how it is parsed; response-layer changes leave it alone, so the release number and the data number are different things. Databases built by earlier versions read as version 0.
+- **A `data_version` block in `get_stats` and in the `health` summary** — what built the database, what the binary has now, and whether they differ. On a mismatch it also carries a plain-text explanation and a ready-to-run `index <path> --force` command with the path to that folder.
+- **A `stale_index` section in BSL tool responses that ended in an error.** Attached at two shared points — the normal call path and the receiving side of a network node — no individual tool was touched. For a node's folders the decision is made against its own database, since its own builder produced it.
+
+### Changed
+
+- **The number is written only after a pass that parsed every file** (`--force` or an empty database) and a successful extras build. A routine update over changed files does not raise it: the remaining files were parsed the old way.
+- **A rebuild still never starts on its own.** The mismatch is only reported; when to rebuild is the operator's call.
+
+### Known limitations
+
+- **The hint is attached to error responses, not to empty ones.** An empty list is very often a legitimate result, and telling "data was not collected" from "this is not in the configuration" is impossible without checking the source files. Checking sources on every empty response costs more than it gives, so such responses carry no hint; the mismatch remains visible in `get_stats`.
+- **The hint text does not claim to explain the error.** It says the answer may be incomplete and that a rebuild helps if the thing being looked for really exists in the configuration — the same error may well come from a typo in a name.
+
+### Compatibility
+
+- No rebuild is needed for the mechanism itself — replacing the binary is enough.
+- **Every existing database will be reported as built by version 0** until it goes through a one-time `index <path> --force`. That is accurate: data introduced in 1.4.0 is not in them.
+- The database schema did not change: the number lives in a service table introduced by an earlier release.
+
+### Verification
+
+- `cargo test --workspace --all-features`: 928 passed, 0 failed (was 920). New tests pin down that the full-rebuild flag is raised only by `--force` and an empty database — not by a repeat pass or a pointwise update — and that the path in the ready-to-run command is served without the Windows extended prefix. `cargo fmt --all` and `cargo clippy --all-targets --all-features -- -D warnings`: clean.
+- Live check on the local installation in both states: on a database without the number — mismatch, explanation and command; after a one-time full pass over a small repository — the number is stored, the mismatch flag is false, no extra fields.
+- A successful tool response carries no hint — verified separately, on a local and on a remote folder.
+- Federated check on a network node: an error response arrives with the hint and with the node's own filesystem path; before the receiving side was fixed the hint was lost — the federated smoke test is what caught it.
+
+## [1.4.0] — 2026-09-19
+
+**Data composition schemas are parsed into index tables: a single `get_dcs_schema` call returns data sets with fields, query texts, links, calculated fields, totals, parameters and variants instead of reading a megabyte of XML piece by piece. Reports also enter the data-links graph: new "report reads object" edges extracted from query texts. On a typical accounting configuration — 470 schemas, 911 data sets, 2,324 such edges across 449 objects. Both export formats: Designer and 1C:EDT.**
+
+> Context. In 1.3.0 an EDT composition schema became searchable as text — that covered "find", but not "understand": answering where a report takes its data from still meant reading markup. Here the schema is decomposed at index time, and the tool serves the pieces ready to use.
+
+### Added
+
+- **`get_dcs_schema` — a composition schema in one call.** Accepts a template name (`Report.MyReport.Template.Schema`), an owner name (`Report.MyReport`) or a common template (`CommonTemplate.Schema`). Returns data sets (kind, source, fields with presentation and type, query text), nested union sets, set links, calculated fields, totals, parameters, setting variants and counters. The `reads` section lists configuration objects the schema reads in its query texts. `sections` narrows the output, `include_query=false` returns query lengths only, and `max_response_bytes` sets a response budget: when space runs short, query texts are dropped first, then set fields, then whole sections — identification and counters are never truncated.
+- **Two index tables — `dcs_schemas` and `dcs_datasets`**, available through `bsl_sql`: parsed schemas with sections as JSON, and data sets with query texts. Filled at index time; the watcher keeps them current in both export formats.
+- **`dcs_query` edges in the data-links graph** — "report reads object", extracted from set query texts with virtual tables taken into account. A report now appears in `find_references` and `get_data_links` as a data consumer.
+
+### Fixed
+
+- **XML entity references are no longer lost during parsing.** Since 0.38 `quick-xml` delivers `&amp;`, `&lt;`, `&#NN;` as a separate event rather than inside the text; after the dependency was raised to 0.41 (v1.2.4) every parser in the project silently dropped them — `&`, `<`, `>` and quotes disappeared from synonyms, titles, expressions and query texts. Spotted on live data: the composition expression "Код в (&Параметр)" arrived as "Код в (Параметр)", turning a parameter into plain text. Fixed in all 26 places across nine parsers; whitespace trimming at the reader level was disabled as well, otherwise the text fragments around an entity were glued together ("Код <> 0" → "Код<>0").
+
+### Verification
+
+- `cargo test --workspace --all-features`: 920 passed, 0 failed (including 8 new regression tests — one per affected parser, checking the whole string and the numeric reference `&#1040;`). `cargo fmt --all` and `cargo clippy --all-targets --all-features -- -D warnings`: clean.
+- Forced reindex of a typical accounting configuration in both formats: 1C:EDT — 47,995 files in 3 min 3 s, Designer — 88,284 files in 3 min 58 s. Both databases hold 470 composition schemas and 911 data sets.
+- Lost entities on live data: in the Designer format 38 schemas contain `&` in expressions and 537 data sets in query texts; before the fix there were none. Whitespace around the restored characters is intact (`Период <=`, `(СтоимостьУслуг - СуммаНалога) < 0 И СуммаНалога > 0`).
+- `get_dcs_schema` verified on both exports in five modes (by template, by owner, common template, budget truncation, missing name) — the answers match, only the content file path differs.
+- Counters of the same configuration in two formats agree: objects 30,597 vs 30,563, forms 7,905 vs 7,903, subscriptions 449 vs 447, role rights 48,489 vs 48,476, modules 18,291 vs 18,263.
+- Federation on a local build: six remote repositories ready, call forwarding and the new tool work through the node.
+- **On an existing database** the schemas appear after a one-off `bsl-indexer index <path> --force`: the change affects parsing, so the extras layer does not rebuild on its own.
+
+## [1.3.0] — 2026-09-19
+
+**1C:EDT exports: data composition schemas (`.dcs`) are now searchable as text, and object templates appear in the object registry. Previously the schema never reached the index in this format, and objects had no templates at all. On a typical accounting configuration exported from 1C:EDT: 470 schemas with indexed text and 14,490 template passports — up from 0 and 0.**
+
+> Context. A user compared the analysis of two reports with and without the index: code, registers and call graphs were covered, but "`.dcs` (DCS) is not indexed — query text, fields, resources, parameters, variants" was named the main limitation. In Designer exports the same schema lives in `Templates/<Name>/Ext/Template.xml` and has been indexed for a long time; in 1C:EDT it has its own extension that was missing from the text list, and the template descriptor is not a separate file but `<templates>` elements inside the owner's `.mdo` — the template passport phase (v0.63.0) looked for `Templates/<Name>.xml` and found nothing in EDT.
+
+### Added
+
+- **`.dcs` is a text file of the index.** `grep_text`, `search_text`, `read_file` and `list_files` see data composition schemas of 1C:EDT exports. `Template.dcs` is exempt from the text-file size limit: in this format only a composition schema carries that name, and its size is bounded by the configuration itself (470 files, 48 MB total, the largest 2.55 MB). Without the exemption the main schema of a report at 1,054,441 bytes did not pass the 1 MB limit. Spreadsheet documents `.mxlx` are deliberately not indexed: 11,587 files, 3 GB, the largest 79 MB, and there is nothing to search in cell markup.
+- **Object template passports for 1C:EDT** — the same `<Kind>.<Object>.Template.<Name>` rows in the object registry as for the Designer format: owner, template type, content file with its size, the `content_indexed` flag and the reason when the content is not in the index. Name, synonym and type are read from `<templates>` in the owner's `.mdo`; a missing type means a spreadsheet document (EDT omits default values). A template is found by `get_object_structure`, `find_symbol` and `bsl_sql` like any other object.
+- **Watcher.** Editing a `.mdo` rebuilds the object's template passports (a renamed template disappears, the new one is registered, neighbours are untouched); changing or deleting a template content file updates its passport; deleting an object removes its templates. Verified on a stand copied from a live export across all four scenarios.
+
+### Changed
+
+- For a spreadsheet document (`.mxlx`, `.mxl`) the "content not indexed" reason in the passport names the real cause instead of reporting "binary content".
+
+### Verification
+
+- `cargo test --workspace --all-features`: 890 passed, 0 failed. `cargo fmt --all -- --check` and `cargo clippy --all-targets --all-features -- -D warnings`: clean.
+- Forced reindex of a typical accounting configuration in 1C:EDT (47,995 files): 3 min 30 s (core 98 s, extras 94 s). Of 470 composition schemas, 467 are object templates and 3 are common templates (top-level objects); all have `content_indexed = true`. 12,379 spreadsheet documents received a passport with an honest reason.
+- `grep_text` over the main report schema of 1,054,441 bytes finds the query text; a search across all `.dcs` files of the configuration finds references to accounting register virtual tables.
+- Federation on the local build: Designer exports unchanged — 3,916 templates, 3,588 with content; text search over a schema through the node works.
+- **On an existing 1C:EDT database** schemas and passports appear after a one-time `bsl-indexer index <path> --force` — the extras layer is not rebuilt while the data is unchanged (as in v0.63.0). New databases get them immediately.
+
+## [1.2.4] — 2026-09-19
+
+### Security
+
+- Updated dependencies containing RustSec fixes: `rmcp` 1.8, `quick-xml` 0.41,
+  `rustls` 0.23.45, `rustls-webpki` 0.103.15 and related transitive packages.
+  The watcher also moved to `notify` 8.2 and `notify-debouncer-full` 0.7,
+  removing the unmaintained `instant` dependency.
+- Added `deny.toml`: CI rejects known vulnerabilities, yanked versions,
+  unknown sources and unapproved licenses. Duplicate transitive versions are
+  currently reported as warnings.
+
+### Fixed
+
+- The Windows retry-queue test no longer subtracts 600 seconds from the
+  `Instant` of a fresh CI runner. Its test clock advances instead, avoiding an
+  underflow immediately after the virtual machine starts.
+
+### Changed
+
+- All Rust code now follows one `rustfmt` baseline; strict Clippy passes for
+  every target and feature without exemptions. Long internal signatures were
+  replaced with named parameter structures. Direct `code-index-core` users
+  must use `CodeWriteParams`, `TextWriteParams`, `ReadFileOptions` and
+  `GrepBodyOptions`; the MCP protocol and JSON responses are unchanged.
+- The release profile now uses thin LTO, one codegen unit and symbol stripping.
+  In clean Windows GNU builds both binaries took 4:29 instead of 2:39 to build,
+  while `code-index.exe` shrank from 53.3 to 37.4 MB and `bsl-indexer.exe` from
+  56.0 to 39.3 MB. Median repeated indexing time for a 1,200-file corpus went
+  from 1,895 to 1,874 ms (about 1%).
+- Added a separate CI workflow for regular pushes and pull requests: formatting,
+  Clippy, doc tests, `cargo-deny`, `nextest` on Linux and Windows, and release
+  builds at the end. Tag-based publication workflows are unchanged.
+- Added reproducible `tests/mcp_full_acceptance.py`: it starts isolated daemon
+  and HTTP serve processes on a small 1C fixture, verifies `tools/list`, and
+  calls all 32 advertised MCP tools.
+- The Docker context no longer includes local `.cargo/config.toml`, and shell
+  scripts are forced to LF endings. The Linux image therefore builds and starts
+  consistently from both Linux and Windows checkouts.
+
+### Verification
+
+- `cargo nextest run --workspace --all-features`: 883 passed, 0 failed.
+- `cargo test --workspace --all-features --doc`: passed (one example is marked
+  `ignored`).
+- `cargo clippy --all-targets --all-features -- -D warnings` and
+  `cargo deny check`: passed.
+- Full MCP acceptance of the current release binaries: 32 of 32 tools passed on
+  Windows GNU and 32 of 32 in the Debian container.
+
+## [1.2.3] — 2026-09-17
+
+**The 1C extension honours `exclude_dirs`: an excluded directory with its own `Configuration.xml` (for example, a copy of the vendor configuration kept for comparison) no longer gets into the metadata tables. On a stand of two copies of one dump, `metadata_modules` had 33 extra rows from the excluded directory; now 0.**
+
+### Fixed
+
+- **The 1C extension walked excluded directories.** The file index honoured `exclude_dirs`, but the extension walked the tree on its own and parsed a `Configuration.xml` found in an excluded directory as one more configuration: its rows appeared in `metadata_modules`, `metadata_objects`, `metadata_forms`, `role_rights`, `data_links`, templates and event subscriptions. Objects with the same name were merged on a first-found basis, so the directory name decided whether `get_object_structure`, `find_references` and `get_role_rights` answered from the customised or the reference configuration. Now every walk of the extension (18 places, including detection of 1C and 1C:EDT dumps) skips directories by the same rule as the file index: the built-in list plus `exclude_dirs` from `.code-index/config.json`.
+- **The daemon ignored `exclude_dirs` when expanding a new folder.** When a folder was created or renamed as a whole, the daemon walked its contents checking only the built-in list. Now a folder that is excluded itself or lies inside an excluded one is not expanded, and user exclusions are skipped during the walk.
+
+### How to apply
+
+- Replace the binary. If an excluded directory already holds a configuration whose rows got into the tables, run `bsl-indexer index --force` on that repository: a full extension pass rebuilds the metadata tables from scratch.
+
+### Known limitations
+
+- `exclude_file_patterns` intentionally does not apply to the extension: it reads `ConfigDumpInfo.xml` itself, and that file is often excluded from the file index.
+- The built-in exclusion list (`build`, `dist`, `env` and others) now applies to the extension too. A 1C object whose directory has such a name drops out of the metadata tables — just as its files already dropped out of the file index.
+- With same-named objects in several non-excluded configurations the choice still depends on the directory walk order.
+
+### Verification
+
+- **Unit and integration tests:** `cargo test --workspace` with `enrichment` — 883 passed, 0 failed; no compiler warnings. 4 new tests: an excluded configuration does not get into the configuration list, `metadata_objects` or `metadata_modules`; without `config.json` the same configuration gets in (control); the daemon expanding a created excluded folder and a nested excluded folder.
+- **Stand: two copies of an extension dump (321 files) in `cf` and `cf_vendor`, `cf_vendor` in `exclude_dirs`:**
+
+  | Check | 1.2.2 | 1.2.3 |
+  |---|---:|---:|
+  | `bsl-indexer index`, Windows: `metadata_modules` rows with `cf_vendor` | 33 | 0 |
+  | same, Linux build in the node container | — | 0 |
+  | daemon: initial indexing | — | 0 |
+  | daemon: `cf_vendor` deleted and copied back while running — files in the index | — | 0 |
+  | daemon: control non-excluded folder — files in the index | — | 24 |
+
+  Objects, forms and rights on the stand are equal (34 / 1 / 6): the copies are identical and duplicates were merged.
+- **Federation:** queries to remote databases of the standard trade configuration, accounting and payroll answer on the updated node.
+
+## [1.2.2] — 2026-09-15
+
+**`get_call_tree` keeps the response size in check: for a frequently called 1C procedure the default tree is 45.6 KB instead of 74.8 KB, with `max_nodes` 5000 — 45.8 KB instead of 1.8 MB. A shortened response says how many edges are shown and suggests how to get the rest.**
+
+### Added
+
+- **Response size limit for `get_call_tree`.** The default budget is 48 KB, but not above the server `[cap].max_response_bytes`. If the response does not fit, edges are ordered by level and the farthest are dropped, and the `tree` field is not returned: it repeats the edges and takes about a quarter of the response. The response carries `truncated`, `edges_total` (how many edges there were), `edges_shown` (how many are shown) and a hint on how to get what is needed: farther levels — `get_call_tree` from a specific node in `edges`; a chain to a specific function — `find_path`; all callers or callees of one node — `get_callers` or `get_callees` with `limit`; fewer levels — a ready call with `max_depth` one less (only if the response has more than one level). If the traversal also hit `max_nodes`, the hint says the graph has more edges than the shown number.
+- **`tree_omitted` marker.** When all edges fit only without the tree, all edges are returned, the `tree` field is omitted, and the response carries `tree_omitted` and a hint.
+- **The `max_response_bytes` parameter** sets the budget for one call; it is not raised above the server cap `[cap].max_response_bytes_hard`. Neither the tool description nor the hint names budget numbers or suggests raising it: in a draft the hint offered to repeat the call with the cap, the test agent did exactly that, the 186 KB response went to a file, and token usage on the question grew by 37 % (single run).
+
+### How to apply
+
+- Works right after replacing the binary, no reindexing needed.
+
+### Known limitations
+
+- The default budget was chosen without a comparative agent run — 48 KB, as for the other size-limited tools.
+- Within one level edges keep the traversal order: shortening drops the end of the level, not the least important edges.
+- The file path is repeated in every edge and takes 41–44 % of edge bytes on 1C. Moving paths into a separate list was not done: it changes the edge shape for all clients.
+
+### Verification
+
+- **Unit and integration tests:** `cargo test --workspace --all-targets` — 870 passed, 0 failed; with `--features enrichment` — 879 passed, 0 failed; no compiler warnings. 8 new tests: a response within budget is unchanged and returned with the tree; a zero budget shortens nothing; a shortened response fits the budget, keeps the near levels and comes without the tree; at least one edge; without the tree more edges fit than with it; the tree is dropped before edges; the hint suggests narrowing the request and does not name the budget; the default budget is not above the constant.
+- **Locally, a copy of a standard trade configuration (57 thousand files) and a 1C:EDT export of an accounting configuration, compared with 1.2.1 on the same requests:**
+
+  | Request | 1.2.1 | 1.2.2 |
+  |---|---:|---:|
+  | callers of `ЗначениеРеквизитаОбъекта`, default | 74.8 KB, 200 edges | 45.6 KB, 162 edges, no `tree` |
+  | same, 3 levels, `max_nodes` 5000 | 1.8 MB, 5000 edges | 45.8 KB, 162 edges |
+  | same on accounting, 1 level, `max_nodes` 5000 | 1.7 MB, 4914 edges | 45.4 KB, 175 edges |
+  | 1 level, `max_nodes` 150 | 56.6 KB, 150 edges | 42.2 KB, all 150 edges, `tree_omitted` |
+  | `max_response_bytes` 100,000 | 74.8 KB | 74.8 KB, with the tree — byte-identical |
+  | `max_response_bytes` 900,000, `max_nodes` 5000 | 1.8 MB | clamped to 192,000 — 186.4 KB, 691 edges |
+
+  Responses that fit the budget matched 1.2.1 byte for byte: a downward tree on a Rust database (28.9 KB, 200 edges), small two-level 1C trees, an empty tree. The `get_callers`, `get_callees` and `find_path` descriptions did not change.
+- **Live development sessions (June–September 2026):** of 18 `get_call_tree` calls 16 were 0.6–13.6 KB — the limit does not affect them; one call with `max_nodes` 5000 returned 1.24 million characters and was dumped to a file by the client.
+- **Locally:** both services are up on the new build, all 52 watched folders reached ready.
+- **Federation:** the node (Linux, Docker) was rebuilt on this build — the checksum of the file in both containers matched the built one. The remote accounting database through the local serve: callers of `ЗначениеРеквизитаОбъекта` — 70.6 KB, 200 edges → 45.5 KB, 172 edges with the same hint; a small tree matched 1.2.1 byte for byte.
+
+## [1.2.1] — 2026-09-15
+
+**The "call from a form → the form's object module" rule no longer binds calls from client procedures or calls to a common module through a variable: on a standard accounting configuration false rule links 65 → 5, precision 97.6 % → 99.7 %.**
+
+### Fixed
+
+- **A call from a `&НаКлиенте` procedure is not bound to the object module.** The form object exists only on the server, so a variable in a client procedure holds something else — a client module or its context. The 1.2.0 rule did not tell them apart: on a standard accounting configuration 48 false links came from the client procedures of one container form of the electronic document exchange library. The procedure directive is taken from the module parse.
+- **A call through a `Модуль<Name>` variable is not bound if the common module `<Name>` exists.** This is how standard configurations obtain a common module by name (`Модуль = ОбщегоНазначения.ОбщийМодуль("<Name>")`), and the call belongs to that module, not to the form object. The accounting configuration had 8 such false links.
+
+### How to apply
+
+- Rule links are built when the 1C extension layer is built. For an already indexed database run `bsl-indexer index <path>` without `--force` while the daemon is stopped: the extension layer is rebuilt without reparsing files. Changed forms get the fix on the next incremental update.
+
+### Known limitations
+
+- On a standard accounting configuration, of 2770 rule links 2763 are correct, 5 are false, and 2 more have no final verdict. Two of the five false ones are calls to the object of another report created via `Отчеты["<Name>"].Создать()`.
+- Rule precision in external data processors and reports was not measured: a copy of a standard trade configuration has 159 such links.
+
+### Verification
+
+- **Unit and integration tests:** `cargo test --workspace --all-targets` — 862 passed, 0 failed; with `--features enrichment` — 871 passed, 0 failed; no compiler warnings. 3 new tests: a call from a client procedure is not bound; a call through a common module variable is not bound; the graph after an incremental update matches a full rebuild. With the rule reverted, the new tests fail.
+- **Standard accounting configuration, two exports of the same database (Designer and 1C:EDT).** Before the fix the rule produced 2830 links, identical sets in both exports; manual review: 2763 correct, 65 false. After recreating the databases — 2770 in both: exactly the 60 links selected in advance as false were removed, no correct link was affected. Extension layer build on the 1C:EDT export — 88.6 → 89.6 s (single runs).
+- **Copy of a standard trade configuration (57 thousand files).** 3 links removed, all false: one call to a common module through a variable and two client calls in an external data processor; the rest of the graph matched a full 1.2.0 build by checksum. Incremental update of a form after an edit and after reverting it — 1.7–1.9 s, 55 form links, the graph matches a full rebuild.
+- **Locally:** both services are up on the new build, all 52 watched folders reached ready.
+- **Federation:** the node (Linux, Docker) was rebuilt on this build — the checksum of the file in the container matched the built one; the extension layer was rebuilt in six databases. In four accounting and payroll databases direct edges dropped by 60–63, bound `КонтекстЭДОКлиент.*` calls — 0 instead of 48–50; form handler, subscription and extension override edges did not change. On five large databases 1.2.0 → 1.2.1 full indexing — from −2.5 to +0.7 %, extension layer build — from −3.2 to +1.6 % (single runs). Through the local serve the remote accounting database answers `bsl_sql` and `get_call_tree`, the call from a form to its data processor module is in place.
+
+## [1.2.0] — 2026-09-15
+
+**`get_callers` in 1C configurations finds calls written with a module name or through an object: `ЗначениеРеквизитаОбъекта` in a standard trade configuration has 4560 callers instead of 11, and `get_callees`, `find_path` and `get_call_tree` show the same calls consistently. Single-repository `serve` mode gets the 1C tools and bindings on a par with federation.**
+
+### Added
+
+- **Qualified calls in `get_callers`.** The 1C parser stores the called name together with its receiver (`CommonModule.Method`, `Catalogs.Object.Method`), while `get_callers` looked for an exact match with the bare name and did not see such calls — so calls to common module and manager module procedures were not found at all. Now the exact spellings derived from where the procedure is declared are added to the callers: `Module.Method` for an exported common module procedure, `Collection.Object.Method` for a manager module in both forms of the collection name (`Справочники` and `Catalogs`). Spellings are built only from real declarations, so a same-named method of an unrelated object does not get into the result; repeats are dropped.
+- **A call from a form module is bound to its object module.** A form can call an object module procedure only through a variable holding the object (`ОбработкаОбъект.Метод()`), and the call graph bound such edges by no rule and then pruned them: `get_callers` and `find_path_bsl` did not see the path from a form to its data processor module. The new rule gives a single-dot call from a form module the address of the exported procedure in the object module of that same form. Supported layouts: Designer (`<Object>/Forms/<Form>/Ext/Form/Module.bsl` → `<Object>/Ext/ObjectModule.bsl`), 1C:EDT (`<Object>/Forms/<Form>/Module.bsl` → `<Object>/ObjectModule.bsl`) and external data processors and reports (`Form.obj.bsl` → `ExternalDataProcessor.obj.bsl` or `ExternalReport.obj.bsl`); common forms, common modules and collections are not affected. A standard trade configuration has 501 such calls; for 91 % the object is confirmed by the variable assignment.
+- **`get_callers` takes graph edges by target address** — a new `idx_pcg_callee_key` index. The index is partial (`WHERE callee_proc_key IS NOT NULL`): a full index was also chosen by the planner for the `callee_proc_key IS NULL` condition of the incremental graph update — on the test stand 108–144 ms per query instead of 0.1 ms, and the graph stage of a 10-object batch grew from 0.82–0.90 to 2.3–2.5 s.
+- **`get_callees`, `find_path` and `get_call_tree` in 1C see the same calls as `get_callers`.** All three compared the whole name: for an `ОбработкаОбъект.Метод` call `get_callees` did not show where it is defined, `find_path` stopped the path at it, and `get_call_tree` found no callers upwards and did not go further downwards. Now, for 1C databases, `get_callees` takes `callee_path` and `callee_line` from the graph binding (no binding — the previous name lookup), `find_path` continues the path with the procedure the graph bound the call to, and `get_call_tree` builds the tree level by level: upwards, qualified calls are added to the callers found by name; downwards, a dotted call continues with the bound procedure. Tree nodes are procedure names, so the `callee` of a tree edge is a procedure name; in `find_path` and `get_callees` the call stays as written. The bindings of all calls of a procedure are read with one query per tool call. Definition files are part of the `get_callees` response dependencies: editing the module with the definition evicts the response from the serve cache. Responses for databases in other languages are unchanged.
+
+### Fixed
+
+- **Single-repository `serve` mode did not attach the language processor to repositories.** In single-repository mode (started with `--path` or without `serve.toml`) repository entries were created without a language, so everything relying on the 1C processor answered incompletely: no qualified calls and no form handler bindings from v0.62.0 (`get_callers` for `ПриСозданииНаСервере` — 19 versus 20 in federation on the same database), and with `--path` the 1C tools were missing from the tool list as well (20 tools instead of 32). Now the language is determined at startup: entries from `[[paths]]` take an explicit `language` or the one detected from the root, entries from `--path` take the detected one, as the `index` command does. Re-reading `daemon.toml` updates the entries' language and processor before the tool list is swapped.
+- **Federation: a `[[paths]]` entry without `language` got the language tools but not the processor.** The language of local entries and the set of active languages are now computed by one function. It did not show in practice: the daemon writes `language` back into `daemon.toml` at startup.
+
+### How to apply
+
+- Calls to common and manager modules, and the single-repository mode fix, work right after the binary is replaced.
+- "Form → object module" edges are built when the 1C extension is built. For changed forms they appear on the next incremental update; for a whole already indexed database run `bsl-indexer index <path>` without `--force` with the daemon stopped: the extension is rebuilt without re-parsing the files.
+- `get_call_tree` upwards from a frequently called 1C procedure now returns thousands of edges. With `max_nodes` 5000 the response on an accounting database is about 1.2 MB and the response size guard does not cut it; the default limit is 200 edges.
+
+### Verification
+
+- **Unit and integration tests:** `cargo test --workspace --all-targets` — 859 passed, 0 failed; with `--features enrichment` — 868 passed, 0 failed; no compiler warnings. 11 new tests: `find_path` continues along a bound call; the tree adds qualified calls upwards and expands a bound call downwards; procedure call bindings from the graph; the target address index is partial; object module candidates for the Designer, 1C:EDT and external data processor layouts; a call from a form is bound to its own object module; the graph after an incremental update matches a full rebuild; qualified calls for a common module, a manager module and a form; the language of a single-repository mode entry; re-reading `daemon.toml` sets the language and processor of a local entry and leaves a remote one untouched.
+- **Test stand — a copy of a standard trade configuration (57 thousand files), compared with 1.1.0 on the same database.** `get_callers`: `ЗначениеРеквизитаОбъекта` 11 → 4560, `СообщитьПользователю` 69 → 8913, `ПриСозданииНаСервере` 20 → 4767, `Записать` 872 → 1064, a data processor module procedure called from its forms 0 → 4; response time 1–77 ms. Full indexing 1:53 → 1:51, graph build 26.2 → 27.1 s; a batch of 100 changed objects 10.5 → 10.6 s, of 10 objects 3.1–3.2 → 2.7–2.8 s. The graph after changing and reverting 100 objects matched a full rebuild (614,131 rows, checksum matched); 100 of 100 new calls from forms were bound to the right procedure.
+- **Test stand, single-repository mode with the daemon running.** The previous build with `--path`: 20 tools, `ЗначениеРеквизитаОбъекта` 11, `ПриСозданииНаСервере` 19. The new one with `--path` and with `--config` without `language` (the language was detected from the root): 32 tools, 4560 and 4767, the path from a form to its data processor module found — exactly as in federation mode of the same build.
+- **Five tools on one call.** A form procedure calls a procedure of its data processor module through a variable. On the trade configuration test stand (single-repository mode and federation), on an accounting export from 1C:EDT and through the federation node, `get_callers`, `find_path_bsl`, `get_callees`, `get_call_tree` and `find_path` show the same call; in 1.1.0 only the first two did. The same on a common module call `ОбщегоНазначения.ЗначениеРеквизитаОбъекта`: `get_callees` points to the definition, the upward tree has 4560 callers, as `get_callers` does (11 in 1.1.0). On a non-1C database (Rust) the `get_callees`, `find_path` and `get_call_tree` responses matched the previous ones byte for byte.
+- **Timings on the trade configuration test stand, 1.1.0 → 1.2.0, together with the amount of work:**
+
+  | Request | 1.1.0 | 1.2.0 | What is behind the numbers |
+  |---|---:|---:|---|
+  | `find_path` with no path found, depth 5 | 270 ms | 610 ms | the walk visits 15,711 nodes instead of 5,423: 1.1.0 did not follow dotted calls, and its «no path» could be false |
+  | `find_path` with a path found | 323 ms | 67 ms | the path is found shorter, through a dotted call |
+  | `get_call_tree` downwards, 200 edges | 68 ms | 21 ms | the same amount |
+  | `get_call_tree` upwards from `ЗначениеРеквизитаОбъекта` | 20 ms | 885 ms | 52 edges versus 5000: 1.1.0 saw 11 of 4560 first-level callers; per edge 0.38 → 0.18 ms |
+  | `get_callees`, 200 rows | 100 ms | 122 ms | +22 ms for the definition of dotted calls |
+
+- **Locally:** both services are up on the new build, all 52 tracked directories reached ready; through the working serve `get_callers`, `get_callees`, `get_call_tree` and `find_path` answer on a form call in the trade configuration and in the 1C:EDT export.
+- **Federation:** the node (Linux, Docker) was rebuilt on this build — the file checksum in the container matched the built one; remote databases answer through the local serve: the trade configuration 4584 callers of `ЗначениеРеквизитаОбъекта`, accounting 5120, ZUP 5082 callers of `СообщитьПользователю`, the data processor procedure called from forms — 4; `get_callees` points to the definition both in the configuration and in the external data processor, `get_call_tree` upwards has 4 callers, `find_path` finds the path.
+
+## [1.1.0] — 2026-09-14
+
+**A directory is added to and removed from the index with a single edit to `daemon.toml` and `serve.toml` — without restarting the daemon or serve and without manual commands; clients' open MCP sessions are not dropped.**
+
+### Added
+
+- **Federation configuration is re-read on the fly.** `serve` watches `serve.toml` and `daemon.toml` (one watch for both files, 500 ms debounce) and on an edit rebuilds the repository table as a whole: added aliases start being served, removed ones stop, and an entry whose path, address, port or language changed is updated. Previously `serve.toml` was read once at startup: a new alias required restarting serve, and a restart dropped the sessions of every connected client. The table is swapped in one step — sessions opened before the edit see the new set right away, and requests started before the swap finish on the previous one.
+- **Manual `POST /reload`** — the same mechanism on request, responding with `{reloaded, generation, added, removed, changed, restart_required, error}`. The route exists only in federation mode and is protected by the same allowed-address list.
+- **The result of the last re-read in the `health` tool** — the `config_reload` field.
+- **The daemon watches `daemon.toml` itself** (500 ms debounce, read events on Linux are dropped by the same filter serve uses) and applies added and removed directories. The `daemon reload` command remains as a manual fallback.
+- **A removed directory stops being tracked without restarting the daemon.** Previously a re-read only added directories, while the watch task of a removed one kept running and writing to its database until a restart. Now each task has its own stop signal: it finishes cleanly — between files, parse portions and transactions, never cutting a write short; the watchdog does not respawn it; the directory's files and database stay on disk. If the directory is added back, the new task starts only after the previous one has finished.
+
+### How an edit is applied
+
+- **All or nothing.** The new table is fully built before the swap. If either file fails to parse, a new repository's database fails to open, or its directory does not exist, nothing changes: the previous table stays and the reason is in `error`. No directories are created during a re-read.
+- **The pair of files is cross-checked.** A local alias in `serve.toml` without an entry in `daemon.toml` is not applied: while only one file has been edited, the previous table stays. An intermediate state between two saves never publishes a truncated set.
+- **Open databases are reused.** For unchanged local repositories the connection pool is not reopened; a new repository's database is created when needed, the same way as at startup.
+- **Response cache and repeat suppression.** For removed and changed aliases the cache is cleared before and after the swap, so a request crossing the swap cannot put back a stale response; repeat suppression is reset.
+- **The allowed-address list** is updated together with the table: at the moment of the swap the union of the old and new sets applies, then exactly the new one.
+- **Restart only:** a `[me].ip` change is not applied at all (`restart_required: ["[me].ip"]`); a `[pool]` change is reported in `restart_required`, and new databases open with the previously applied pool settings. The tool list, mass mode and response limits from `daemon.toml` are still read at startup. Mode without `serve.toml` is unchanged.
+- **Stopping a daemon task.** Initial indexing in the daemon runs in portions of `batch_size` files so a stop takes effect between them; an unfinished indexing is marked in the database and completed the next time the directory is added. A full 1C extension build cannot be interrupted safely — the stop waits for it to finish (minutes on a large configuration). If the same directory is added back during that time, the daemon refuses to start a second task after 5 s and logs the reason — save the file again or run `daemon reload` later.
+
+### Verification
+
+- **Unit and integration tests:** `cargo test --workspace --all-targets` — 848 passed, 0 failed; with `--features enrichment` — 857 passed, 0 failed; no compiler warnings. 24 new tests: swapping the table and the address list is visible to an already open session; an entry taken before an alias is removed keeps working; re-read — adding a remote and a local alias, an alias without a pair, a parse error and a missing file for each of the two, pool reuse, removal, `[me].ip` and `[pool]` changes, a non-existent root, selective cache clearing, a repeat with no changes, concurrent re-reads; the watcher filter for two files; daemon — its own signal stops a task, removing a directory moves the task to stopping and the watchdog does not respawn it, adding it back waits for the previous task and starts exactly one, a full pass stops before writing, a `daemon.toml` parse error leaves the directory set unchanged, the daemon watcher filter.
+- **Locally, live serve under the supervisor, one MCP session for the whole scenario:** a repository added to both files was applied by the watcher within a second — database created, the same session found a function in the new repository; an alias only in `serve.toml` was rejected with the reason, the table unchanged; after the files were restored the alias was gone, neighbouring repositories answer, and the session stayed alive to the end. A separate scenario using only edits to the two files, with no command at all: the daemon picked up the directory and made it ready within 2 s, serve added the alias; after removal from the files the daemon stopped tracking the directory — an edit to a file in it never reached the database; adding it back picked up a function written in between; deleting the directory from disk caused no errors; the daemon and serve PIDs did not change.
+- **Federation:** the node (Linux, Docker) was rebuilt on this build — the file checksum in both containers matched the built one. Remote repositories answer through the local serve, including an extension tool. On the node the same scenario as locally: a directory added to `daemon.toml` and `serve.toml` started being served without restarting serve, the same session found a function in it, an alias without a pair was rejected, and after the files were restored the directory was gone; a remote alias appended to `serve.toml` was applied by the watcher within a second; no repeated re-reads within 20 s — read events on Linux do not cause a loop; `POST /reload` from another machine on the network returns 200; the node configuration was restored. The daemon scenario on the node, file edits only: the directory was ready within 3 s, after removal it was no longer tracked or indexed, adding it back picked up the new function, deleting it from disk caused no errors; the start time of both containers did not change; the daemon log shows only real `daemon.toml` applications, with no repeats from read events.
+
+## [1.0.5] — 2026-09-11
+
+**The incremental extension update for 1C:EDT dumps now matches the Designer-format branch: call addresses are resolved right away, and the module registry is filled even on a database from an earlier version.**
+
+### Fixed
+
+- **The exported-procedure registry is maintained for 1C:EDT dumps too.** That branch neither updated it per file nor rebuilt it whole when empty. Two consequences followed. On a database created by an earlier version (no registry) call address resolution ran for nothing — no error, but not a single address resolved. And a procedure that became exported in the same batch of edits never reached the registry, so calls to it stayed unresolved until a full rebuild. Both branches now maintain the registry the same way: a module's rows are refreshed with it, a deleted module's rows are removed, and an empty registry is rebuilt whole before address resolution.
+- **The outdated `metadata_modules` key migration now also runs on the incremental path.** Replacing the uniqueness key with a composite one happened only in full passes. On a database from an earlier version the incremental update kept answering "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint" and wrote no module row, while a full pass might never happen at all. The migration moved into a function with its own transaction and is called once per batch in both incremental branches.
+
+### Verification
+
+- **Unit and integration tests:** `cargo test --workspace --features enrichment` — 833 passed, 0 failed. Two of them are new; on the pre-fix code both fail with exactly the described symptoms — an empty registry and a missing module row.
+- **A live 1C:EDT dump stand under the watcher service, two builds compared.** On the previous one: no address for the call to the new exported procedure, no module row, key not migrated, an `ON CONFLICT` warning in the log. On the new one: address resolved, row written, key migrated, no warnings.
+- **Locally:** both services run the new build, all 51 watched folders reached ready, and queries against a real 1C:EDT dump answer — object profile, 30 modules, data links.
+- **Federation:** the node was rebuilt on this build (the binary inside the container matches the built one by checksum) and remote repositories answer — procedure body and data links.
+
+## [1.0.4] — 2026-09-10
+
+**Editing a file in a 1C:EDT dump no longer breaks the incremental extension update: the call graph and data links now keep up with the base index.**
+
+### Fixed
+
+- **The incremental extension update completes for 1C:EDT dumps.** After editing any `.bsl` in such a dump the update failed with "no such table: tmp_pcg_keys", the folder went into the failed state, and the base index was still updated — so the call graph and data links lagged behind the code until the service was restarted. The cause: call address resolution ran with the batch scope, but the temporary tables of that scope were never created before the call. The Designer-format branch has had that wrapper from the start; the EDT branch did not. Both branches now build the scope from the changed files the same way — created before resolution and dropped after. A full reindex did not help: the very next edit broke the update again. Reported by [@ShcherbakovP](https://github.com/ShcherbakovP) ([#8](https://github.com/Regsorm/code-index-mcp/issues/8)).
+- **The 1C:EDT module registry migrates the outdated table key.** Replacing the uniqueness key with a composite one happened only in the Designer-format branch. A database created by an earlier version and then pointed at an EDT dump kept the old key, and writing a module row answered "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint". The key migration is now a shared function called by both branches.
+
+### Verification
+
+- **Unit and integration tests:** `cargo test --workspace --features enrichment` — 831 passed, 0 failed. Two of them are new: editing a `.bsl` in an EDT dump completes the incremental update and the call address is resolved; the EDT module registry migrates the outdated table key. On the pre-fix code both fail with exactly the messages described in the report.
+- **Locally:** an EDT dump stand under a live watcher service. On the previous build editing a `.bsl` produced two warnings, a failed folder and an empty call address; on the new one — no warnings, the folder is ready, the address is resolved. Both services run the new build, and all 51 watched folders reached ready.
+- **Federation:** the node was rebuilt on this build (the binary inside the container matches the built one by checksum) and remote repositories answer — procedure body, object structure and data links.
+
+## [1.0.3] — 2026-09-08
+
+**The file size admission rule is now shared by both write paths into the index: the file watcher no longer stores what the directory walk rejects.**
+
+### Fixed
+
+- **The file watcher applies the same size limit as the directory walk.** The text file limit (`max_file_size`, 1 MB by default) lived only in the startup directory walk. The watcher path — the one that applies changes on the fly — never checked it: a file of any size was read in full and written to the database, so text files of hundreds of megabytes ended up in the index. The rule now lives in a shared `size_allowed` function used by both paths, and the watcher checks the size *before* reading the file instead of after — such a file used to be loaded into memory in full just to compute its hash.
+- **A folder holding such a file no longer fails as a whole.** Deleting a text file record requires decompressing the stored content: the contentless full-text index needs the previous text to remove its terms. For a 354 MB file the decompression hit the zstd-bomb guard (256 MB limit); the error propagated up to the full startup check, the worker exited, and after five restarts within a minute the folder was marked failed — every tool for that folder answered with an error. A failed decompression is now a warning in the log and processing continues: orphaned terms in the index do not affect results, because the join with the files table filters them out.
+- **A file skipped by size is no longer treated as gone from disk.** The directory walk did not add such a file to the list of seen paths, so the cleanup stage deleted its record on every run. The path is now recorded before the size check.
+- **The reason a worker stops is written to the log.** It used to go only into the folder state, where the supervisor's restart message overwrote it: the log showed "worker exited on its own" and nothing about what happened. Eight exit points now go through a shared function that logs the reason first and only then stores it.
+
+### Verification
+
+- **Unit and integration tests:** `cargo test --workspace` — 820 passed, 0 failed. Three of them are new: the size rule is identical for code, text and 1C dump files; the watcher does not take a text file above the limit; a file skipped by size is not treated as vanished.
+- **Locally:** a working folder that had been failing for three and a half hours because of two 354 MB files came back to ready on the existing database — "deleted 0" in the summary instead of a crash, and its tools answer again.
+- **Federation:** the node was rebuilt on this build (the binary inside the container matches the built one by checksum) and remote repositories answer. A 2.2 MB text file created in a watched folder on the node was processed by the watcher and not written to the database — it is absent from the index.
+
+## [1.0.2] — 2026-09-05
+
+**Windows executables now carry product and version information — visible in the file properties, without running them with a version flag.**
+
+### Added
+
+- **Version information in Windows builds.** Both executables now embed a version resource: product name, file description, company name, copyright notice, original and internal file name. File and product version are taken from the package version at build time. Previously all these fields were empty: the two executables were indistinguishable in the file properties, and the installed version could only be found by running the binary. The resource is embedded only when the build target is Windows — Linux and macOS builds are untouched and unchanged. Contributed by [@Borisskin](https://github.com/Borisskin) ([#7](https://github.com/Regsorm/code-index-mcp/pull/7)).
+
+### Verification
+
+- **Unit and integration tests:** `cargo test --workspace` — 817 passed, 0 failed.
+- **Locally:** file properties of both Windows executables show product name, description, company and version 1.0.2; both services run the new build, and the register-writers query answers as before.
+- **Linux build:** the dynamically linked glibc ELF builds unchanged — resource embedding is skipped by target OS.
+- **Federation:** remote repositories answer through the new build on the node.
 
 ## [1.0.1] — 2026-08-28
 
@@ -987,7 +2131,7 @@ For diagnosing a stalled or slow index, `info` is enough: it shows both where it
 - **Unit tests:** `cargo test --workspace` — 659 passed, 0 failed (was 656; 3 added).
 - **Defect reproduction:** the old compilation was temporarily restored in `grep_text` — only its own test failed ("`^` must match the start of a line, not of the file"), while the `grep_code` and `grep_body` tests stayed green: each test is bound to its own pre-filter site.
 - **Live, local node:** four calls that returned zero before the fix — `grep_text` with `^## ` (6 headings) and with a `$`-anchored pattern (line 126), `grep_code` with `^fn is_cacheable_tool` (line 1186), `grep_body` with `^\s+let compiled = regex` (two functions).
-- **Federation smoke:** both nodes on 0.49.5; `grep_text(repo="ut", regex="^#")` over the root README found headings on lines 1, 5, 11, 23, 27 (only the first would have matched before); `grep_text(repo="zup", regex="^## ")` — five headings; `grep_code(repo="ut", regex="^Процедура ")` over a common module — lines 70, 101, 119; `bp-ss` stats over federation are normal.
+- **Federation smoke:** both nodes on 0.49.5; `grep_text(repo="ut", regex="^#")` over the root README found headings on lines 1, 5, 11, 23, 27 (only the first would have matched before); `grep_text(repo="zup", regex="^## ")` — five headings; `grep_code(repo="ut", regex="^Процедура ")` over a common module — lines 70, 101, 119; the Accounting base stats over federation are normal.
 
 ### Compatibility
 
@@ -1016,7 +2160,7 @@ For diagnosing a stalled or slow index, `info` is enough: it shows both where it
 - **Live, refusal with the daemon stopped (M-7):** the daemon was stopped, the call returned "daemon unavailable", and neither the entry count nor the hit count in the cache changed; after the daemon came back the same call immediately returned data rather than a stuck refusal.
 - **Live, file binding and lifetime:** after per-file invalidation on the edge source file a repeated `find_path` was a miss (the entry had been dropped); an empty search was a hit on repeat and a miss after 20 seconds.
 - **Live, `stat_file`:** after the file changed, the same call returned the fresh size and time; the cache counters did not move at all during those calls.
-- **Federated smoke:** both nodes on 0.49.4; `grep_text(repo="ut", path_glob="**/README.md")` found the root file on the remote node; queries over `zup`, `bp-ss`, `bp-tdk` and an object structure through federation behaved normally.
+- **Federated smoke:** both nodes on 0.49.4; `grep_text(repo="ut", path_glob="**/README.md")` found the root file on the remote node; queries over `zup` and two Accounting bases, plus an object structure through federation, behaved normally.
 
 ### Compatibility
 
@@ -1243,7 +2387,7 @@ Verification levels are listed separately — "tested" without saying at which l
 - `cargo test --workspace` — 579 passed, 0 failed.
 - Unit: `rollback_batch` (idempotent rollback, clears a hung transaction), `allow_respawn` (backoff — 5 respawns allowed in-window, 6th denied, reset after window).
 - Live smoke via panic injection in an isolated daemon: a controlled worker panic right after the `ReindexingBatch` status was set (the exact point where status used to get stuck) → the watchdog caught it (`worker … crashed … respawn`) → re-index → `Ready`; the probe function landed in the index only thanks to the respawn (the first worker panics before applying the batch).
-- Local node (Windows, 46 repos) and federated node (VM rag, 6 repos) — deployed 0.45.2, both `healthy`; functional federated smoke against `bp-ss` (`get_object_structure Catalog.Валюты`) via federation — correct structure.
+- Local node (Windows, 46 repos) and federated node (VM rag, 6 repos) — deployed 0.45.2, both `healthy`; functional federated smoke against the Accounting base (`get_object_structure Catalog.Валюты`) via federation — correct structure.
 
 ### Compatibility
 
@@ -1280,13 +2424,13 @@ Verification levels are listed separately — "tested" without saying at which l
 
 - **BSL grammar: `tree-sitter-onescript` → `tree-sitter-bsl` 0.1.7.** The `tree-sitter-onescript` dependency is removed from the workspace, `code-index-core` and `bsl-extension`. `.bsl` and `.os` files are parsed by the `tree-sitter-bsl` grammar.
 - **Unified BSL parsing layer `bsl-parse` (crate `crates/bsl-parse`).** Source normalization for `tree-sitter-bsl` grammar defects (`normalize_for_parser`) before feeding the parser. The crate is vendored into the repository (a copy of the shared layer used by the bsl-context project) — code-index builds self-contained, without external path dependencies.
-- **Call graph: false edges from constructors removed.** `Новый Массив`/`ТаблицаЗначений`/`Структура`/`Соответствие` and other platform-type constructors are no longer resolved as calls to same-named procedures. On a real UT 11.5: `Массив` 3525 → 0 edges, `total_calls` 2,139,478 → 2,021,203 (−118k false). Symmetric on ZUP, BP Smak-sultana, BP TDK.
+- **Call graph: false edges from constructors removed.** `Новый Массив`/`ТаблицаЗначений`/`Структура`/`Соответствие` and other platform-type constructors are no longer resolved as calls to same-named procedures. On a real UT 11.5: `Массив` 3525 → 0 edges, `total_calls` 2,139,478 → 2,021,203 (−118k false). Symmetric on ZUP and two Accounting bases.
 
 ### Testing
 
 - `cargo test --workspace --features enrichment` — 581 passed, 0 failed, 0 warnings.
 - Local live-smoke on a WMS dump (59 modules): indexing, call graph (`get-callees` resolves qualified calls), FTS, `grep-body` — green.
-- Federated rollout on the VM (musl ELF): reindex of all four production bases — `ut` (58k files), `zup` (40k), `bp-ss` (94k), `bp-tdk` (90k), `exit=0` each. Effect confirmed on all: `Массив` = 0, only genuine `ТаблицаЗначений` calls remain (4–5 edges).
+- Federated rollout on the VM (musl ELF): reindex of all four production bases — `ut` (58k files), `zup` (40k) and two Accounting bases (94k and 90k), `exit=0` each. Effect confirmed on all: `Массив` = 0, only genuine `ТаблицаЗначений` calls remain (4–5 edges).
 
 ### Compatibility
 
@@ -1435,8 +2579,8 @@ Verification levels are listed separately — "tested" without saying at which l
 ### Testing
 
 - 316 unit/integration tests green (including 2 new ones for binary-content detection).
-- Live smoke on the EDT export of BP TDK (23,155 files): indexing in 70 s versus an indefinite hang before the fix.
-- Regression on the federated Configurator repository BP TDK (90,024 files, force-reindex from scratch): index statistics matched the previous run bit-for-bit — the protection is strictly a no-op on normal repositories.
+- Live smoke on an EDT export of an Accounting base (23,155 files): indexing in 70 s versus an indefinite hang before the fix.
+- Regression on a federated Configurator repository of an Accounting base (90,024 files, force-reindex from scratch): index statistics matched the previous run bit-for-bit — the protection is strictly a no-op on normal repositories.
 
 ## [0.42.1] — 2026-06-29
 
@@ -1512,7 +2656,7 @@ Verification levels are listed separately — "tested" without saying at which l
 
 ### Fixed
 
-- **Gate against idle re-enrichment on daemon startup.** On startup, after `full_reindex` (mtime fast-path), the daemon **unconditionally** ran the full `index_extras` — rebuilding `metadata_objects`/`data_links`/`role_rights`/`code_usages`/`procedure_terms` (hundreds of thousands of procedures)/`forms`/`subscriptions`, even when mtime reported "0 changes". On the full federation (UT/BP-SS/BP-TDK/ZUP) that was ~15 minutes wasted on any container restart. Now `index_extras` is skipped when: the DB already existed, `full_reindex` indexed 0 and deleted 0 files, and the processor's extras tables are non-empty (`LanguageProcessor::extras_present` — for BSL: non-empty `metadata_objects` + mechanical terms in `procedure_enrichment`). Any data change, a new DB, or empty extras → a full pass as before; incremental edits are still handled by the watcher loop via `index_extras_for_files`.
+- **Gate against idle re-enrichment on daemon startup.** On startup, after `full_reindex` (mtime fast-path), the daemon **unconditionally** ran the full `index_extras` — rebuilding `metadata_objects`/`data_links`/`role_rights`/`code_usages`/`procedure_terms` (hundreds of thousands of procedures)/`forms`/`subscriptions`, even when mtime reported "0 changes". On the full federation (UT, ZUP and two Accounting bases) that was ~15 minutes wasted on any container restart. Now `index_extras` is skipped when: the DB already existed, `full_reindex` indexed 0 and deleted 0 files, and the processor's extras tables are non-empty (`LanguageProcessor::extras_present` — for BSL: non-empty `metadata_objects` + mechanical terms in `procedure_enrichment`). Any data change, a new DB, or empty extras → a full pass as before; incremental edits are still handled by the watcher loop via `index_extras_for_files`.
 - **Limitation:** the gate does not track the extras SCHEMA. If a release adds a new extras table, it will stay empty on unchanged data — such releases need a one-off full rebuild (`index --force` or a DB rebuild). Noted in the `extras_present` doc comment.
 
 ## [0.38.0] — 2026-06-17
@@ -1590,7 +2734,7 @@ Verification levels are listed separately — "tested" without saying at which l
 
 ### Resolution summary
 
-- Full UT (57k files): direct-edge resolution **52.1% → 82.1%**, **zero false bindings**. Federation (UT/BP-SS/BP-TDK/ZUP): **80-82%**.
+- Full UT (57k files): direct-edge resolution **52.1% → 82.1%**, **zero false bindings**. Federation (UT, ZUP and two Accounting bases): **80-82%**.
 
 ### Tests
 
@@ -2301,7 +3445,7 @@ The regression was discovered by us **while operating v0.8.0** (2026-05-06): an 
 ### Fixed
 
 - **The daemon now applies the processors' `schema_extensions` and `index_extras`.** In v0.8.0 these calls were only in the CLI `index <path>` command, while the daemon worker did not make them. The result: on any BSL repo indexed via `bsl-indexer.exe daemon run`, the BSL tools failed with `database error: no such table: metadata_objects`. Now the `daemon_core/worker.rs` worker resolves the processor itself using the rule "explicit `language` from `daemon.toml` → fallback `detect()`", applies `apply_schema_extensions` BEFORE `full_reindex` (creates empty tables — the DDL is idempotent), and calls `index_extras` BEFORE `flush_to_disk` (populates the tables from `Configuration.xml`). For repos without a `Configuration.xml` (e.g., old data-processor dumps) the tables are created empty — the tools respond with `[]` and no exception.
-- **Federation now forwards extension tools to remote nodes.** Previously any BSL-tool call on a remote repo (UT/BP_SS/BP_TDK/ZUP on the rag VM) returned `extension tool '...' currently supports only local repos`. A universal route `POST /federate/extension` was introduced with the payload `{tool_name, args}` — a single route for all extension tools, extensible when new LanguageProcessors are added. On the source side `mcp::call_tool` forwards the call through `dispatcher::dispatch_remote_value`. Both federation nodes must be upgraded to 0.8.1 synchronously — an old node will return 404 on the new route.
+- **Federation now forwards extension tools to remote nodes.** Previously any BSL-tool call on a remote repo (four production bases on the remote node) returned `extension tool '...' currently supports only local repos`. A universal route `POST /federate/extension` was introduced with the payload `{tool_name, args}` — a single route for all extension tools, extensible when new LanguageProcessors are added. On the source side `mcp::call_tool` forwards the call through `dispatcher::dispatch_remote_value`. Both federation nodes must be upgraded to 0.8.1 synchronously — an old node will return 404 on the new route.
 
 ### Added
 
@@ -2375,7 +3519,7 @@ The public API signature changes in `daemon_core::worker`/`runner`/`cli` are add
 
 ### Fixed
 
-- **Backfill now works for all code files on a stable DB (a bug fix for the first preview build).** Previously the backfill was embedded in the processing of `metadata_updates` in `full_reindex` — a container of files with a changed mtime/file_size but the same content_hash. On a "stable" DB (nobody touched files since the last indexing) `metadata_updates` is empty, so the backfill **did not run for UT/BP_SS/ZUP** — only repos with actually changed files were populated (BP_TDK got ~15 files out of 90K). Fix: moved into a **separate phase** `Stage 6` after removing stale entries, via the new Storage method `list_code_files_without_content() -> Vec<(file_id, path)>`. Now the backfill hits all code files that have no record in `file_contents` AND no record in `text_files`, regardless of whether the mtime changed. Real figures on the rag VM after the fix: UT 32599/32599 in 31.7 s, BP_SS 37535/37535 in 37.9 s, ZUP 19066/19066 in 17.5 s, BP_TDK likewise.
+- **Backfill now works for all code files on a stable DB (a bug fix for the first preview build).** Previously the backfill was embedded in the processing of `metadata_updates` in `full_reindex` — a container of files with a changed mtime/file_size but the same content_hash. On a "stable" DB (nobody touched files since the last indexing) `metadata_updates` is empty, so the backfill **did not run for three of the four bases** — only repos with actually changed files were populated (the fourth got ~15 files out of 90K). Fix: moved into a **separate phase** `Stage 6` after removing stale entries, via the new Storage method `list_code_files_without_content() -> Vec<(file_id, path)>`. Now the backfill hits all code files that have no record in `file_contents` AND no record in `text_files`, regardless of whether the mtime changed. Real figures on the remote node after the fix: the Trade base 32599/32599 in 31.7 s, an Accounting base 37535/37535 in 37.9 s, the Payroll base 19066/19066 in 17.5 s, the second Accounting base likewise.
 - **Backfill in batches instead of one mega-transaction.** For a 90K-file repo, the whole phase inside a `BEGIN TRANSACTION` without a commit would bloat the WAL to many GB. An intermediate `commit_batch + begin_batch` every `batch_size.max(500)` files keeps the WAL within reasonable bounds.
 
 ### Compatibility

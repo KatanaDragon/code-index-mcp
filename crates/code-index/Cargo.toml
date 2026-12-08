@@ -3,7 +3,7 @@ name = "code-index"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Rust code index MCP server for AI agents: 20 tools, tree-sitter AST for 14 languages, static binary, sub-ms search on monorepos."
+description = "Rust code index MCP server for AI agents: 25 tools, tree-sitter AST for 14 languages, static binary, sub-ms search on monorepos."
 
 # Бинарник называется `code-index` (как и пакет).
 [[bin]]
@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 # Ядро — основная зависимость, всё остальное доступно через re-export.
-code-index-core = { path = "../code-index-core" }
+code-index-core = { path = "../code-index-core", version = "=1.19.12" }
 
 # CLI и runtime — используются прямо в main.rs.
 clap = { workspace = true }
@@ -31,3 +31,6 @@ rmcp = { workspace = true }
 
 # HTTP — для axum::Router::new() в serve_http
 axum = { workspace = true }
+
+[build-dependencies]
+winresource = { version = "0.1.31", default-features = false }

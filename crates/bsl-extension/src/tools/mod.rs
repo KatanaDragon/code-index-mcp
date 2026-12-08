@@ -19,38 +19,92 @@
 
 pub mod bsl_sql;
 pub mod find_data_path;
-pub mod find_references;
-pub mod get_object_profile;
 pub mod find_path_bsl;
+pub mod find_references;
 pub mod get_data_links;
+pub mod get_dcs_schema;
 pub mod get_event_subscriptions;
 pub mod get_form_handlers;
+pub mod get_object_profile;
 pub mod get_object_structure;
 pub mod get_register_writers;
 pub mod get_role_rights;
+pub mod posting_map;
 pub mod search_terms;
+pub mod structure;
+mod subscription_sources;
 
 pub use bsl_sql::BslSqlTool;
 pub use find_data_path::FindDataPathTool;
 pub use find_path_bsl::FindPathBslTool;
 pub use find_references::FindReferencesTool;
 pub use get_data_links::GetDataLinksTool;
+pub use get_dcs_schema::GetDcsSchemaTool;
 pub use get_event_subscriptions::GetEventSubscriptionsTool;
 pub use get_form_handlers::GetFormHandlersTool;
 pub use get_object_profile::GetObjectProfileTool;
 pub use get_object_structure::GetObjectStructureTool;
 pub use get_register_writers::GetRegisterWritersTool;
 pub use get_role_rights::GetRoleRightsTool;
+pub use posting_map::PostingMapTool;
 pub use search_terms::SearchTermsTool;
+pub use structure::{GetLineContextTool, GetNodeStructureTool, QueryCallSitesTool};
 
 use serde_json::{json, Value};
 
+/// Свежесть файла-описания объекта. Данные из форм, модулей и расширений
+/// могут собираться из других файлов, поэтому у всего объекта нет одного mtime.
+fn add_descriptor_freshness(
+    storage: &code_index_core::storage::Storage,
+    root: Option<&std::path::Path>,
+    object: &mut Value,
+) {
+    let Some((root, full_name)) = root.zip(object.get("full_name").and_then(Value::as_str)) else {
+        return;
+    };
+    let Some((kind, name, owner)) =
+        crate::index_extras::lookup_object_meta(storage.conn(), full_name)
+    else {
+        return;
+    };
+    let Some(folder) = crate::index_extras::plural_folder(&kind) else {
+        return;
+    };
+    let xml = format!("{folder}/{name}.xml");
+    let mdo = format!("{folder}/{name}/{name}.mdo");
+    let candidates = if owner.is_empty() {
+        vec![format!("base/{xml}"), xml, format!("src/{mdo}"), mdo]
+    } else {
+        vec![format!("{owner}/{xml}")]
+    };
+    let mut files = candidates
+        .iter()
+        .filter_map(|path| storage.get_file_by_path(path).ok().flatten());
+    if let (Some(file), None) = (files.next(), files.next()) {
+        let mut freshness = code_index_core::mcp::tools::file_freshness(root, &file);
+        freshness.insert("path".into(), json!(file.path));
+        object["descriptor_freshness"] = Value::Object(freshness);
+    }
+}
+
+fn descriptor_paths(object: &Value) -> Vec<String> {
+    let objects = match object.get("results").and_then(Value::as_array) {
+        Some(results) => results.as_slice(),
+        None => std::slice::from_ref(object),
+    };
+    objects
+        .iter()
+        .filter_map(|item| {
+            item.pointer("/descriptor_freshness/path")?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
 /// Завернуть результат BSL-tool'а в `{result, _meta: {dependent_files: [...]}}`
-/// для cache-ci event-based invalidation (Phase 2). BSL-tools пока не вычисляют
-/// dependent_files (XML-парсер метаданных хранит данные о объектах конфигурации
-/// не как файлы а как records в SQLite) — отдаём пустой массив. Entry попадёт
-/// в кэш без file-зависимостей и будет чиститься только по TTL (как раньше).
-/// Включение реальных dependent_files для BSL — задача следующей итерации.
+/// для cache-ci event-based invalidation (Phase 2). Инструменты без
+/// известного файла-источника передают пустой массив.
 pub(crate) fn wrap_with_meta(tool: &str, result: Value, dependent_files: Vec<String>) -> Value {
     // cap_response (обрез массивов с сэмплом) применяется ТОЛЬКО если инструмент
     // в списке `[mcp].cap_tools` (параметр сервера; дефолт — cap::DEFAULT_CAP_TOOLS).
@@ -122,6 +176,8 @@ pub(crate) fn has_column(conn: &rusqlite::Connection, table: &str, column: &str)
     let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
         return false;
     };
+    // Привязка нужна: итератор `rows` заимствует `stmt` и должен умереть раньше него.
+    #[allow(clippy::let_and_return)]
     let found = rows.filter_map(Result::ok).any(|name| name == column);
     found
 }
@@ -136,8 +192,17 @@ pub(crate) fn has_column(conn: &rusqlite::Connection, table: &str, column: &str)
 /// `get_form_handlers` owner+form_name) — там имя ключа значимо.
 pub(crate) fn object_value(args: &Value) -> Option<&str> {
     const SERVICE: &[&str] = &[
-        "repo", "depth", "limit", "direction", "sections", "language", "max_depth", "name_like",
-        "meta_type", "names_only", "max_response_bytes",
+        "repo",
+        "depth",
+        "limit",
+        "direction",
+        "sections",
+        "language",
+        "max_depth",
+        "name_like",
+        "meta_type",
+        "names_only",
+        "max_response_bytes",
     ];
     args.as_object()?
         .iter()
@@ -189,46 +254,165 @@ pub(crate) fn meta_type_to_folder(meta_type: &str) -> Option<String> {
 /// а не форма списка (`full_names[]` модель спонтанно не собирает).
 ///
 /// `cap` — потолок объектов (защита от широкого критерия вроде LIKE '%а%').
-/// Берём `cap + 1` строк, чтобы отличить «ровно cap» от «больше cap».
-/// Возвращает `(full_names ≤ cap, truncated)`. Регистр LIKE для кириллицы
-/// значим (SQLite case-insensitive только для ASCII).
+/// Останавливаемся на `cap + 1`-м подходящем объекте, чтобы отличить «ровно cap»
+/// от «больше cap». Возвращает `(full_names ≤ cap, truncated)`.
+///
+/// Совпадение проверяется в Rust, а не в SQL: SQLite сворачивает регистр только
+/// для ASCII, и кириллица `LIKE` регистрозначима. Здесь работает
+/// Unicode-регистронезависимое сравнение (см. [`LikePattern`]).
+///
+/// Адаптер «только имена» — для тестов критерия: рабочему пути нужна ещё и
+/// причина совпадения, поэтому он зовёт [`expand_object_criterion_matched`].
+#[cfg(test)]
 pub(crate) fn expand_object_criterion(
     conn: &rusqlite::Connection,
     name_like: &str,
     meta_type: Option<&str>,
     cap: usize,
 ) -> rusqlite::Result<(Vec<String>, bool)> {
+    let (rows, truncated) = expand_object_criterion_matched(conn, name_like, meta_type, cap)?;
+    Ok((rows.into_iter().map(|(fqn, _)| fqn).collect(), truncated))
+}
+
+/// Причина совпадения объекта с критерием-селектором.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MatchedBy {
+    /// Совпало имя объекта (`metadata_objects.name`).
+    Name,
+    /// Совпал синоним (`metadata_objects.synonym`) при несовпавшем имени.
+    Synonym,
+    /// Совпали и имя, и синоним — объект всё равно возвращается один раз.
+    NameAndSynonym,
+}
+
+impl MatchedBy {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            MatchedBy::Name => "name",
+            MatchedBy::Synonym => "synonym",
+            MatchedBy::NameAndSynonym => "name+synonym",
+        }
+    }
+}
+
+/// LIKE-шаблон критерия, скомпилированный в Unicode-регистронезависимый regex.
+///
+/// Семантика сохранена фактическая (SQLite `LIKE`), но регистр сворачивается
+/// по-юникодному:
+/// - `%` — произвольная последовательность символов (в том числе пустая);
+/// - `_` — ровно один Unicode-символ;
+/// - всё остальное — буквально, включая `\` (обратная косая черта НЕ экранирует);
+/// - сравнение — поиск ВНУТРИ строки, а не полное совпадение;
+/// - обе строки предварительно приводятся к NFC: имена 1С приходят в разных
+///   формах нормализации, и без этого «й» из двух кодовых точек не совпадала.
+///
+/// Сворачивание регистра делает regex (`case_insensitive`), а не SQLite
+/// `lower`/`NOCASE` — те знают только ASCII.
+pub(crate) struct LikePattern {
+    re: regex::Regex,
+}
+
+impl LikePattern {
+    pub(crate) fn new(pattern: &str) -> Result<Self, regex::Error> {
+        use unicode_normalization::UnicodeNormalization;
+        let mut src = String::with_capacity(pattern.len() * 2 + 8);
+        let mut literal = String::new();
+        for ch in pattern.nfc() {
+            match ch {
+                '%' | '_' => {
+                    if !literal.is_empty() {
+                        src.push_str(&regex::escape(&literal));
+                        literal.clear();
+                    }
+                    src.push_str(if ch == '%' { ".*" } else { "." });
+                }
+                other => literal.push(other),
+            }
+        }
+        if !literal.is_empty() {
+            src.push_str(&regex::escape(&literal));
+        }
+        // `(?s)` — `_`/`%` захватывают и перевод строки (как в SQLite).
+        let re = regex::RegexBuilder::new(&format!("(?s){src}"))
+            .case_insensitive(true)
+            .build()?;
+        Ok(Self { re })
+    }
+
+    /// Есть ли совпадение внутри `haystack` (поиск, не полное совпадение).
+    pub(crate) fn is_match(&self, haystack: &str) -> bool {
+        use unicode_normalization::UnicodeNormalization;
+        let normalized: String = haystack.nfc().collect();
+        self.re.is_match(&normalized)
+    }
+}
+
+/// Развернуть критерий в список `full_name` вместе с причиной совпадения.
+///
+/// Чтение потоковое: SQL отбирает строки по `repo='default'` (и `meta_type`,
+/// если он задан) в порядке `full_name`, совпадение по имени/синониму считается
+/// в Rust, обход останавливается на `cap + 1`-м подходящем объекте — весь
+/// `metadata_objects` в память не поднимается.
+pub(crate) fn expand_object_criterion_matched(
+    conn: &rusqlite::Connection,
+    name_like: &str,
+    meta_type: Option<&str>,
+    cap: usize,
+) -> rusqlite::Result<(Vec<(String, MatchedBy)>, bool)> {
     // meta_type канонизируем (RU→EN, как resolve_one); неизвестный тип оставляем
     // как есть — SQL просто вернёт 0 строк (критерий ни с чем не совпал).
     let canon = meta_type.map(|t| match crate::code_usages::canonical_meta_type(t) {
         Some(c) => c.to_string(),
         None => t.to_string(),
     });
-    let limit = (cap + 1) as i64;
-    let rows: Vec<String> = if let Some(mt) = &canon {
-        let mut stmt = conn.prepare(
-            "SELECT full_name FROM metadata_objects \
-             WHERE repo = 'default' AND name LIKE '%' || ?1 || '%' AND meta_type = ?2 \
-             ORDER BY full_name LIMIT ?3",
-        )?;
-        let it = stmt.query_map(rusqlite::params![name_like, mt, limit], |r| {
-            r.get::<_, String>(0)
-        })?;
-        it.collect::<rusqlite::Result<Vec<String>>>()?
-    } else {
-        let mut stmt = conn.prepare(
-            "SELECT full_name FROM metadata_objects \
-             WHERE repo = 'default' AND name LIKE '%' || ?1 || '%' \
-             ORDER BY full_name LIMIT ?2",
-        )?;
-        let it = stmt.query_map(rusqlite::params![name_like, limit], |r| {
-            r.get::<_, String>(0)
-        })?;
-        it.collect::<rusqlite::Result<Vec<String>>>()?
+    let pattern = match LikePattern::new(name_like) {
+        Ok(p) => p,
+        // Трансляция LIKE→regex не может не собраться, но паниковать в поиске
+        // незачем: невалидный шаблон = «ничего не совпало».
+        Err(_) => return Ok((Vec::new(), false)),
     };
-    let truncated = rows.len() > cap;
-    let full_names = rows.into_iter().take(cap).collect();
-    Ok((full_names, truncated))
+    let sql = if canon.is_some() {
+        "SELECT full_name, name, synonym FROM metadata_objects \
+         WHERE repo = 'default' AND meta_type = ?1 ORDER BY full_name"
+    } else {
+        "SELECT full_name, name, synonym FROM metadata_objects \
+         WHERE repo = 'default' ORDER BY full_name"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = match &canon {
+        Some(mt) => stmt.query(rusqlite::params![mt])?,
+        None => stmt.query([])?,
+    };
+    let mut out: Vec<(String, MatchedBy)> = Vec::new();
+    let mut truncated = false;
+    while let Some(row) = rows.next()? {
+        if code_index_core::storage::search_support::deadline_expired() {
+            truncated = true;
+            break;
+        }
+        let full_name: String = row.get(0)?;
+        let name: Option<String> = row.get(1)?;
+        let synonym: Option<String> = row.get(2)?;
+        let name_hit = name.as_deref().is_some_and(|n| pattern.is_match(n));
+        let synonym_hit = synonym
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .is_some_and(|s| pattern.is_match(s));
+        let matched_by = match (name_hit, synonym_hit) {
+            (true, true) => MatchedBy::NameAndSynonym,
+            (true, false) => MatchedBy::Name,
+            (false, true) => MatchedBy::Synonym,
+            // NULL и пустой синоним просто не совпадают — пропускаем строку.
+            (false, false) => continue,
+        };
+        if out.len() >= cap {
+            // Нашли `cap + 1`-й подходящий объект — набор шире потолка.
+            truncated = true;
+            break;
+        }
+        out.push((full_name, matched_by));
+    }
+    Ok((out, truncated))
 }
 
 /// Привести имя объекта к тому, как оно записано в конфигурации: `Catalog.организации`
@@ -247,13 +431,15 @@ pub(crate) fn expand_object_criterion(
 /// по ключу `full_name_key` (= lower(full_name), индекс `idx_mo_full_key`).
 pub(crate) fn resolve_object_name(conn: &rusqlite::Connection, input: &str) -> Option<String> {
     use rusqlite::OptionalExtension;
+    use unicode_normalization::UnicodeNormalization;
     if input.is_empty() {
         return None;
     }
+    let input: String = input.nfc().collect();
     let exact: Option<String> = conn
         .query_row(
             "SELECT full_name FROM metadata_objects WHERE repo = 'default' AND full_name = ?1",
-            rusqlite::params![input],
+            rusqlite::params![&input],
             |r| r.get(0),
         )
         .optional()
@@ -273,11 +459,114 @@ pub(crate) fn resolve_object_name(conn: &rusqlite::Connection, input: &str) -> O
     .flatten()
 }
 
+/// Ключ имени 1С, эквивалентный `lower(unicode_nfc(...))` в запросах к индексу.
+pub(crate) fn name_key(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    name.nfc().collect::<String>().to_lowercase()
+}
+
+/// Имя объекта для запроса и признак «объект есть в перечне»: канон из
+/// перечня, а если объекта там нет — как передали.
+pub(crate) fn resolve_object(conn: &rusqlite::Connection, input: &str) -> (String, bool) {
+    use unicode_normalization::UnicodeNormalization;
+    match resolve_object_name(conn, input) {
+        Some(name) => (name, true),
+        None => (input.nfc().collect(), false),
+    }
+}
+
 /// Имя объекта для запроса: канон из перечня, а если объекта там нет — как
-/// передали. Обёртка над [`resolve_object_name`] для мест, где нужна строка,
+/// передали. Обёртка над [`resolve_object`] для мест, где нужна строка,
 /// а не признак «нашёлся ли объект».
 pub(crate) fn canonical_object_name(conn: &rusqlite::Connection, input: &str) -> String {
-    resolve_object_name(conn, input).unwrap_or_else(|| input.to_string())
+    resolve_object(conn, input).0
+}
+
+/// Похожие имена из перечня для объекта, которого в нём нет: сначала тот же
+/// тип и начало имени, затем подстрока имени без оглядки на тип. Не больше
+/// восьми. Ловит опечатки в середине слова, напр.
+/// 'Document.РеализацияТоваровИУслуг' → 'РеализацияТоваровУслуг'
+/// (префикс 'Реализ' совпадает). Слабое место #5 прогона УТ-11.
+pub(crate) fn similar_object_names(conn: &rusqlite::Connection, full_name: &str) -> Vec<String> {
+    let (mtype, short) = match full_name.split_once('.') {
+        Some((t, n)) => (Some(t.to_string()), n.to_string()),
+        None => (None, full_name.to_string()),
+    };
+    // Сравнение по образцу идёт по ключу `full_name_key` (нижний регистр):
+    // SQLite кириллицу не сворачивает, и на различии ТОЛЬКО в регистре
+    // прежний подбор по `name LIKE` не давал ни одной подсказки — при том
+    // что объект отличается одной буквой.
+    let prefix: String = short.chars().take(6).collect::<String>().to_lowercase();
+    let like_prefix = format!("%.{}%", prefix);
+    let mut suggestions: Vec<String> = Vec::new();
+    // 1) тот же meta_type + префикс имени
+    if let Some(ref t) = mtype {
+        if let Ok(mut s) = conn.prepare(
+            "SELECT full_name FROM metadata_objects \
+             WHERE repo = 'default' AND meta_type = ?1 AND full_name_key LIKE ?2 \
+             ORDER BY name LIMIT 8",
+        ) {
+            if let Ok(rows) =
+                s.query_map(rusqlite::params![t, like_prefix], |r| r.get::<_, String>(0))
+            {
+                suggestions.extend(rows.flatten());
+            }
+        }
+    }
+    // 2) добор по подстроке имени без учёта meta_type
+    if suggestions.len() < 8 {
+        let sub: String = short.chars().take(8).collect::<String>().to_lowercase();
+        let like_sub = format!("%{}%", sub);
+        if let Ok(mut s) = conn.prepare(
+            "SELECT full_name FROM metadata_objects \
+             WHERE repo = 'default' AND full_name_key LIKE ?1 \
+             ORDER BY name LIMIT 8",
+        ) {
+            if let Ok(rows) = s.query_map(rusqlite::params![like_sub], |r| r.get::<_, String>(0)) {
+                for fqn in rows.flatten() {
+                    if !suggestions.contains(&fqn) {
+                        suggestions.push(fqn);
+                    }
+                }
+            }
+        }
+    }
+    suggestions.truncate(8);
+    suggestions
+}
+
+/// Сообщить в ответе инструмента связей, есть ли объект в перечне метаданных.
+///
+/// `found` — тот же признак, что у `get_object_profile`: строка объекта в
+/// `metadata_objects`. Когда объекта в перечне нет и ответ пуст, ноль ничего не
+/// говорит о связях — скорее всего, имя написано иначе: рядом кладутся похожие
+/// имена, а вызывающий получает текст подсказки. Непустой ответ без записи в
+/// перечне подсказкой не сопровождается: так адресуются подчинённые объекты
+/// (`Catalog.X.Command.Y` в правах ролей) и обобщённые узлы связей
+/// (`*DefinedType.X`).
+pub(crate) fn mark_object_found(
+    conn: &rusqlite::Connection,
+    result: &mut Value,
+    object: &str,
+    found: bool,
+    empty: bool,
+) -> Option<String> {
+    result["found"] = json!(found);
+    if found || !empty {
+        return None;
+    }
+    let similar = similar_object_names(conn, object);
+    let advice = if similar.is_empty() {
+        "Похожих имён в перечне нет."
+    } else {
+        "Похожие имена — в did_you_mean."
+    };
+    result["did_you_mean"] = json!(similar);
+    Some(format!(
+        "Объекта '{object}' нет в перечне метаданных индекса, поэтому пустой ответ \
+         не означает, что связей нет: проверьте тип и имя. Формат — '<Тип>.<Имя>', \
+         например 'Document.X' ('Документ.X' и 'Documents.X' приводятся к нему). {advice}"
+    ))
 }
 
 #[cfg(test)]
@@ -293,7 +582,11 @@ mod tests {
         let rows = [
             ("Catalog.НастройкиЭДО", "Catalog", "НастройкиЭДО"),
             ("Document.СообщениеЭДО", "Document", "СообщениеЭДО"),
-            ("InformationRegister.АбонентыЭДО", "InformationRegister", "АбонентыЭДО"),
+            (
+                "InformationRegister.АбонентыЭДО",
+                "InformationRegister",
+                "АбонентыЭДО",
+            ),
             ("Catalog.Контрагенты", "Catalog", "Контрагенты"),
         ];
         for (fqn, mt, nm) in rows {
@@ -340,6 +633,26 @@ mod tests {
             canonical_object_name(&conn, "*DefinedType.ЛюбаяСумма"),
             "*DefinedType.ЛюбаяСумма"
         );
+    }
+
+    #[test]
+    fn dump_folder_survives_the_trip_through_singular_type() {
+        // Формы и модули хранятся под папкой выгрузки (`FilterCriteria.X`).
+        // Имя в таком виде на входе приводится к типу (`FilterCriterion.X`), а
+        // для запроса к формам — обратно к папке, и это две разные таблицы:
+        // разойдись они, владелец, названный как в индексе, перестал бы находиться.
+        for (folder, meta_type) in crate::index_extras::ALL_OBJECT_FOLDERS {
+            assert_eq!(
+                crate::code_usages::canonical_meta_type(folder),
+                Some(*meta_type),
+                "{folder}"
+            );
+            assert_eq!(
+                meta_type_to_folder(meta_type).as_deref(),
+                Some(*folder),
+                "{meta_type}"
+            );
+        }
     }
 
     #[test]

@@ -12,9 +12,8 @@ path = "src/lib.rs"
 
 # Cargo features. По умолчанию включены только базовые XML-парсеры,
 # schema_extensions, index_extras и MCP-tools. Опциональные фичи —
-# `enrichment` (LLM-обогащение процедур терминами для FTS-поиска)
-# и в будущем `embeddings` (этап 5b) — включаются на сборке
-# `bsl-indexer` под флагом `--features enrichment[,embeddings]`.
+# `enrichment` (LLM-обогащение процедур терминами для FTS-поиска) —
+# включается на сборке `bsl-indexer` под флагом `--features enrichment`.
 #
 # Без feature `enrichment` сама таблица procedure_enrichment всё равно
 # создаётся (она занимает 0 байт пока пуста) и MCP-tool `search_terms`
@@ -26,7 +25,8 @@ enrichment = ["dep:reqwest"]
 
 [dependencies]
 # Ядро code-index — даёт типы LanguageProcessor / IndexTool / ToolContext.
-code-index-core = { path = "../code-index-core" }
+code-index-core = { path = "../code-index-core", version = "=1.19.12" }
+unicode-normalization = { workspace = true }
 
 # Парсинг исходников 1С. На Этапе 2 здесь только декларация — реальные
 # парсеры остаются в core::parser до этапа 3, когда они переедут сюда
@@ -57,6 +57,13 @@ walkdir = { workspace = true }
 # Разжатие сохранённого в базе текста модулей (`file_contents`): терм-проход
 # при смене подписи термов идёт по базе, без повторного обхода диска.
 zstd = { workspace = true }
+# Unicode-регистронезависимое сравнение критерия name_like (#30): LIKE-шаблон
+# транслируется в regex, потому что SQLite сворачивает регистр только для ASCII.
+regex = { workspace = true }
+
+# Параллельный разбор XML-слоя (объектные XML, формы, макеты): файлы
+# независимы, порядок результатов сохраняется par_iter/collect.
+rayon = { workspace = true }
 
 # CLI-парсинг для подкоманды `bsl-indexer enrich` (этап 5a).
 # Не под feature, потому что вход в подкоманду ловится в bsl-indexer/main.rs

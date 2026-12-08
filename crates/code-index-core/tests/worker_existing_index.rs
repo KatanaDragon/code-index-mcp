@@ -14,9 +14,19 @@ use std::time::Duration;
 use code_index_core::daemon_core::config::{IndexerSection, PathEntry};
 use code_index_core::daemon_core::ipc::PathStatus;
 use code_index_core::daemon_core::state::DaemonState;
-use code_index_core::daemon_core::worker::run_worker;
+use code_index_core::daemon_core::worker::{run_worker, WorkerOptions};
 use code_index_core::storage::Storage;
 use tokio::sync::broadcast;
+
+/// Обвязка воркера без очереди, процессоров языка и сброса кэша.
+fn options() -> WorkerOptions {
+    WorkerOptions {
+        initial_limiter: None,
+        indexer_section: IndexerSection::default(),
+        processor_registry: None,
+        cache_client: None,
+    }
+}
 
 /// Хеш-заглушка: по ней видно, переиндексировал ли worker файл.
 const ХЕШ_СТАРОЙ_ЗАПИСИ: &str = "hash-из-прежней-индексации";
@@ -31,6 +41,9 @@ fn entry(path: &std::path::Path) -> PathEntry {
         language: None,
         max_code_file_size_bytes: None,
         bulk_batch_threshold: None,
+        quick_window_ms: None,
+        git: None,
+        git_path: None,
     }
 }
 
@@ -59,12 +72,7 @@ fn репо_с_готовым_индексом() -> (tempfile::TempDir, PathBuf)
         .execute(
             "INSERT INTO files (path, content_hash, language, mtime, file_size) \
              VALUES (?1, ?2, 'rust', ?3, ?4)",
-            rusqlite::params![
-                "модуль.rs",
-                ХЕШ_СТАРОЙ_ЗАПИСИ,
-                mtime,
-                meta.len() as i64
-            ],
+            rusqlite::params!["модуль.rs", ХЕШ_СТАРОЙ_ЗАПИСИ, mtime, meta.len() as i64],
         )
         .unwrap();
     drop(storage);
@@ -90,13 +98,18 @@ fn поднять_worker(
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let handle = tokio::task::spawn_blocking({
         let state = state.clone();
-        move || run_worker(entry, state, shutdown_rx, stop, None, IndexerSection::default(), None, None)
+        move || run_worker(entry, state, shutdown_rx, stop, options())
     });
     (handle, state, shutdown_tx, canonical)
 }
 
 /// Дождаться статуса пути (или таймаута).
-async fn ждать_статус(state: &DaemonState, path: &PathBuf, wanted: PathStatus, limit: Duration) -> PathStatus {
+async fn ждать_статус(
+    state: &DaemonState,
+    path: &PathBuf,
+    wanted: PathStatus,
+    limit: Duration,
+) -> PathStatus {
     let до = std::time::Instant::now() + limit;
     loop {
         let статус = state
@@ -119,7 +132,13 @@ async fn готовый_индекс_не_пересобирается_и_не_�
     let (tmp, root) = репо_с_готовым_индексом();
     let (handle, state, shutdown_tx, canonical) = поднять_worker(&root);
 
-    let статус = ждать_статус(&state, &canonical, PathStatus::Ready, Duration::from_secs(30)).await;
+    let статус = ждать_статус(
+        &state,
+        &canonical,
+        PathStatus::Ready,
+        Duration::from_secs(30),
+    )
+    .await;
     assert_eq!(
         статус,
         PathStatus::Ready,
@@ -134,9 +153,16 @@ async fn готовый_индекс_не_пересобирается_и_не_�
     let storage = Storage::open_file_readonly(&root.join(".code-index").join("index.db")).unwrap();
     let хеш: String = storage
         .conn()
-        .query_row("SELECT content_hash FROM files WHERE path = 'модуль.rs'", [], |r| r.get(0))
+        .query_row(
+            "SELECT content_hash FROM files WHERE path = 'модуль.rs'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
-    assert_eq!(хеш, ХЕШ_СТАРОЙ_ЗАПИСИ, "файл переиндексирован — базе не поверили");
+    assert_eq!(
+        хеш, ХЕШ_СТАРОЙ_ЗАПИСИ,
+        "файл переиндексирован — базе не поверили"
+    );
 
     let _ = shutdown_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(10), handle).await;
@@ -180,11 +206,21 @@ async fn отсутствующий_корень_останавливает_work
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let handle = tokio::task::spawn_blocking({
         let state = state.clone();
-        move || run_worker(e, state, shutdown_rx, stop, None, IndexerSection::default(), None, None)
+        move || run_worker(e, state, shutdown_rx, stop, options())
     });
 
-    let статус = ждать_статус(&state, &canonical, PathStatus::Error, Duration::from_secs(30)).await;
-    assert_eq!(статус, PathStatus::Error, "отсутствующий корень — ошибка пути");
+    let статус = ждать_статус(
+        &state,
+        &canonical,
+        PathStatus::Error,
+        Duration::from_secs(30),
+    )
+    .await;
+    assert_eq!(
+        статус,
+        PathStatus::Error,
+        "отсутствующий корень — ошибка пути"
+    );
 
     // Главное — индекс не тронут: запись на месте. Проверяем ДО разбора причины,
     // потому что именно вытирание базы и есть тот ущерб, ради которого стоит
@@ -226,8 +262,18 @@ async fn нечитаемая_база_называет_причину_и_не_�
     std::fs::write(&db, мусор).unwrap();
 
     let (handle, state, _shutdown_tx, canonical) = поднять_worker(&root);
-    let статус = ждать_статус(&state, &canonical, PathStatus::Error, Duration::from_secs(60)).await;
-    assert_eq!(статус, PathStatus::Error, "нечитаемая база — это ошибка пути");
+    let статус = ждать_статус(
+        &state,
+        &canonical,
+        PathStatus::Error,
+        Duration::from_secs(60),
+    )
+    .await;
+    assert_eq!(
+        статус,
+        PathStatus::Error,
+        "нечитаемая база — это ошибка пути"
+    );
 
     let причина = state
         .get(&canonical)

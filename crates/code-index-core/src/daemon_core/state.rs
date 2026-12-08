@@ -4,14 +4,31 @@
 // indexer и HTTP-сервер видели одни и те же данные.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
+use jiff::{tz::Offset, Timestamp};
 use tokio::sync::RwLock;
 
 use super::config::PathEntry;
 use super::ipc::{PathHealth, PathStatus, Progress};
+
+pub(super) fn utc_rfc3339(timestamp: Timestamp) -> String {
+    let nanos = timestamp.subsec_nanosecond();
+    // Сохраняем прежнее представление RFC 3339: +00:00 и 0, 3, 6 или 9 знаков.
+    let precision = if nanos == 0 {
+        0
+    } else if nanos % 1_000_000 == 0 {
+        3
+    } else if nanos % 1_000 == 0 {
+        6
+    } else {
+        9
+    };
+    let utc = timestamp.display_with_offset(Offset::UTC);
+    format!("{utc:.precision$}")
+}
 
 /// Разделяемое состояние, которое демон держит в памяти.
 #[derive(Clone)]
@@ -43,6 +60,7 @@ struct DaemonStateInner {
 struct EntrySig {
     index_dir: Option<PathBuf>,
     debounce_ms: Option<u64>,
+    quick_window_ms: Option<u64>,
     batch_ms: Option<u64>,
     language: Option<String>,
     max_code_file_size_bytes: Option<usize>,
@@ -54,6 +72,7 @@ impl EntrySig {
         Self {
             index_dir: entry.index_dir.clone(),
             debounce_ms: entry.debounce_ms,
+            quick_window_ms: entry.quick_window_ms,
             batch_ms: entry.batch_ms,
             language: entry.language.clone(),
             max_code_file_size_bytes: entry.max_code_file_size_bytes,
@@ -120,9 +139,9 @@ pub struct PathPulse {
 
 impl DaemonState {
     pub fn new() -> Self {
-        let now = SystemTime::now();
-        let started_at_unix = now.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let started_at_rfc3339 = chrono::DateTime::<chrono::Utc>::from(now).to_rfc3339();
+        let now = Timestamp::now();
+        let started_at_unix = now.as_second().max(0) as u64;
+        let started_at_rfc3339 = utc_rfc3339(now);
         Self {
             inner: Arc::new(RwLock::new(DaemonStateInner {
                 started_at_unix,
@@ -191,22 +210,22 @@ impl DaemonState {
     /// Запомнить поток, который ведёт эту папку. Вызывается самим рабочим
     /// потоком в начале работы: по этой отметке строка состояния демона
     /// узнаёт, каким этапом папка занята прямо сейчас.
-    pub async fn note_worker_thread(&self, path: &PathBuf) {
+    pub async fn note_worker_thread(&self, path: &Path) {
         let mut guard = self.inner.write().await;
-        let entry = guard.paths.entry(path.clone()).or_default();
+        let entry = guard.paths.entry(path.to_path_buf()).or_default();
         entry.worker_thread = Some(std::thread::current().id());
     }
 
     /// Выставить статус папки. Используется фоновыми задачами демона.
-    pub async fn set_status(&self, path: &PathBuf, status: PathStatus) {
+    pub async fn set_status(&self, path: &Path, status: PathStatus) {
         let mut guard = self.inner.write().await;
-        let entry = guard.paths.entry(path.clone()).or_default();
+        let entry = guard.paths.entry(path.to_path_buf()).or_default();
         entry.status = status;
         entry.error = None;
         entry.changed_at = Instant::now();
         if status == PathStatus::Ready {
             entry.progress = None;
-            entry.last_ready_at = Some(chrono::Utc::now().to_rfc3339());
+            entry.last_ready_at = Some(utc_rfc3339(Timestamp::now()));
         }
     }
 
@@ -226,9 +245,9 @@ impl DaemonState {
     }
 
     /// Зафиксировать ошибку индексации папки.
-    pub async fn set_error(&self, path: &PathBuf, message: impl Into<String>) {
+    pub async fn set_error(&self, path: &Path, message: impl Into<String>) {
         let mut guard = self.inner.write().await;
-        let entry = guard.paths.entry(path.clone()).or_default();
+        let entry = guard.paths.entry(path.to_path_buf()).or_default();
         entry.status = PathStatus::Error;
         entry.progress = None;
         entry.error = Some(message.into());
@@ -299,6 +318,18 @@ impl Default for DaemonState {
 mod tests {
     use super::*;
 
+    #[test]
+    fn health_timestamps_keep_rfc3339_precision_and_utc_offset() {
+        for (nanos, expected) in [
+            (0, "1970-01-01T00:00:00+00:00"),
+            (120_000_000, "1970-01-01T00:00:00.120+00:00"),
+            (120_340_000, "1970-01-01T00:00:00.120340+00:00"),
+            (120_340_560, "1970-01-01T00:00:00.120340560+00:00"),
+        ] {
+            assert_eq!(utc_rfc3339(Timestamp::new(0, nanos).unwrap()), expected);
+        }
+    }
+
     /// Минимальная запись `[[paths]]` для тестов состояния.
     fn entry(path: impl AsRef<std::path::Path>) -> PathEntry {
         PathEntry {
@@ -310,6 +341,9 @@ mod tests {
             language: None,
             max_code_file_size_bytes: None,
             bulk_batch_threshold: None,
+            quick_window_ms: None,
+            git: None,
+            git_path: None,
         }
     }
 
@@ -325,20 +359,20 @@ mod tests {
     #[tokio::test]
     async fn apply_config_tracks_diff() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let (a, b, c) = (tmp.path().join("a"), tmp.path().join("b"), tmp.path().join("c"));
+        let (a, b, c) = (
+            tmp.path().join("a"),
+            tmp.path().join("b"),
+            tmp.path().join("c"),
+        );
         let st = DaemonState::new();
 
-        let out = st
-            .apply_config(&[entry(&a), entry(&b)])
-            .await;
+        let out = st.apply_config(&[entry(&a), entry(&b)]).await;
         assert_eq!(out.added.len(), 2);
         assert_eq!(out.removed.len(), 0);
         assert_eq!(out.changed.len(), 0);
         assert_eq!(out.unchanged.len(), 0);
 
-        let out = st
-            .apply_config(&[entry(&b), entry(&c)])
-            .await;
+        let out = st.apply_config(&[entry(&b), entry(&c)]).await;
         assert_eq!(out.added, vec![key(&c)]);
         assert_eq!(out.removed, vec![key(&a)]);
         assert_eq!(out.changed.len(), 0);
@@ -356,7 +390,11 @@ mod tests {
         st.apply_config(&[entry(&repo)]).await;
 
         let same = st.apply_config(&[entry(&repo)]).await;
-        assert!(same.changed.is_empty(), "без правок путь не менялся: {:?}", same.changed);
+        assert!(
+            same.changed.is_empty(),
+            "без правок путь не менялся: {:?}",
+            same.changed
+        );
         assert_eq!(same.unchanged, vec![key(&repo)]);
 
         let mut moved = entry(&repo);
@@ -385,7 +423,11 @@ mod tests {
         let mut renamed = entry(&repo);
         renamed.alias = Some("widgets".into());
         let out = st.apply_config(&[renamed]).await;
-        assert!(out.changed.is_empty(), "alias не влияет на воркер: {:?}", out.changed);
+        assert!(
+            out.changed.is_empty(),
+            "alias не влияет на воркер: {:?}",
+            out.changed
+        );
         assert_eq!(out.unchanged, vec![key(&repo)]);
     }
 

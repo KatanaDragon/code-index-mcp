@@ -30,7 +30,7 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use code_index_core::extension::{IndexTool, ToolContext};
-use code_index_core::mcp::cap::{next_call_hint, page_by_bytes, resolve_request_budget};
+use code_index_core::mcp::cap::{next_call_hint, page_window, resolve_request_budget};
 use rusqlite::params;
 use serde_json::{json, Map, Value};
 
@@ -70,6 +70,9 @@ impl IndexTool for GetDataLinksTool {
          не 'both'); часто вместо перебора страниц дешевле сузить запрос по виду \
          связи, глядя на счётчики. Обход прерывается по времени: при этом в \
          ответе walk_stopped_by_time, а собранное отдаётся. \
+         found показывает наличие имени в перечне метаданных. У узлов вне \
+         перечня тоже бывают рёбра. При отсутствии имени и рёбер в обе стороны \
+         похожие имена приводятся в did_you_mean. \
          For BSL/1C repositories only."
     }
 
@@ -147,7 +150,10 @@ impl IndexTool for GetDataLinksTool {
                 .and_then(|v| v.as_i64())
                 .unwrap_or(DEFAULT_LIMIT)
                 .clamp(1, MAX_LIMIT);
-            let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let offset = args
+                .get("offset")
+                .and_then(|v| v.as_u64())
+                .map_or(0, |value| usize::try_from(value).unwrap_or(usize::MAX));
             let budget = resolve_request_budget(
                 args.get("max_response_bytes")
                     .and_then(|v| v.as_u64())
@@ -174,7 +180,7 @@ impl IndexTool for GetDataLinksTool {
             // точное сравнение промахивалось молча, и ответ «на объект никто не
             // ссылается» выглядел содержательным выводом. Дальше обход идёт по
             // каноническим значениям из самой базы, поэтому резолв нужен один раз.
-            let object = crate::tools::canonical_object_name(conn, &object);
+            let (object, found) = crate::tools::resolve_object(conn, &object);
 
             // Прерывание по времени: обход сам смотрит на часы между шагами, а
             // прерыватель страхует от одиночного долгого запроса внутри шага.
@@ -188,7 +194,11 @@ impl IndexTool for GetDataLinksTool {
             let both = direction == "both";
             // При двух направлениях бюджет делится: иначе первое направление
             // съедает его целиком и второе приходит пустым.
-            let share = if both { budget.applied / 2 } else { budget.applied };
+            let share = if both {
+                budget.applied / 2
+            } else {
+                budget.applied
+            };
 
             let mut result = json!({
                 "object": object,
@@ -199,13 +209,15 @@ impl IndexTool for GetDataLinksTool {
             let mut hints: Vec<String> = Vec::new();
             let mut stopped_by_time = false;
             let mut edges_capped = false;
+            let mut edges_total = 0;
+            let cap = walk_cap(limit, offset, depth);
 
             for dir in [Direction::Out, Direction::In] {
                 let key = dir.key();
                 if !(both || direction == key) {
                     continue;
                 }
-                let walk = match walk_links(conn, &object, depth, &dir, limit, deadline) {
+                let walk = match walk_links(conn, &object, depth, &dir, cap, deadline) {
                     Ok(w) => w,
                     Err(e) => {
                         timer.abort();
@@ -218,13 +230,19 @@ impl IndexTool for GetDataLinksTool {
                 edges_capped |= walk.edges_capped;
 
                 let total = walk.total();
+                edges_total += total;
                 let total_partial = walk.total_is_partial();
-                let mut page = page_by_bytes(walk.edges, offset, share);
+                // Страница — не больше `limit` рёбер после `offset`, дальше её
+                // режет бюджет ответа.
+                let mut page = page_window(walk.edges, offset, limit as usize, share);
                 let shown = page.shown;
                 // Полное число берём у обхода, а не у страницы: страница видит
                 // лишь собранные рёбра и объявила бы конец набора раньше срока.
                 page.total = total;
-                page.has_more = offset + shown < total;
+                // Для неполного обхода total — нижняя граница. Ребро,
+                // собранное после конца страницы, подтверждает продолжение.
+                // Пустая страница не должна предлагать то же смещение.
+                page.has_more = shown > 0 && offset + shown < total;
                 let items = std::mem::take(&mut page.items);
                 if let Some(obj) = result.as_object_mut() {
                     obj.insert(key.to_string(), Value::Array(items));
@@ -244,6 +262,7 @@ impl IndexTool for GetDataLinksTool {
                             ("object", json!(&object)),
                             ("direction", json!(key)),
                             ("depth", json!(depth)),
+                            ("limit", json!(limit)),
                             ("offset", json!(offset + shown)),
                         ],
                     );
@@ -256,6 +275,19 @@ impl IndexTool for GetDataLinksTool {
             }
             timer.abort();
 
+            // У узла вне перечня рёбра могут идти только в другом направлении.
+            let suggest = !found
+                && edges_total == 0
+                && !stopped_by_time
+                && !edges_capped
+                && (both || matches!(has_incident_edges(conn, &object), Ok(false)));
+            hints.extend(crate::tools::mark_object_found(
+                conn,
+                &mut result,
+                &object,
+                found,
+                suggest,
+            ));
             if let Some(obj) = result.as_object_mut() {
                 if stopped_by_time {
                     obj.insert("walk_stopped_by_time".to_string(), json!(true));
@@ -270,7 +302,7 @@ impl IndexTool for GetDataLinksTool {
                     hints.push(format!(
                         "Обход остановлен на {} рёбрах — столько в один ответ всё равно не уходит. \
                          Уменьшите depth или разбирайте по видам связи.",
-                        MAX_WALK_EDGES
+                        cap
                     ));
                 }
                 if !hints.is_empty() {
@@ -289,6 +321,15 @@ impl IndexTool for GetDataLinksTool {
 enum Direction {
     Out,
     In,
+}
+
+fn has_incident_edges(conn: &rusqlite::Connection, object: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM data_links WHERE repo = 'default' AND from_object = ?1) \
+             OR EXISTS(SELECT 1 FROM data_links WHERE repo = 'default' AND to_object = ?1)",
+        params![object],
+        |r| r.get(0),
+    )
 }
 
 impl Direction {
@@ -342,19 +383,30 @@ impl Walk {
     }
 }
 
+/// Обход собирает страницу и запас до `limit × 10` для счётчиков.
+/// При глубине больше 1 точный total может быть неизвестен, поэтому нужно
+/// проверить ещё одно ребро за страницей в пределах общего потолка.
+fn walk_cap(limit: i64, offset: usize, depth: i64) -> usize {
+    let limit = limit.max(1) as usize;
+    offset
+        .saturating_add(limit)
+        .saturating_add(usize::from(depth > 1))
+        .max(limit * 10)
+        .min(MAX_WALK_EDGES)
+}
+
 /// Обойти окрестность объекта поиском в ширину, разворачивая каждый узел ровно
 /// один раз. Прежний рекурсивный запрос шёл по путям, а не по узлам, и на
 /// плотном графе не заканчивался за разумное время.
 ///
-/// `limit` ограничивает число рёбер, которое собирается на одном уровне
-/// сверх необходимого: обход всё равно останавливается по времени, по потолку
-/// рёбер или по исчерпании графа.
+/// Обход останавливается по времени, на `cap` собранных рёбрах (см.
+/// [`walk_cap`]) или по исчерпании графа.
 fn walk_links(
     conn: &rusqlite::Connection,
     object: &str,
     depth: i64,
     dir: &Direction,
-    limit: i64,
+    cap: usize,
     deadline: Instant,
 ) -> rusqlite::Result<Walk> {
     let mut stmt = conn.prepare(dir.sql())?;
@@ -368,9 +420,7 @@ fn walk_links(
     visited.insert(object.to_string());
     queue.push_back((object.to_string(), 0));
 
-    // Потолок числа рёбер: запрошенный limit — нижняя граница (страница не
-    // должна оказаться короче запрошенного), общий потолок — верхняя.
-    let cap = (limit.max(1) as usize * 10).clamp(limit.max(1) as usize, MAX_WALK_EDGES);
+    let cap = cap.max(1);
 
     while let Some((node, node_depth)) = queue.pop_front() {
         if node_depth >= depth {
@@ -430,7 +480,9 @@ fn walk_links(
     // там либо собрано всё (обход дошёл до конца), либо число неполное.
     let exact_total = if depth == 1 && (edges_capped || stopped_by_time) {
         let count_sql = match dir {
-            Direction::Out => "SELECT COUNT(*) FROM data_links WHERE repo = ?1 AND from_object = ?2",
+            Direction::Out => {
+                "SELECT COUNT(*) FROM data_links WHERE repo = ?1 AND from_object = ?2"
+            }
             Direction::In => "SELECT COUNT(*) FROM data_links WHERE repo = ?1 AND to_object = ?2",
         };
         let exact: i64 = conn.query_row(count_sql, params!["default", object], |r| r.get(0))?;
@@ -439,7 +491,13 @@ fn walk_links(
         None
     };
 
-    Ok(Walk { edges, by_kind, stopped_by_time, edges_capped, exact_total })
+    Ok(Walk {
+        edges,
+        by_kind,
+        stopped_by_time,
+        edges_capped,
+        exact_total,
+    })
 }
 
 #[cfg(test)]
@@ -491,7 +549,11 @@ mod tests {
         link(&conn, "*CatalogRef", "Хвост", "Catalog.Z", "attr", false);
 
         let w = walk_links(&conn, "Document.X", 3, &Direction::Out, 100, far_deadline()).unwrap();
-        assert_eq!(w.edges.len(), 1, "обобщённая ссылка дальше не разворачивается");
+        assert_eq!(
+            w.edges.len(),
+            1,
+            "обобщённая ссылка дальше не разворачивается"
+        );
     }
 
     #[test]
@@ -510,10 +572,32 @@ mod tests {
     #[test]
     fn incoming_direction_walks_backwards() {
         let conn = mem();
-        link(&conn, "Document.Заказ", "Партнёр", "Catalog.Партнёры", "attr", false);
-        link(&conn, "Document.Счёт", "Партнёр", "Catalog.Партнёры", "attr", false);
+        link(
+            &conn,
+            "Document.Заказ",
+            "Партнёр",
+            "Catalog.Партнёры",
+            "attr",
+            false,
+        );
+        link(
+            &conn,
+            "Document.Счёт",
+            "Партнёр",
+            "Catalog.Партнёры",
+            "attr",
+            false,
+        );
 
-        let w = walk_links(&conn, "Catalog.Партнёры", 1, &Direction::In, 100, far_deadline()).unwrap();
+        let w = walk_links(
+            &conn,
+            "Catalog.Партнёры",
+            1,
+            &Direction::In,
+            100,
+            far_deadline(),
+        )
+        .unwrap();
         assert_eq!(w.edges.len(), 2, "оба ссылающихся документа найдены");
     }
 
@@ -532,10 +616,25 @@ mod tests {
     fn edge_cap_stops_the_walk() {
         let conn = mem();
         for i in 0..50 {
-            link(&conn, "Catalog.Центр", &format!("Реквизит{}", i), &format!("Catalog.Ц{}", i), "attr", false);
+            link(
+                &conn,
+                "Catalog.Центр",
+                &format!("Реквизит{}", i),
+                &format!("Catalog.Ц{}", i),
+                "attr",
+                false,
+            );
         }
         // limit=1 → потолок обхода 10 рёбер (limit × 10).
-        let w = walk_links(&conn, "Catalog.Центр", 1, &Direction::Out, 1, far_deadline()).unwrap();
+        let w = walk_links(
+            &conn,
+            "Catalog.Центр",
+            1,
+            &Direction::Out,
+            walk_cap(1, 0, 1),
+            far_deadline(),
+        )
+        .unwrap();
         assert!(w.edges_capped);
         assert_eq!(w.edges.len(), 10);
         // На глубине 1 полное число известно точно, поэтому «неполным» оно не
@@ -545,19 +644,125 @@ mod tests {
     }
 
     #[test]
+    fn walk_cap_covers_the_requested_page() {
+        assert_eq!(walk_cap(100, 0, 1), 1_000);
+        // Страница за пределами limit × 10 — обход собирает рёбра до её конца.
+        assert_eq!(walk_cap(100, 1_500, 1), 1_600);
+        assert_eq!(walk_cap(1, 30, 1), 31);
+        assert_eq!(walk_cap(1_000, 50_000, 2), MAX_WALK_EDGES);
+        assert_eq!(walk_cap(1_000, usize::MAX, 2), MAX_WALK_EDGES);
+
+        let conn = mem();
+        for i in 0..50 {
+            link(
+                &conn,
+                "Catalog.Центр",
+                &format!("Реквизит{}", i),
+                &format!("Catalog.Ц{}", i),
+                "attr",
+                false,
+            );
+        }
+        let w = walk_links(
+            &conn,
+            "Catalog.Центр",
+            1,
+            &Direction::Out,
+            walk_cap(2, 40, 1),
+            far_deadline(),
+        )
+        .unwrap();
+        // Прежний потолок limit × 10 = 20 оставил бы страницу 40..42 пустой.
+        assert_eq!(
+            w.edges.len(),
+            42,
+            "рёбра страницы offset=40, limit=2 собраны"
+        );
+    }
+
+    #[test]
+    fn deep_walk_detects_continuation_after_a_full_page() {
+        let conn = mem();
+        link(
+            &conn,
+            "Catalog.Root",
+            "Branch",
+            "Catalog.Branch",
+            "attr",
+            false,
+        );
+        for i in 0..10 {
+            link(
+                &conn,
+                "Catalog.Branch",
+                &format!("Field{i}"),
+                &format!("Catalog.Leaf{i}"),
+                "attr",
+                false,
+            );
+        }
+
+        let walk = |offset| {
+            walk_links(
+                &conn,
+                "Catalog.Root",
+                2,
+                &Direction::Out,
+                walk_cap(1, offset, 2),
+                far_deadline(),
+            )
+            .unwrap()
+        };
+        // На странице offset=9 лежит десятое ребро, но есть и одиннадцатое.
+        let before_last = walk(9);
+        assert!(before_last.total_is_partial());
+        assert_eq!(before_last.total(), 11);
+
+        let last = walk(10);
+        assert!(!last.total_is_partial());
+        assert_eq!(last.total(), 11);
+        assert_eq!(last.edges[10]["depth"], 2);
+    }
+
+    #[test]
     fn partial_total_is_marked_deeper_than_one() {
         let conn = mem();
         // Цепочка вширь: на глубине 2 обход упрётся в потолок, а точного числа
         // рёбер окрестности дёшево не получить — значит число неполное.
         for i in 0..30 {
-            link(&conn, "Catalog.Корень", &format!("Р{}", i), &format!("Catalog.У{}", i), "attr", false);
+            link(
+                &conn,
+                "Catalog.Корень",
+                &format!("Р{}", i),
+                &format!("Catalog.У{}", i),
+                "attr",
+                false,
+            );
             for j in 0..5 {
-                link(&conn, &format!("Catalog.У{}", i), &format!("П{}", j), &format!("Catalog.Л{}_{}", i, j), "attr", false);
+                link(
+                    &conn,
+                    &format!("Catalog.У{}", i),
+                    &format!("П{}", j),
+                    &format!("Catalog.Л{}_{}", i, j),
+                    "attr",
+                    false,
+                );
             }
         }
-        let w = walk_links(&conn, "Catalog.Корень", 2, &Direction::Out, 2, far_deadline()).unwrap();
+        let w = walk_links(
+            &conn,
+            "Catalog.Корень",
+            2,
+            &Direction::Out,
+            2,
+            far_deadline(),
+        )
+        .unwrap();
         assert!(w.edges_capped, "потолок обхода сработал");
-        assert!(w.total_is_partial(), "на глубине >1 число рёбер помечается неполным");
+        assert!(
+            w.total_is_partial(),
+            "на глубине >1 число рёбер помечается неполным"
+        );
         assert_eq!(w.total(), w.edges.len());
     }
 }

@@ -1,7 +1,7 @@
-use serde::{Deserialize, Serialize};
-use std::path::Path;
 use anyhow::Result;
 use globset::{Glob, GlobSet, GlobSetBuilder};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 /// Конфигурация индексатора для проекта
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,6 +153,15 @@ pub struct IndexConfig {
     #[serde(default = "default_debounce_ms")]
     pub debounce_ms: u64,
 
+    /// Окно одиночной правки наблюдателя в миллисекундах.
+    ///
+    /// После первого события watcher ждёт `quick_window_ms` тишины: если за
+    /// это время не пришло событие по другому файлу — пачка закрывается сразу,
+    /// не дожидаясь полной тишины `debounce_ms`. По умолчанию 50 мс. 0 —
+    /// одиночный режим выключен, всегда пауза `debounce_ms`.
+    #[serde(default = "default_quick_window_ms")]
+    pub quick_window_ms: u64,
+
     /// Потолок накопления пачки изменений для наблюдателя, в миллисекундах.
     ///
     /// Обычно сбор заканчивается тишиной (`debounce_ms`) — тогда число
@@ -189,6 +198,18 @@ pub struct IndexConfig {
     /// По умолчанию 30 секунд.
     #[serde(default = "default_flush_interval")]
     pub flush_interval_sec: u64,
+
+    /// Отложить сборку полнотекстового поиска на конец массовой загрузки.
+    ///
+    /// Демон ставит `true`: ядро не тратит время на токенизацию текста внутри
+    /// фазы записи и на rebuild FTS функций/классов в `finish_bulk_load`, а
+    /// объявляет папку готовой раньше; полнотекст собирается после надстройки
+    /// (`Storage::build_fts_deferred`), и до тех пор `search_*` закрыты флагом
+    /// `fts_build_pending`. Инструменты ядра (`get_*`, `grep_*`, `read_file`)
+    /// работают всё это время. По умолчанию `false` — CLI и тесты собирают
+    /// полнотекст синхронно, как раньше.
+    #[serde(default)]
+    pub defer_fts: bool,
 }
 
 fn default_storage_mode() -> String {
@@ -205,6 +226,10 @@ fn default_memory_estimate_factor() -> f32 {
 
 fn default_debounce_ms() -> u64 {
     1500
+}
+
+fn default_quick_window_ms() -> u64 {
+    50
 }
 
 fn default_batch_ms() -> u64 {
@@ -278,9 +303,11 @@ impl Default for IndexConfig {
             memory_max_percent: default_memory_max_percent(),
             memory_estimate_factor: default_memory_estimate_factor(),
             debounce_ms: default_debounce_ms(),
+            quick_window_ms: default_quick_window_ms(),
             batch_ms: default_batch_ms(),
             bulk_batch_threshold: default_bulk_batch_threshold(),
             flush_interval_sec: default_flush_interval(),
+            defer_fts: false,
         }
     }
 }
@@ -309,7 +336,7 @@ impl IndexConfig {
     }
 
     pub fn save_to_dir(&self, config_dir: &Path) -> Result<()> {
-        std::fs::create_dir_all(&config_dir)?;
+        std::fs::create_dir_all(config_dir)?;
         let config_path = config_dir.join("config.json");
         let content = serde_json::to_string_pretty(self)?;
         std::fs::write(config_path, content)?;
@@ -344,8 +371,7 @@ impl IndexConfig {
     /// Проверить, нужно ли исключить директорию
     pub fn is_excluded_dir(&self, dir_name: &str) -> bool {
         use crate::indexer::file_types::EXCLUDE_DIRS;
-        EXCLUDE_DIRS.contains(&dir_name)
-            || self.exclude_dirs.iter().any(|d| d == dir_name)
+        EXCLUDE_DIRS.contains(&dir_name) || self.exclude_dirs.iter().any(|d| d == dir_name)
     }
 
     /// Скомпилировать GlobSet из exclude_file_patterns для последующего быстрого матчинга.
@@ -355,9 +381,15 @@ impl IndexConfig {
         let mut builder = GlobSetBuilder::new();
         for pat in &self.exclude_file_patterns {
             match Glob::new(pat) {
-                Ok(g) => { builder.add(g); }
+                Ok(g) => {
+                    builder.add(g);
+                }
                 Err(e) => {
-                    tracing::warn!("[config] некорректный exclude_file_pattern '{}': {}", pat, e);
+                    tracing::warn!(
+                        "[config] некорректный exclude_file_pattern '{}': {}",
+                        pat,
+                        e
+                    );
                 }
             }
         }

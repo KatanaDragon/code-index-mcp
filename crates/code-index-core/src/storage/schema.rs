@@ -3,6 +3,7 @@ pub const INDEXES_SQL: &str = "
 CREATE INDEX IF NOT EXISTS idx_files_path         ON files(path);
 CREATE INDEX IF NOT EXISTS idx_files_hash         ON files(content_hash);
 CREATE INDEX IF NOT EXISTS idx_functions_name     ON functions(name);
+CREATE INDEX IF NOT EXISTS idx_functions_name_nfc ON functions(unicode_nfc(name));
 CREATE INDEX IF NOT EXISTS idx_functions_qname    ON functions(qualified_name);
 CREATE INDEX IF NOT EXISTS idx_functions_file     ON functions(file_id);
 CREATE INDEX IF NOT EXISTS idx_classes_name       ON classes(name);
@@ -177,13 +178,15 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts_text_files USING fts5(
 /// Используется при массовой первичной загрузке — индексы создаются после INSERT,
 /// что значительно ускоряет процесс (один проход вместо инкрементальных обновлений).
 pub fn initialize_tables_only(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-    conn.execute_batch("
+    conn.execute_batch(
+        "
         PRAGMA journal_mode=WAL;
         PRAGMA synchronous=NORMAL;
         PRAGMA foreign_keys=ON;
         PRAGMA cache_size=-64000;
         PRAGMA mmap_size=268435456;
-    ")?;
+    ",
+    )?;
     // Только таблицы + FTS-виртуальные таблицы — без INDEXES_SQL и TRIGGERS_SQL
     conn.execute_batch(SQL_SCHEMA)?;
     // Цепочку миграций зовём одной точкой — иначе этот путь снова начнёт
@@ -252,6 +255,21 @@ fn migrate_v7(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
 /// Ключ отметки «массовая загрузка не завершена» в таблице `index_state`.
 pub const BULK_IN_PROGRESS_KEY: &str = "bulk_load_in_progress";
 
+/// Ключ отметки «слой надстройки дошёл до конца» в `index_state`.
+///
+/// Снимается на время полного пересбора надстройки расширением и выставляется
+/// после его завершения. Отсутствие ключа читается как «завершён»: базы
+/// прежних версий и репозитории без надстройки не должны считаться оборванными.
+pub const EXTRAS_BUILD_COMPLETE_KEY: &str = "extras_build_complete";
+
+/// Ключ отметки «полнотекстовый поиск ещё не собран» в `index_state`.
+///
+/// Ставится массовой загрузкой, когда ядро намеренно отложило наполнение FTS
+/// (`IndexConfig::defer_fts`) ради ранней готовности: остальные инструменты
+/// отвечают, а `search_function`/`search_class`/`search_text` закрыты до конца
+/// сборки. Снимается в [`crate::storage::Storage::build_fts_deferred`].
+pub const FTS_BUILD_PENDING_KEY: &str = "fts_build_pending";
+
 /// Осталась ли в базе отметка о незавершённой массовой загрузке.
 ///
 /// Отсутствие таблицы (база от прежней версии) читается как «отметки нет»:
@@ -264,6 +282,77 @@ pub fn bulk_load_in_progress(conn: &rusqlite::Connection) -> bool {
     )
     .unwrap_or(0)
         == 1
+}
+
+/// Номер версии данных, которые собирает ТЕКУЩИЙ бинарник.
+///
+/// Это НЕ `CARGO_PKG_VERSION`: номер поднимается вручную и только тогда, когда
+/// правка меняет СОСТАВ или РАЗБОР собираемых данных — новая таблица надстройки,
+/// новый разбор, изменившийся смысл колонки. Правки слоя выдачи номер не трогают.
+///
+/// Значение 1 выбрано так, что все базы, собранные прежними версиями, читаются
+/// как версия 0 и объявляются устаревшими. Это решение владельца, а не следствие
+/// сравнения номеров.
+///
+/// 2 — состав графа вызовов и обращений изменился: у платформенных рёбер
+/// (события форм, подписки, перехваты расширений) появился адрес цели, вызовы
+/// глобальных функций платформы выделены в отдельный класс `platform`, а
+/// обращения к макетам и общим картинкам записываются в `metadata_code_usages`
+/// новыми видами. Схема таблиц при этом не менялась, поэтому база версии 1
+/// читается, — но граф в ней собран по прежним правилам, и инструменты ответят
+/// по ней «вызывающих нет» там, где привязка есть. Такую базу нужно один раз
+/// пересобрать: `index --force`.
+///
+/// 4 — в `data_links` появился вид `metadata_property`: ссылки из свойств
+/// метаданных (`<MainDataCompositionSchema>` отчёта → его макет). База версии 3
+/// читается, но в ней этих рёбер нет, и макеты регламентированных отчётов
+/// попадают в список неиспользуемых объектов — пересобрать: `index --force`.
+/// 5 — подписки сохраняют наборы типов, состав определяемых типов и владельца
+/// конфигурации; глубокие области выгрузки больше не отсекаются.
+/// 6 — имена 1С, полученные из путей, записываются в NFC. Для восстановления
+/// пропущенных структур и связей на выгрузках с NFD нужен полный пересбор.
+/// 7 — изменился разбор модулей и состав графа: маркеры `#Вставка`/`#Удаление`
+/// затираются до разбора (#42), соседние строковые литералы склеиваются, а
+/// аннотации и директива перед методом собираются вместе (#45); английский
+/// вариант языка распознаётся в графе вызовов, макетах и `posting_map` (#43, #44).
+/// База версии 6 читается, но собрана по прежним правилам: методы с маркерами или
+/// соседними литералами могли пропасть, переопределения и директивы — потеряться.
+/// Пересобрать: `index --force`.
+/// 8 — форма с именем `Form` больше не даёт фантомную форму `Form.xml`, а её
+/// модуль находит владельца: в перечень модулей попадает модуль формы, события
+/// форм, включая общие, связываются с обработчиками. Индекс прав ролей
+/// дополнен настройками, явными запретами и признаком RLS. База версии 7
+/// читается, для новых сведений требуется `index --force`.
+/// 9 — граф вызовов адресует вызов общего модуля через переменную
+/// (`Модуль = ОбщийМодуль("Имя"); Модуль.Метод()`): такие рёбра получают адрес и
+/// остаются в графе, у процедуры появляются вызывающие. База версии 8 читается,
+/// но этих рёбер в ней нет — пересобрать: `index --force`.
+/// 10 — у вызовов методов результата выражения в BSL сохраняется вид
+/// получателя, включая прямой вызов через фабрику общего модуля.
+/// База версии 9 читается, для исправления графа BSL нужен `index --force`.
+/// 11 — исправлены владельцы модулей и форм в обоих форматах выгрузки
+/// и пересчёт прямых вызовов при изменении экспортов. Для исправления
+/// существующих данных BSL нужен `index --force`.
+/// 12 — граф BSL сохраняет приёмник и разрешает вызовы через фабрику
+/// менеджера. Для уже построенного графа требуется `index --force`.
+pub const INDEX_DATA_VERSION: u32 = 12;
+
+/// Ключ номера версии данных в таблице `index_state`.
+pub const DATA_VERSION_KEY: &str = "index_data_version";
+
+/// Номер версии данных, которым собрана база.
+///
+/// Как и [`bulk_load_in_progress`]: отсутствие ключа, отсутствие таблицы (база от
+/// прежней версии) и нечисловое значение читаются как `0` — «номер не проставлен».
+pub fn index_data_version(conn: &rusqlite::Connection) -> u32 {
+    conn.query_row(
+        "SELECT value FROM index_state WHERE key = ?1",
+        rusqlite::params![DATA_VERSION_KEY],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .and_then(|v| v.trim().parse::<u32>().ok())
+    .unwrap_or(0)
 }
 
 /// Инициализирует базу данных: применяет PRAGMA и создаёт схему
@@ -328,9 +417,7 @@ pub fn migrate_v2(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
 /// Миграция v3: добавить колонки mtime/file_size в таблицу files для mtime pre-filter.
 /// Безопасно вызывать повторно — проверяет наличие колонки перед ALTER.
 pub fn migrate_v3(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-    let has_col = conn
-        .prepare("SELECT mtime FROM files LIMIT 0")
-        .is_ok();
+    let has_col = conn.prepare("SELECT mtime FROM files LIMIT 0").is_ok();
     if !has_col {
         conn.execute_batch(
             "ALTER TABLE files ADD COLUMN mtime INTEGER;
@@ -448,13 +535,15 @@ pub fn migrate_v5(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
 /// Вызывается перед массовой загрузкой данных, чтобы ускорить INSERT:
 /// без индексов вставка работает значительно быстрее.
 pub fn drop_indexes(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-    conn.execute_batch("
+    conn.execute_batch(
+        "
         -- Удаляем индексы на таблице files
         DROP INDEX IF EXISTS idx_files_path;
         DROP INDEX IF EXISTS idx_files_hash;
 
         -- Удаляем индексы на таблице functions
         DROP INDEX IF EXISTS idx_functions_name;
+        DROP INDEX IF EXISTS idx_functions_name_nfc;
         DROP INDEX IF EXISTS idx_functions_qname;
         DROP INDEX IF EXISTS idx_functions_file;
 
@@ -475,7 +564,8 @@ pub fn drop_indexes(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
         -- Удаляем индексы на таблице variables
         DROP INDEX IF EXISTS idx_variables_name;
         DROP INDEX IF EXISTS idx_variables_file;
-    ")?;
+    ",
+    )?;
     Ok(())
 }
 
@@ -488,7 +578,8 @@ pub fn drop_indexes(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
 /// contentless и наполняется из Rust), но DROP IF EXISTS оставлен для БД,
 /// не прошедших миграцию.
 pub fn drop_fts_triggers(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-    conn.execute_batch("
+    conn.execute_batch(
+        "
         -- Удаляем FTS-триггеры functions
         DROP TRIGGER IF EXISTS fts_functions_insert;
         DROP TRIGGER IF EXISTS fts_functions_delete;
@@ -503,7 +594,8 @@ pub fn drop_fts_triggers(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
         DROP TRIGGER IF EXISTS fts_text_files_insert;
         DROP TRIGGER IF EXISTS fts_text_files_delete;
         DROP TRIGGER IF EXISTS fts_text_files_update;
-    ")?;
+    ",
+    )?;
     Ok(())
 }
 
@@ -517,27 +609,59 @@ pub fn drop_indexes_and_triggers(conn: &rusqlite::Connection) -> rusqlite::Resul
     Ok(())
 }
 
-/// Пересоздать индексы и FTS-триггеры, затем перестроить FTS-индексы (после bulk-load).
+/// Пересоздать индексы и FTS-триггеры, затем (если `skip_fts = false`)
+/// перестроить FTS-индексы (после bulk-load).
 ///
 /// Последовательность:
 /// 1. Пересоздаём обычные индексы (один проход по данным — дешевле инкрементальных обновлений).
 /// 2. Пересоздаём FTS-триггеры для будущих изменений.
 /// 3. Rebuild FTS-индексов из уже загруженных данных (команда 'rebuild').
-pub fn rebuild_indexes_and_triggers(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-    // Пересоздаём обычные индексы
-    conn.execute_batch(INDEXES_SQL)?;
+///
+/// `skip_fts = true` — отложенная сборка полнотекста (`defer_fts`): триггеры
+/// создаются (инкремент после сборки работает), а FTS оставляется пустым/старым
+/// до [`crate::storage::Storage::build_fts_deferred`]. Поиск в это время закрыт
+/// флагом `fts_build_pending`.
+pub fn rebuild_indexes_and_triggers(
+    conn: &rusqlite::Connection,
+    skip_fts: bool,
+) -> rusqlite::Result<()> {
+    // Массовая фаза: построение всех индексов и перестройка полнотекста. Кеш
+    // страниц на время фазы поднимаем (на больших базах 64 МБ мало: дерево
+    // индексов и FTS не помещается, работа уходит в случайные чтения), после —
+    // возвращаем прежний, чтобы не занимать память у демона.
+    let prev_cache: i64 = conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
+    conn.execute_batch("PRAGMA cache_size=-262144;")?;
 
-    // Пересоздаём FTS-триггеры
+    let t = std::time::Instant::now();
+    // Создаём индексы
+    conn.execute_batch(INDEXES_SQL)?;
+    tracing::debug!(
+        "массовая загрузка: индексы созданы за {} мс",
+        t.elapsed().as_millis()
+    );
+
+    // Создаём FTS-триггеры
     conn.execute_batch(TRIGGERS_SQL)?;
 
-    // Перестраиваем FTS-индексы из данных основных таблиц
-    // fts_text_files НЕ перестраиваем через 'rebuild' — он contentless, таблицы-
-    // источника для rebuild у него нет. Его наполняет Rust-путь записи
-    // text_contents (в т.ч. при bulk-load), поэтому к этому моменту он уже полон.
-    conn.execute_batch("
-        INSERT INTO fts_functions(fts_functions) VALUES('rebuild');
-        INSERT INTO fts_classes(fts_classes) VALUES('rebuild');
-    ")?;
+    if !skip_fts {
+        // Перестраиваем FTS-индексы из данных основных таблиц (команда 'rebuild').
+        // fts_text_files не перестраивается через 'rebuild' — он contentless, таблицы-
+        // источника для rebuild у него нет. Для него слова подаёт Rust-код через
+        // text_contents (в т.ч. на bulk-load), поэтому в этой функции он уже наполнен.
+        let t = std::time::Instant::now();
+        conn.execute_batch("INSERT INTO fts_functions(fts_functions) VALUES('rebuild');")?;
+        tracing::debug!(
+            "массовая загрузка: полнотекст функций перестроен за {} мс",
+            t.elapsed().as_millis()
+        );
+        let t = std::time::Instant::now();
+        conn.execute_batch("INSERT INTO fts_classes(fts_classes) VALUES('rebuild');")?;
+        tracing::debug!(
+            "массовая загрузка: полнотекст классов перестроен за {} мс",
+            t.elapsed().as_millis()
+        );
+    }
 
+    conn.execute_batch(&format!("PRAGMA cache_size={};", prev_cache))?;
     Ok(())
 }

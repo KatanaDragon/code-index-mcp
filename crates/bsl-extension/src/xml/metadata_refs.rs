@@ -28,6 +28,7 @@ use quick_xml::Reader;
 use std::path::Path;
 
 use super::object_attributes::classify_type;
+use super::{general_ref_text, BytesTextExt};
 
 /// Имя тега без namespace-префикса (`xr:Item` → `Item`).
 fn local_name(name: &str) -> String {
@@ -51,12 +52,15 @@ fn read_to_string_opt(path: &Path) -> Result<Option<String>> {
 /// `MetaType.Name`, как лежат в `<xr:Item>`). Пустой список, если состава нет.
 pub fn parse_subsystem_content_xml(content: &str) -> Result<Vec<String>> {
     let mut reader = Reader::from_str(content);
-    reader.config_mut().trim_text(true);
+    // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
+    // только после сборки.
+    reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
     let mut out: Vec<String> = Vec::new();
     // Состав живёт строго внутри <Content>; ChildObjects/прочее игнорируем.
     let mut in_content = false;
     let mut expect_item = false;
+    let mut acc = String::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -71,17 +75,29 @@ pub fn parse_subsystem_content_xml(content: &str) -> Result<Vec<String>> {
             Ok(Event::Text(t)) => {
                 if expect_item {
                     let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
-                    let txt = txt.trim().to_string();
+                    acc.push_str(&txt);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if expect_item {
+                    acc.push_str(&general_ref_text(&r));
+                }
+            }
+            Ok(Event::End(e)) => {
+                if expect_item {
+                    let txt = std::mem::take(&mut acc).trim().to_string();
                     if !txt.is_empty() {
                         out.push(txt);
                     }
                     expect_item = false;
                 }
-            }
-            Ok(Event::End(e)) => {
                 if local_name(&String::from_utf8_lossy(e.name().as_ref())) == "Content" {
                     in_content = false;
                 }
+            }
+            Ok(Event::Empty(_)) => {
+                expect_item = false;
+                acc.clear();
             }
             Ok(Event::Eof) => break,
             Err(e) => {
@@ -105,10 +121,13 @@ pub fn parse_subsystem_content_xml(content: &str) -> Result<Vec<String>> {
 /// только факт ребра, без атрибута авторегистрации).
 pub fn parse_exchange_plan_content_xml(content: &str) -> Result<Vec<String>> {
     let mut reader = Reader::from_str(content);
-    reader.config_mut().trim_text(true);
+    // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
+    // только после сборки.
+    reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
     let mut out: Vec<String> = Vec::new();
     let mut expect_meta = false;
+    let mut acc = String::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -120,12 +139,26 @@ pub fn parse_exchange_plan_content_xml(content: &str) -> Result<Vec<String>> {
             Ok(Event::Text(t)) => {
                 if expect_meta {
                     let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
-                    let txt = txt.trim().to_string();
+                    acc.push_str(&txt);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if expect_meta {
+                    acc.push_str(&general_ref_text(&r));
+                }
+            }
+            Ok(Event::End(_)) => {
+                if expect_meta {
+                    let txt = std::mem::take(&mut acc).trim().to_string();
                     if !txt.is_empty() {
                         out.push(txt);
                     }
                     expect_meta = false;
                 }
+            }
+            Ok(Event::Empty(_)) => {
+                expect_meta = false;
+                acc.clear();
             }
             Ok(Event::Eof) => break,
             Err(e) => {
@@ -250,11 +283,14 @@ pub fn parse_common_attribute_content_xml(content: &str) -> Result<CommonAttribu
 /// (как в `object_attributes`): `raw == "Type"` vs `raw.ends_with(":Type")`.
 pub fn parse_defined_type_targets_xml(content: &str) -> Result<Vec<(String, bool)>> {
     let mut reader = Reader::from_str(content);
-    reader.config_mut().trim_text(true);
+    // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
+    // только после сборки.
+    reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
     let mut raw_types: Vec<String> = Vec::new();
     let mut in_type = false;
     let mut expect_value = false;
+    let mut acc = String::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -269,17 +305,29 @@ pub fn parse_defined_type_targets_xml(content: &str) -> Result<Vec<(String, bool
             Ok(Event::Text(t)) => {
                 if expect_value {
                     let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
-                    let txt = txt.trim().to_string();
+                    acc.push_str(&txt);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if expect_value {
+                    acc.push_str(&general_ref_text(&r));
+                }
+            }
+            Ok(Event::End(e)) => {
+                if expect_value {
+                    let txt = std::mem::take(&mut acc).trim().to_string();
                     if !txt.is_empty() {
                         raw_types.push(txt);
                     }
                     expect_value = false;
                 }
-            }
-            Ok(Event::End(e)) => {
                 if String::from_utf8_lossy(e.name().as_ref()) == "Type" {
                     in_type = false;
                 }
+            }
+            Ok(Event::Empty(_)) => {
+                expect_value = false;
+                acc.clear();
             }
             Ok(Event::Eof) => break,
             Err(e) => {
@@ -309,10 +357,13 @@ pub fn parse_defined_type_targets_xml(content: &str) -> Result<Vec<(String, bool
 /// Возвращает `(object, raw_location)` либо `None`, если `<Location>` пуст.
 pub fn parse_functional_option_location_xml(content: &str) -> Result<Option<(String, String)>> {
     let mut reader = Reader::from_str(content);
-    reader.config_mut().trim_text(true);
+    // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
+    // только после сборки.
+    reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
     let mut expect_loc = false;
     let mut raw_location: Option<String> = None;
+    let mut acc = String::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -324,12 +375,26 @@ pub fn parse_functional_option_location_xml(content: &str) -> Result<Option<(Str
             Ok(Event::Text(t)) => {
                 if expect_loc {
                     let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
-                    let txt = txt.trim().to_string();
+                    acc.push_str(&txt);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if expect_loc {
+                    acc.push_str(&general_ref_text(&r));
+                }
+            }
+            Ok(Event::End(_)) => {
+                if expect_loc {
+                    let txt = std::mem::take(&mut acc).trim().to_string();
                     if !txt.is_empty() {
                         raw_location = Some(txt);
                     }
                     expect_loc = false;
                 }
+            }
+            Ok(Event::Empty(_)) => {
+                expect_loc = false;
+                acc.clear();
             }
             Ok(Event::Eof) => break,
             Err(e) => {
@@ -357,7 +422,7 @@ pub fn parse_functional_option_location_xml(content: &str) -> Result<Option<(Str
 
 // ── Права ролей: <object><name>…</name><right><name>…</name><value>true ─────
 
-/// Одно granted-право роли на объект.
+/// Явная запись о праве роли на объект.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleRight {
     /// Полное имя объекта (`Document.X`, `Configuration.Y`, `Catalog.Z`).
@@ -366,21 +431,38 @@ pub struct RoleRight {
     pub right_name: String,
 }
 
-/// Распарсить Rights.xml роли → список granted-прав (только `<value>true</value>`).
-/// Структура: `<object><name>Obj</name><right><name>R</name><value>true</value>…`.
-/// `<name>` под `<object>` (вне `<right>`) — имя объекта; `<name>` под `<right>` —
-/// имя права.
-pub fn parse_role_rights_xml(content: &str) -> Result<Vec<RoleRight>> {
-    let mut reader = Reader::from_str(content);
-    reader.config_mut().trim_text(true);
-    let mut buf = Vec::new();
-    let mut out: Vec<RoleRight> = Vec::new();
+#[derive(Debug)]
+pub(crate) struct IndexedRoleRight {
+    pub object_name: String,
+    pub right_name: String,
+    pub granted: bool,
+    pub restricted: bool,
+}
 
-    let mut in_object = false;
-    let mut in_right = false;
+#[derive(Debug, Default)]
+pub(crate) struct RoleAccess {
+    pub set_for_new_objects: bool,
+    pub set_for_attributes_by_default: bool,
+    pub independent_rights_of_child_objects: bool,
+    pub rights: Vec<IndexedRoleRight>,
+}
+
+/// Прочитать настройки роли и явные права, сохраняя только признак RLS.
+fn parse_role_access_xml(content: &str) -> Result<RoleAccess> {
+    let mut reader = Reader::from_str(content);
+    // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
+    // только после сборки.
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+    let mut out = RoleAccess::default();
+
+    let mut depth = 0;
+    let mut in_object = None;
+    let mut in_right = None;
     let mut cur_object: Option<String> = None;
     let mut cur_right: Option<String> = None;
     let mut cur_value: Option<String> = None;
+    let mut restricted = false;
 
     // Куда направить ближайший текстовый узел.
     #[derive(PartialEq)]
@@ -389,40 +471,62 @@ pub fn parse_role_rights_xml(content: &str) -> Result<Vec<RoleRight>> {
         ObjName,
         RightName,
         Value,
+        ForNewObjects,
+        ForAttributes,
+        IndependentRights,
     }
     let mut tt = T::None;
+    let mut text_depth = 0;
+    let mut acc = String::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
+                depth += 1;
                 let local = local_name(&String::from_utf8_lossy(e.name().as_ref()));
-                match local.as_str() {
-                    "object" => {
-                        in_object = true;
+                let top_level = depth == 2;
+                let object_child = in_object == Some(depth - 1);
+                let right_child = in_right == Some(depth - 1);
+                let field = match local.as_str() {
+                    "setForNewObjects" if top_level => T::ForNewObjects,
+                    "setForAttributesByDefault" if top_level => T::ForAttributes,
+                    "independentRightsOfChildObjects" if top_level => T::IndependentRights,
+                    "object" if top_level => {
+                        in_object = Some(depth);
                         cur_object = None;
+                        T::None
                     }
-                    "right" if in_object => {
-                        in_right = true;
+                    "right" if object_child => {
+                        in_right = Some(depth);
                         cur_right = None;
                         cur_value = None;
+                        restricted = false;
+                        T::None
                     }
-                    "name" => {
-                        if in_right {
-                            tt = T::RightName;
-                        } else if in_object {
-                            tt = T::ObjName;
-                        }
+                    "name" if right_child => T::RightName,
+                    "name" if object_child => T::ObjName,
+                    "value" if right_child => T::Value,
+                    "restrictionByCondition" if right_child => {
+                        restricted = true;
+                        T::None
                     }
-                    "value" if in_right => {
-                        tt = T::Value;
-                    }
-                    _ => {}
+                    _ => T::None,
+                };
+                if field != T::None {
+                    tt = field;
+                    text_depth = depth;
                 }
             }
-            Ok(Event::Text(t)) => {
-                if tt != T::None {
-                    let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
-                    let txt = txt.trim().to_string();
+            Ok(Event::Text(t)) if tt != T::None && depth == text_depth => {
+                let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
+                acc.push_str(&txt);
+            }
+            Ok(Event::GeneralRef(r)) if tt != T::None && depth == text_depth => {
+                acc.push_str(&general_ref_text(&r));
+            }
+            Ok(Event::End(_)) => {
+                if tt != T::None && depth == text_depth {
+                    let txt = std::mem::take(&mut acc).trim().to_string();
                     match tt {
                         T::ObjName => {
                             if !txt.is_empty() {
@@ -435,35 +539,42 @@ pub fn parse_role_rights_xml(content: &str) -> Result<Vec<RoleRight>> {
                             }
                         }
                         T::Value => cur_value = Some(txt),
+                        T::ForNewObjects => out.set_for_new_objects = txt == "true" || txt == "1",
+                        T::ForAttributes => {
+                            out.set_for_attributes_by_default = txt == "true" || txt == "1"
+                        }
+                        T::IndependentRights => {
+                            out.independent_rights_of_child_objects = txt == "true" || txt == "1"
+                        }
                         T::None => {}
                     }
                     tt = T::None;
                 }
-            }
-            Ok(Event::End(e)) => {
-                let local = local_name(&String::from_utf8_lossy(e.name().as_ref()));
-                match local.as_str() {
-                    "right" => {
-                        if cur_value.as_deref() == Some("true") {
-                            if let (Some(obj), Some(right)) =
-                                (cur_object.as_ref(), cur_right.as_ref())
-                            {
-                                out.push(RoleRight {
-                                    object_name: obj.clone(),
-                                    right_name: right.clone(),
-                                });
-                            }
-                        }
-                        in_right = false;
-                        cur_right = None;
-                        cur_value = None;
+                if in_right == Some(depth) {
+                    if let (
+                        Some(object),
+                        Some(right),
+                        Some(value @ ("true" | "1" | "false" | "0")),
+                    ) = (&cur_object, &cur_right, cur_value.as_deref())
+                    {
+                        out.rights.push(IndexedRoleRight {
+                            object_name: object.clone(),
+                            right_name: right.clone(),
+                            granted: matches!(value, "true" | "1"),
+                            restricted,
+                        });
                     }
-                    "object" => {
-                        in_object = false;
-                        cur_object = None;
-                    }
-                    _ => {}
+                    in_right = None;
                 }
+                if in_object == Some(depth) {
+                    in_object = None;
+                    cur_object = None;
+                }
+                depth -= 1;
+            }
+            Ok(Event::Empty(e)) if in_right == Some(depth) => {
+                restricted |= local_name(&String::from_utf8_lossy(e.name().as_ref()))
+                    == "restrictionByCondition";
             }
             Ok(Event::Eof) => break,
             Err(e) => {
@@ -523,11 +634,14 @@ pub fn parse_functional_option_location_file(path: &Path) -> Result<Option<(Stri
 /// отдаём как есть (потребитель видит точную гранулярность включения).
 pub fn parse_functional_option_content_xml(content: &str) -> Result<Vec<String>> {
     let mut reader = Reader::from_str(content);
-    reader.config_mut().trim_text(true);
+    // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
+    // только после сборки.
+    reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
     let mut in_content = false;
     let mut expect_obj = false;
     let mut out: Vec<String> = Vec::new();
+    let mut acc = String::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -542,17 +656,29 @@ pub fn parse_functional_option_content_xml(content: &str) -> Result<Vec<String>>
             Ok(Event::Text(t)) => {
                 if expect_obj {
                     let txt = t.unescape().map(|s| s.into_owned()).unwrap_or_default();
-                    let txt = txt.trim().to_string();
+                    acc.push_str(&txt);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if expect_obj {
+                    acc.push_str(&general_ref_text(&r));
+                }
+            }
+            Ok(Event::End(e)) => {
+                if expect_obj {
+                    let txt = std::mem::take(&mut acc).trim().to_string();
                     if !txt.is_empty() {
                         out.push(txt);
                     }
                     expect_obj = false;
                 }
-            }
-            Ok(Event::End(e)) => {
                 if local_name(&String::from_utf8_lossy(e.name().as_ref())) == "Content" {
                     in_content = false;
                 }
+            }
+            Ok(Event::Empty(_)) => {
+                expect_obj = false;
+                acc.clear();
             }
             Ok(Event::Eof) => break,
             Err(e) => {
@@ -577,9 +703,29 @@ pub fn parse_functional_option_content_file(path: &Path) -> Result<Vec<String>> 
     }
 }
 
+pub(crate) fn parse_role_access_file(path: &Path) -> Result<Option<RoleAccess>> {
+    match read_to_string_opt(path)? {
+        Some(c) => parse_role_access_xml(&c).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Явно выданные права без настроек и условий, совместимо с прежним API.
+pub fn parse_role_rights_xml(content: &str) -> Result<Vec<RoleRight>> {
+    Ok(parse_role_access_xml(content)?
+        .rights
+        .into_iter()
+        .filter(|right| right.granted)
+        .map(|right| RoleRight {
+            object_name: right.object_name,
+            right_name: right.right_name,
+        })
+        .collect())
+}
+
 pub fn parse_role_rights_file(path: &Path) -> Result<Vec<RoleRight>> {
     match read_to_string_opt(path)? {
-        Some(c) => parse_role_rights_xml(&c),
+        Some(content) => parse_role_rights_xml(&content),
         None => Ok(Vec::new()),
     }
 }
@@ -610,6 +756,19 @@ mod tests {
                 "Document.РассылкаКлиентам".to_string(),
                 "Catalog.Претензии".to_string()
             ]
+        );
+    }
+
+    /// Сущность внутри элемента состава не должна делить его на два значения;
+    /// раскрытый знак и окружающие пробелы сохраняются в одной строке.
+    #[test]
+    fn сущность_в_составе_подсистемы_сохраняется() {
+        let xml = r#"<MetaDataObject xmlns:xr="x"><Subsystem><Properties><Content>
+          <xr:Item>Document.Счёт &lt; Оплата</xr:Item>
+        </Content></Properties></Subsystem></MetaDataObject>"#;
+        assert_eq!(
+            parse_subsystem_content_xml(xml).unwrap(),
+            vec!["Document.Счёт < Оплата".to_string()]
         );
     }
 
@@ -646,7 +805,9 @@ mod tests {
         // Пустой состав — пустой список.
         let empty = r#"<MetaDataObject><FunctionalOption><Properties><Name>ФО</Name>
           <Location>Constant.ФО</Location><Content/></Properties></FunctionalOption></MetaDataObject>"#;
-        assert!(parse_functional_option_content_xml(empty).unwrap().is_empty());
+        assert!(parse_functional_option_content_xml(empty)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

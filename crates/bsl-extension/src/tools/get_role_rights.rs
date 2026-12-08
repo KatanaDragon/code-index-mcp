@@ -17,12 +17,65 @@ use std::future::Future;
 use std::pin::Pin;
 
 use code_index_core::extension::{IndexTool, ToolContext};
-use rusqlite::params;
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 /// Потолок строк выборки. Права — короткие строки, поэтому потолок высокий;
 /// защита от роли «Полные права», где объектов тысячи.
 const CAP: i64 = 4000;
+const DEFAULT_PAGE_SIZE: i64 = 50;
+const MAX_PAGE_SIZE: i64 = 100;
+const OBJECT_KEYS: [&str; 4] = ["object", "object_name", "full_name", "name"];
+const ROLE_OBJECT_TYPES: &[(&str, &str)] = &[
+    ("Конфигурация", "Configuration"),
+    ("ОбщаяКоманда", "CommonCommand"),
+    ("Подсистема", "Subsystem"),
+    ("ОбщаяФорма", "CommonForm"),
+    ("ОбщийРеквизит", "CommonAttribute"),
+    ("РегламентноеЗадание", "ScheduledJob"),
+    ("ПараметрСеанса", "SessionParameter"),
+    ("HTTPСервис", "HTTPService"),
+    ("ВебСервис", "WebService"),
+    // Так тип называет платформа: `WebСервис.<Имя>.Операция.<Имя>`.
+    ("WebСервис", "WebService"),
+    ("ОбщийМодуль", "CommonModule"),
+    ("ОпределяемыйТип", "DefinedType"),
+    ("Роль", "Role"),
+    ("Форма", "Form"),
+    ("Команда", "Command"),
+];
+
+/// Виды подчинённых объектов в именах прав (`Catalog.X.Attribute.Y`,
+/// `Catalog.X.TabularSection.Y.Attribute.Z`): русское имя → как в `Rights.xml`.
+/// `Команда` и `Подсистема` уже есть в [`ROLE_OBJECT_TYPES`].
+const ROLE_CHILD_KINDS: &[(&str, &str)] = &[
+    ("Реквизит", "Attribute"),
+    ("СтандартныйРеквизит", "StandardAttribute"),
+    ("ТабличнаяЧасть", "TabularSection"),
+    ("Измерение", "Dimension"),
+    ("Ресурс", "Resource"),
+    ("Операция", "Operation"),
+    ("ШаблонURL", "URLTemplate"),
+    ("Метод", "Method"),
+];
+
+/// Английское имя по русскому или английскому в любом регистре.
+fn english_name(table: &'static [(&str, &str)], word: &str) -> Option<&'static str> {
+    let folded = word.to_lowercase();
+    table.iter().find_map(|&(ru, en)| {
+        (ru.to_lowercase() == folded || en.eq_ignore_ascii_case(word)).then_some(en)
+    })
+}
+
+fn role_object_prefix(prefix: &str) -> Option<&'static str> {
+    crate::code_usages::canonical_meta_type(prefix)
+        .or_else(|| english_name(ROLE_OBJECT_TYPES, prefix))
+}
+
+/// Вид подчинённого объекта: `Реквизит` → `Attribute`, `Команда` → `Command`.
+fn role_child_kind(kind: &str) -> Option<&'static str> {
+    english_name(ROLE_CHILD_KINDS, kind).or_else(|| role_object_prefix(kind))
+}
 
 pub struct GetRoleRightsTool;
 
@@ -32,33 +85,51 @@ impl IndexTool for GetRoleRightsTool {
     }
 
     fn description(&self) -> &str {
-        "Права ролей 1С за ОДИН вызов. Вопрос «какие роли имеют права на объект и \
+        "Права ролей 1С. Вопрос «какие роли имеют права на объект и \
          какие именно» — задай object ('Catalog.Организации'): вернутся роли со \
          списком прав каждой. Вопрос «что разрешено роли» — задай role \
          ('ПолныеПрава' либо 'Role.ПолныеПрава'): вернутся объекты с правами. \
+         Для большой роли задай limit и передавай objects_next_offset как offset. \
          Данные берутся из индекса (таблица role_rights) — листать каталог Roles \
          и читать файлы Rights.xml по кускам НЕ нужно, это тот же ответ ценой \
          десятков вызовов. Имена прав — как в конфигурации (Read, Insert, Update, \
-         View, Edit и т.д.). Ответ несёт счётчики (roles_count/objects_count) и \
-         признак обрезки. For BSL/1C repositories only."
+         View, Edit и т.д.). Ответ показывает RLS, явные запреты и настройки прав по умолчанию. \
+         Это сведения из определений ролей. Ответ несёт счётчики (roles_count/objects_count) \
+         и признак обрезки. For BSL/1C repositories only."
     }
 
     fn input_schema(&self) -> Value {
+        let mut properties = json!({
+            "repo": { "type": "string", "description": "Алиас репозитория" },
+            "role": {
+                "type": "string",
+                "description": "Имя роли: 'ПолныеПрава', 'Role.ПолныеПрава' или 'Роль.ПолныеПрава'; регистр не важен"
+            },
+            "limit": {
+                "type": "integer", "minimum": 1, "maximum": MAX_PAGE_SIZE,
+                "description": "Размер страницы объектов при запросе по role"
+            },
+            "offset": {
+                "type": "integer", "minimum": 0,
+                "description": format!("Смещение страницы при запросе по role. Если задан только offset, размер страницы — {DEFAULT_PAGE_SIZE}")
+            }
+        });
+        properties[OBJECT_KEYS[0]] = json!({
+            "type": "string",
+            "description": "Объект конфигурации: 'Catalog.Организации', 'Document.ЗаказКлиента', 'AccumulationRegister.ТоварыНаСкладах'; подчинённый объект — 'Catalog.Организации.Attribute.ИНН' или 'Справочник.Организации.Реквизит.ИНН'"
+        });
+        for alias in &OBJECT_KEYS[1..] {
+            properties[*alias] = json!({"type": "string", "description": "Синоним object"});
+        }
         json!({
             "type": "object",
-            "properties": {
-                "repo": { "type": "string", "description": "Алиас репозитория" },
-                "object": {
-                    "type": "string",
-                    "description": "Объект конфигурации: 'Catalog.Организации', 'Document.ЗаказКлиента', 'AccumulationRegister.ТоварыНаСкладах'"
-                },
-                "role": {
-                    "type": "string",
-                    "description": "Имя роли: 'ПолныеПрава' или 'Role.ПолныеПрава'"
-                }
-            },
+            "properties": properties,
             "required": ["repo"]
         })
+    }
+
+    fn has_complete_input_schema(&self) -> bool {
+        true
     }
 
     fn applicable_languages(&self) -> Option<&'static [&'static str]> {
@@ -73,6 +144,10 @@ impl IndexTool for GetRoleRightsTool {
         Box::pin(async move {
             let object = object_arg(&args);
             let role = role_arg(&args);
+            let page = match role_page_args(&args, role.is_some()) {
+                Ok(page) => page,
+                Err(error) => return crate::tools::wrap_error(json!({ "error": error })),
+            };
 
             if object.is_none() && role.is_none() {
                 return crate::tools::wrap_error(json!({
@@ -89,19 +164,34 @@ impl IndexTool for GetRoleRightsTool {
                 }
             };
             let conn = storage.conn();
+            let _snapshot = match conn.unchecked_transaction() {
+                Ok(snapshot) => snapshot,
+                Err(e) => return crate::tools::wrap_error(json!({"error": e.to_string()})),
+            };
+            let detail_index = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'role_rights_flags')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(false)
+                && !storage.data_version_status().stale;
 
             let mut payload = serde_json::Map::new();
+            payload.insert("rights_details_indexed".into(), json!(detail_index));
 
             if let Some(obj) = object {
                 // Имя приводим к записи из конфигурации: SQLite не сворачивает
                 // регистр кириллицы, иначе 'catalog.организации' дал бы пустоту.
-                let obj = crate::tools::canonical_object_name(conn, &obj);
+                let resolved = crate::tools::resolve_object_name(conn, &obj);
+                let obj = resolved.clone().unwrap_or(obj);
+                let object_key = obj.to_lowercase();
                 let rows = match select_pairs(
                     conn,
                     "SELECT role_name, right_name FROM role_rights \
-                     WHERE repo = ?1 AND object_name = ?2 \
-                     ORDER BY role_name, right_name LIMIT ?3",
-                    &obj,
+                     WHERE repo = ?1 AND object_name_key = ?2 \
+                     GROUP BY role_name, right_name ORDER BY role_name, right_name LIMIT ?3",
+                    params!["default", object_key, CAP + 1],
                 ) {
                     Ok(v) => v,
                     Err(e) => {
@@ -110,12 +200,37 @@ impl IndexTool for GetRoleRightsTool {
                         }))
                     }
                 };
+                let prefix = obj.split('.').next().unwrap_or_default();
+                if rows.is_empty() && resolved.is_none() && role_object_prefix(prefix).is_none() {
+                    let additional: Vec<_> = ROLE_OBJECT_TYPES
+                        .iter()
+                        .map(|(ru, en)| format!("{ru}/{en}"))
+                        .collect();
+                    return crate::tools::wrap_error(json!({
+                        "error": format!("Неизвестный тип объекта '{prefix}'"),
+                        "hint": "Укажите тип и имя через точку. Основные типы: Catalog/Справочник, Document/Документ, Report/Отчет. Имя из индекса можно проверить через get_object_structure.",
+                        "supported_prefix_examples": additional,
+                    }));
+                }
                 let truncated = rows.len() as i64 > CAP;
                 let grouped = group(rows, CAP as usize);
-                let roles: Vec<Value> = grouped
-                    .iter()
-                    .map(|(role_name, rights)| json!({ "role": role_name, "rights": rights }))
-                    .collect();
+                let roles =
+                    build_rights_entries("role", grouped, detail_index, conn, &object_key, None);
+                let roles = match roles {
+                    Ok((rows, denied, defaults, details_truncated)) => {
+                        if detail_index {
+                            payload.insert("explicit_denials".into(), json!(denied));
+                            payload
+                                .insert("roles_with_new_object_defaults".into(), json!(defaults));
+                            if details_truncated {
+                                payload.insert("rights_details_truncated".into(), json!(true));
+                            }
+                            payload.insert("access_scope".into(), json!("Явные записи Rights.xml и настройки ролей. Итоговый доступ зависит от правил платформы, расширений и RLS."));
+                        }
+                        rows
+                    }
+                    Err(e) => return crate::tools::wrap_error(json!({"error": e.to_string()})),
+                };
                 payload.insert("object".into(), json!(obj));
                 payload.insert("roles_count".into(), json!(roles.len()));
                 payload.insert("roles".into(), json!(roles));
@@ -125,53 +240,83 @@ impl IndexTool for GetRoleRightsTool {
                 if roles.is_empty() {
                     payload.insert(
                         "hint".into(),
-                        json!("Ни одна роль не упоминает объект: проверьте имя объекта \
-                               (get_object_structure) — в правах оно пишется как 'Catalog.Имя'."),
+                        json!(
+                            "Для объекта нет явных разрешений в индексе. Проверьте имя через get_object_structure и настройки прав по умолчанию."
+                        ),
                     );
                 }
             }
 
             if let Some(role_name) = role {
-                let rows = match select_pairs(
-                    conn,
-                    "SELECT object_name, right_name FROM role_rights \
-                     WHERE repo = ?1 AND role_name = ?2 \
-                     ORDER BY object_name, right_name LIMIT ?3",
-                    &role_name,
-                ) {
-                    Ok(v) => v,
+                let role_name = canonical_role_name(conn, &role_name);
+                let summary = match role_object_rights(conn, &role_name, detail_index, page) {
+                    Ok(summary) => summary,
                     Err(e) => {
                         return crate::tools::wrap_error(json!({
                             "error": format!("database error (role): {}", e)
                         }))
                     }
                 };
-                let truncated = rows.len() as i64 > CAP;
-                let grouped = group(rows, CAP as usize);
-                let objects: Vec<Value> = grouped
-                    .iter()
-                    .map(|(obj_name, rights)| json!({ "object": obj_name, "rights": rights }))
-                    .collect();
+                if detail_index {
+                    payload.insert("role_explicit_denials".into(), json!(summary.denied));
+                    if summary.details_truncated {
+                        payload.insert("role_rights_details_truncated".into(), json!(true));
+                    }
+                    match role_flags(conn, &role_name) {
+                        Ok(Some(flags)) => payload.extend(flags),
+                        Ok(None) => {}
+                        Err(e) => return crate::tools::wrap_error(json!({"error": e.to_string()})),
+                    }
+                }
                 payload.insert("role".into(), json!(role_name));
-                payload.insert("objects_count".into(), json!(objects.len()));
-                payload.insert("objects".into(), json!(objects));
-                if truncated {
+                payload.insert("objects_count".into(), json!(summary.objects.len()));
+                if summary.truncated {
                     payload.insert("objects_truncated".into(), json!(true));
                 }
-                if objects.is_empty() {
+                if let Some(page) = page {
+                    payload.insert("objects_has_more".into(), json!(summary.has_more));
+                    if summary.has_more {
+                        let next_offset = page.offset.saturating_add(summary.objects.len() as i64);
+                        payload.insert("objects_next_offset".into(), json!(next_offset));
+                    }
+                }
+                if summary.objects.is_empty()
+                    && page.is_none_or(|page| page.offset == 0)
+                    && !payload.contains_key("set_for_new_objects")
+                {
                     // Пустой ответ без объяснения агент читает как «прав нет»,
                     // хотя обычная причина — роли с таким именем в конфигурации
                     // нет. По объекту такая подсказка есть, по роли не было.
                     payload.insert(
                         "hint".into(),
-                        json!("Такой роли нет в правах: проверьте имя роли — \
-                               перечень ролей отдаёт bsl_sql запросом \
-                               'SELECT DISTINCT role_name FROM role_rights'."),
+                        json!(
+                            "У роли нет явных разрешений в индексе. Проверьте наличие и имя роли через get_object_structure."
+                        ),
                     );
                 }
+                payload.insert("objects".into(), json!(summary.objects));
             }
 
-            crate::tools::wrap_with_meta("get_role_rights", Value::Object(payload), Vec::new())
+            if ["roles", "objects"].iter().all(|key| {
+                payload
+                    .get(*key)
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
+            }) {
+                if let Some(hint) = code_index_core::mcp::tools::empty_index_hint(&storage) {
+                    payload.insert("hint".into(), json!(hint));
+                }
+            }
+            let response =
+                crate::tools::wrap_with_meta("get_role_rights", Value::Object(payload), Vec::new());
+            // A sampled array would no longer match the advertised next offset.
+            if page.is_some() && response.get("response_truncated") == Some(&Value::Bool(true)) {
+                return crate::tools::wrap_error(json!({
+                    "error": "Страница прав роли превышает лимит размера ответа.",
+                    "hint": "Уменьшите limit или запрашивайте object отдельно."
+                }));
+            }
+            response
         })
     }
 }
@@ -183,21 +328,170 @@ impl IndexTool for GetRoleRightsTool {
 /// ветка — напрасный запрос к базе и подсказка про ненайденный объект рядом с
 /// успешным ответом по роли.
 fn object_arg(args: &Value) -> Option<String> {
-    ["object", "object_name", "full_name", "name"]
+    OBJECT_KEYS
         .iter()
         .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| crate::code_usages::normalize_object_ref(s).into_owned())
+        .map(|s| {
+            let name = crate::code_usages::normalize_object_ref(s);
+            let mut parts: Vec<_> = name.split('.').collect();
+            if let Some(prefix) = role_object_prefix(parts[0]) {
+                parts[0] = prefix;
+            }
+            // Дальше имена чередуются с видами подчинённых объектов:
+            // `Справочник.X.ТабличнаяЧасть.Y.Реквизит.Z`, вложенные подсистемы.
+            for part in parts.iter_mut().skip(2).step_by(2) {
+                if let Some(kind) = role_child_kind(part) {
+                    *part = kind;
+                }
+            }
+            parts.join(".")
+        })
 }
 
-/// Имя роли; префикс `Role.` необязателен.
+/// Имя роли; префикс `Role.` / `Роль.` необязателен, регистр префикса не важен.
 fn role_arg(args: &Value) -> Option<String> {
     args.get("role")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.trim_start_matches("Role.").to_string())
+        .map(|s| match s.split_once('.') {
+            Some((prefix, name)) if role_object_prefix(prefix) == Some("Role") => name,
+            _ => s,
+        })
+        .map(str::to_string)
+}
+
+/// Имя роли так, как оно записано в конфигурации: `базовыеправабсп` →
+/// `БазовыеПраваБСП`. Права хранятся под именем роли без ключа в нижнем
+/// регистре, а SQLite кириллицу не сворачивает: с иным регистром запрос
+/// отвечал «у роли нет разрешений». Роль — объект перечня метаданных, поэтому
+/// канон берётся там же, где у остальных объектов; роль, которой в перечне
+/// нет, ищется как передана.
+fn canonical_role_name(conn: &Connection, role: &str) -> String {
+    crate::tools::resolve_object_name(conn, &format!("Role.{role}"))
+        .and_then(|full_name| full_name.strip_prefix("Role.").map(str::to_string))
+        .unwrap_or_else(|| role.to_string())
+}
+
+#[derive(Clone, Copy)]
+struct RolePage {
+    limit: i64,
+    offset: i64,
+}
+
+fn role_page_args(args: &Value, by_role: bool) -> Result<Option<RolePage>, &'static str> {
+    let limit = args.get("limit");
+    let offset = args.get("offset");
+    if limit.is_none() && offset.is_none() {
+        return Ok(None);
+    }
+    if !by_role {
+        return Err("Параметры limit и offset применяются только при запросе по role.");
+    }
+    let limit = limit
+        .map(|value| {
+            value
+                .as_i64()
+                .filter(|value| (1..=MAX_PAGE_SIZE).contains(value))
+                .ok_or("limit должен быть целым числом от 1 до 100.")
+        })
+        .transpose()?
+        .unwrap_or(DEFAULT_PAGE_SIZE);
+    let offset = offset
+        .map(|value| {
+            value
+                .as_i64()
+                .filter(|value| *value >= 0)
+                .ok_or("offset должен быть неотрицательным целым числом.")
+        })
+        .transpose()?
+        .unwrap_or(0);
+    Ok(Some(RolePage { limit, offset }))
+}
+
+#[derive(Default)]
+struct RoleSummary {
+    objects: Vec<Value>,
+    denied: Vec<Value>,
+    truncated: bool,
+    details_truncated: bool,
+    has_more: bool,
+}
+
+fn role_object_rights(
+    conn: &Connection,
+    role: &str,
+    with_details: bool,
+    page: Option<RolePage>,
+) -> rusqlite::Result<RoleSummary> {
+    // Page distinct object names, including those with only explicit denials.
+    // Fetch rights and details for the same ordered window.
+    let (page_names, has_more) = if let Some(page) = page {
+        let query = if with_details {
+            "SELECT object_name FROM role_rights WHERE repo = 'default' AND role_name = ?1
+             UNION
+             SELECT object_name FROM role_rights_details WHERE repo = 'default' AND role_name = ?1
+             ORDER BY object_name LIMIT ?2 OFFSET ?3"
+        } else {
+            "SELECT DISTINCT object_name FROM role_rights WHERE repo = 'default' AND role_name = ?1
+             ORDER BY object_name LIMIT ?2 OFFSET ?3"
+        };
+        let mut stmt = conn.prepare(query)?;
+        let mut names = stmt
+            .query_map(params![role, page.limit + 1, page.offset], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if names.is_empty() {
+            return Ok(RoleSummary::default());
+        }
+        let has_more = names.len() as i64 > page.limit;
+        names.truncate(page.limit as usize);
+        (Some(names), has_more)
+    } else {
+        (None, false)
+    };
+    let bounds = page_names
+        .as_ref()
+        .and_then(|names| names.first().zip(names.last()))
+        .map(|(first, last)| (first.as_str(), last.as_str()));
+    let rows = if let Some((first, last)) = bounds {
+        select_pairs(
+            conn,
+            "SELECT object_name, right_name FROM role_rights
+             WHERE repo = 'default' AND role_name = ?1 AND object_name BETWEEN ?2 AND ?3
+             ORDER BY object_name, right_name LIMIT ?4",
+            params![role, first, last, CAP + 1],
+        )?
+    } else {
+        select_pairs(
+            conn,
+            "SELECT object_name, right_name FROM role_rights
+             WHERE repo = 'default' AND role_name = ?1
+             ORDER BY object_name, right_name LIMIT ?2",
+            params![role, CAP + 1],
+        )?
+    };
+    let truncated = rows.len() as i64 > CAP;
+    let mut granted = group(rows, CAP as usize);
+    if let Some(names) = &page_names {
+        let mut rights = BTreeMap::from_iter(granted);
+        granted = names
+            .iter()
+            .map(|name| (name.clone(), rights.remove(name).unwrap_or_default()))
+            .collect();
+    }
+    let (objects, denied, _, details_truncated) =
+        build_rights_entries("object", granted, with_details, conn, role, bounds)?;
+    Ok(RoleSummary {
+        objects,
+        denied,
+        truncated,
+        details_truncated,
+        has_more,
+    })
 }
 
 /// Выбрать пары (ключ, право) по готовому запросу с параметрами repo/ключ/потолок.
@@ -205,10 +499,10 @@ fn role_arg(args: &Value) -> Option<String> {
 fn select_pairs(
     conn: &rusqlite::Connection,
     sql: &str,
-    key: &str,
+    bindings: impl rusqlite::Params,
 ) -> rusqlite::Result<Vec<(String, String)>> {
     let mut stmt = conn.prepare(sql)?;
-    let rows = stmt.query_map(params!["default", key, CAP + 1], |r| {
+    let rows = stmt.query_map(bindings, |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })?;
     let mut out = Vec::new();
@@ -216,6 +510,95 @@ fn select_pairs(
         out.push(row?);
     }
     Ok(out)
+}
+
+fn role_flags(
+    conn: &Connection,
+    role: &str,
+) -> rusqlite::Result<Option<serde_json::Map<String, Value>>> {
+    conn.query_row(
+        "SELECT set_for_new_objects, set_for_attributes_by_default, independent_rights_of_child_objects
+         FROM role_rights_flags WHERE repo = 'default' AND role_name = ?1", [role],
+        |r| Ok(serde_json::Map::from_iter([
+            ("set_for_new_objects".into(), json!(r.get::<_, bool>(0)?)),
+            ("set_for_attributes_by_default".into(), json!(r.get::<_, bool>(1)?)),
+            ("independent_rights_of_child_objects".into(), json!(r.get::<_, bool>(2)?)),
+        ])),
+    ).optional()
+}
+
+type SummaryRows = (Vec<Value>, Vec<Value>, Vec<String>, bool);
+
+fn build_rights_entries(
+    key: &str,
+    granted: Vec<(String, Vec<String>)>,
+    with_details: bool,
+    conn: &Connection,
+    lookup: &str,
+    bounds: Option<(&str, &str)>,
+) -> rusqlite::Result<SummaryRows> {
+    let by_object = key == "role";
+    let mut restricted = BTreeMap::<String, Vec<String>>::new();
+    let mut denied = BTreeMap::<String, Vec<String>>::new();
+    let mut defaults = Vec::new();
+    let mut truncated = false;
+    if with_details {
+        let query = match (by_object, bounds) {
+            (true, _) => "SELECT DISTINCT role_name, right_name, granted FROM role_rights_details
+                          WHERE repo = 'default' AND object_name_key = ?1 ORDER BY 1, 2, 3 LIMIT ?2",
+            (false, None) => "SELECT object_name, right_name, granted FROM role_rights_details
+                             WHERE repo = 'default' AND role_name = ?1 ORDER BY 1, 2, 3 LIMIT ?2",
+            (false, Some(_)) => "SELECT object_name, right_name, granted FROM role_rights_details
+                                WHERE repo = 'default' AND role_name = ?1 AND object_name BETWEEN ?3 AND ?4
+                                ORDER BY 1, 2, 3 LIMIT ?2",
+        };
+        let mut stmt = conn.prepare(query)?;
+        let mut rows = if let Some((first, last)) = bounds {
+            stmt.query(params![lookup, CAP + 1, first, last])?
+        } else {
+            stmt.query(params![lookup, CAP + 1])?
+        };
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            if count == CAP {
+                truncated = true;
+                break;
+            }
+            let dest = if row.get::<_, bool>(2)? {
+                &mut restricted
+            } else {
+                &mut denied
+            };
+            dest.entry(row.get(0)?).or_default().push(row.get(1)?);
+            count += 1;
+        }
+        if by_object {
+            let mut stmt = conn.prepare(
+                "SELECT role_name FROM role_rights_flags WHERE repo = 'default' AND set_for_new_objects
+                 ORDER BY role_name LIMIT ?1",
+            )?;
+            defaults = stmt
+                .query_map([CAP + 1], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            truncated |= defaults.len() > CAP as usize;
+            defaults.truncate(CAP as usize);
+        }
+    }
+    let granted = granted
+        .into_iter()
+        .map(|(name, rights)| {
+            let mut value = json!({ (key): name, "rights": rights });
+            if let Some(rights) = restricted.remove(&name) {
+                value["restricted_rights"] = json!(rights);
+            }
+            value
+        })
+        .collect();
+    let denied = denied
+        .into_iter()
+        .map(|(name, rights)| json!({ (key): name, "rights": rights }))
+        .collect();
+    Ok((granted, denied, defaults, truncated))
 }
 
 /// Схлопнуть пары в «ключ → список прав», не больше `cap` строк на входе.
@@ -266,5 +649,156 @@ mod tests {
         );
         assert_eq!(role_arg(&json!({ "role": "   " })), None);
         assert_eq!(object_arg(&json!({ "object": "" })), None);
+    }
+
+    #[test]
+    fn role_paging_is_optional_and_validated() {
+        assert!(role_page_args(&json!({}), true).unwrap().is_none());
+        let page = role_page_args(&json!({ "offset": 5 }), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!((page.limit, page.offset), (DEFAULT_PAGE_SIZE, 5));
+        for invalid in [
+            json!({"limit": 0}),
+            json!({"limit": 101}),
+            json!({"offset": -1}),
+            json!({"offset": "1"}),
+        ] {
+            assert!(role_page_args(&invalid, true).is_err());
+        }
+        assert!(role_page_args(&json!({ "limit": 1 }), false).is_err());
+    }
+
+    #[test]
+    fn role_pages_keep_each_objects_grants_restrictions_and_denials_together() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE role_rights(repo TEXT, role_name TEXT, object_name TEXT, right_name TEXT);
+             CREATE TABLE role_rights_details(repo TEXT, role_name TEXT, object_name TEXT, right_name TEXT, granted INTEGER);
+             INSERT INTO role_rights VALUES
+                ('default', 'Clerk', 'Catalog.Z', 'Read'),
+                ('default', 'Clerk', 'Catalog.A', 'Read'),
+                ('default', 'Clerk', 'Catalog.A', 'Insert'),
+                ('default', 'OtherRole', 'Catalog.B', 'Read');
+             INSERT INTO role_rights_details VALUES
+                ('default', 'Clerk', 'Catalog.A', 'Read', 1),
+                ('default', 'Clerk', 'Catalog.A', 'Delete', 0),
+                ('default', 'Clerk', 'Catalog.M', 'Read', 0);",
+        )
+        .unwrap();
+        let page = |offset| {
+            role_object_rights(&conn, "Clerk", true, Some(RolePage { limit: 1, offset })).unwrap()
+        };
+        let first = page(0);
+        assert!(first.has_more);
+        assert_eq!(
+            first.objects,
+            vec![json!({
+                "object": "Catalog.A", "rights": ["Insert", "Read"], "restricted_rights": ["Read"]
+            })]
+        );
+        assert_eq!(
+            first.denied,
+            vec![json!({ "object": "Catalog.A", "rights": ["Delete"] })]
+        );
+        let second = page(1);
+        assert!(second.has_more);
+        assert_eq!(
+            second.objects,
+            vec![json!({ "object": "Catalog.M", "rights": [] })]
+        );
+        assert_eq!(
+            second.denied,
+            vec![json!({ "object": "Catalog.M", "rights": ["Read"] })]
+        );
+        let last = page(2);
+        assert!(!last.has_more && last.denied.is_empty());
+        assert_eq!(
+            last.objects,
+            vec![json!({ "object": "Catalog.Z", "rights": ["Read"] })]
+        );
+        let outside = page(i64::MAX);
+        assert!(outside.objects.is_empty() && outside.denied.is_empty() && !outside.has_more);
+        let old_index = role_object_rights(
+            &conn,
+            "Clerk",
+            false,
+            Some(RolePage {
+                limit: 1,
+                offset: 1,
+            }),
+        )
+        .unwrap();
+        assert_eq!(old_index.objects, last.objects);
+        assert!(old_index.denied.is_empty() && !old_index.has_more);
+        let unpaged = role_object_rights(&conn, "Clerk", true, None).unwrap();
+        assert_eq!(unpaged.objects, [first.objects, last.objects].concat());
+        assert_eq!(unpaged.denied, [first.denied, second.denied].concat());
+    }
+
+    #[test]
+    fn префикс_роли_русский_и_в_любом_регистре() {
+        for role in ["Роль.ПолныеПрава", "роль.ПолныеПрава", "ROLE.ПолныеПрава"]
+        {
+            assert_eq!(
+                role_arg(&json!({ "role": role })).as_deref(),
+                Some("ПолныеПрава"),
+                "{role}"
+            );
+        }
+        // Чужой префикс к имени роли не относится — остаётся как передан.
+        assert_eq!(
+            role_arg(&json!({ "role": "Справочник.Организации" })).as_deref(),
+            Some("Справочник.Организации")
+        );
+    }
+
+    #[test]
+    fn русский_вид_подчинённого_объекта_приводится_к_английскому() {
+        for (input, expected) in [
+            (
+                "Справочник.Организации.Реквизит.ИНН",
+                "Catalog.Организации.Attribute.ИНН",
+            ),
+            (
+                "Справочник.Номенклатура.ТабличнаяЧасть.Цены.Реквизит.Цена",
+                "Catalog.Номенклатура.TabularSection.Цены.Attribute.Цена",
+            ),
+            (
+                "РегистрСведений.КурсыВалют.Измерение.Валюта",
+                "InformationRegister.КурсыВалют.Dimension.Валюта",
+            ),
+            (
+                "РегистрСведений.КурсыВалют.Ресурс.Курс",
+                "InformationRegister.КурсыВалют.Resource.Курс",
+            ),
+            (
+                "Документ.ЗаказКлиента.Команда.Печать",
+                "Document.ЗаказКлиента.Command.Печать",
+            ),
+            (
+                "WebСервис.Обмен.Операция.Получить",
+                "WebService.Обмен.Operation.Получить",
+            ),
+            (
+                "HTTPСервис.Обмен.ШаблонURL.Данные.Метод.Получить",
+                "HTTPService.Обмен.URLTemplate.Данные.Method.Получить",
+            ),
+            (
+                "Подсистема.Продажи.Подсистема.Опт",
+                "Subsystem.Продажи.Subsystem.Опт",
+            ),
+            // Имя, совпавшее с названием вида, остаётся именем.
+            (
+                "Справочник.Реквизит.Реквизит.Команда",
+                "Catalog.Реквизит.Attribute.Команда",
+            ),
+        ] {
+            assert_eq!(
+                object_arg(&json!({ "object": input })).as_deref(),
+                Some(expected),
+                "{input}"
+            );
+        }
     }
 }

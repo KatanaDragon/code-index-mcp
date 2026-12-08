@@ -1,15 +1,26 @@
 use anyhow::{anyhow, Result};
 
-use super::types::{
-    empty_parse_result, looks_binary, sha256_hex,
-    ParseResult, ParsedCall, ParsedFunction, ParsedVariable, PARSE_TIMEOUT_MS,
-};
-use super::LanguageParser;
 use super::callee::is_plain_qualifier;
 use super::types::MAX_VISIT_DEPTH;
+use super::types::{
+    empty_parse_result, looks_binary, sha256_hex, ParseResult, ParsedCall, ParsedFunction,
+    ParsedVariable, PARSE_TIMEOUT_MS,
+};
+use super::LanguageParser;
+use unicode_normalization::UnicodeNormalization;
+
+/// Метка вызова метода у результата выражения. Такой вызов нельзя
+/// адресовать по одному имени метода.
+pub const RESULT_CALL_PREFIX: &str = "().";
 
 /// Парсер BSL-файлов (1С:Предприятие / OneScript) на основе tree-sitter-bsl
 pub struct BslParser;
+
+impl Default for BslParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl BslParser {
     pub fn new() -> Self {
@@ -42,12 +53,10 @@ fn find_child_by_kind<'a>(
     kind: &str,
 ) -> Option<tree_sitter::Node<'a>> {
     let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.kind() == kind {
-            return Some(child);
-        }
-    }
-    None
+    let found = node
+        .children(&mut cursor)
+        .find(|&child| child.kind() == kind);
+    found
 }
 
 /// Извлечь директиву компиляции и (для расширений) информацию о переопределении
@@ -58,29 +67,45 @@ fn find_child_by_kind<'a>(
 /// тот же `preprocessor`, но рядом с `annotation` ещё и `string(string_content)`
 /// с именем целевой процедуры. Возвращает (директива, тип_переопределения,
 /// цель_переопределения).
+///
+/// Перед методом может стоять несколько таких соседей: директива компиляции и
+/// аннотация расширения в любом порядке (`&НаКлиенте` + `&Перед("Х")`), а между
+/// ними и после них — комментарии (`&После("Х") // пометка`). Собираются все
+/// подряд идущие соседи-аннотации, комментарии пропускаются; директива — их тексты
+/// через пробел в порядке исходника, переопределение — по первой аннотации
+/// расширения среди них.
 fn extract_directive(
     node: tree_sitter::Node,
     source: &[u8],
 ) -> (Option<String>, Option<String>, Option<String>) {
-    let prev = match node.prev_sibling() {
-        Some(p) if p.kind() == "preprocessor" => p,
-        _ => return (None, None, None),
-    };
+    let mut annotated: Vec<(tree_sitter::Node, tree_sitter::Node)> = Vec::new();
+    let mut cur = node.prev_sibling();
+    while let Some(prev) = cur {
+        match prev.kind() {
+            "line_comment" => {}
+            "preprocessor" => match find_child_by_kind(prev, "annotation") {
+                Some(annotation) => annotated.push((prev, annotation)),
+                None => break,
+            },
+            _ => break,
+        }
+        cur = prev.prev_sibling();
+    }
+    annotated.reverse();
 
-    let annotation = match find_child_by_kind(prev, "annotation") {
-        Some(a) => a,
-        None => return (None, None, None),
-    };
-
-    let directive = node_text(annotation, source).to_string();
-    if directive.is_empty() {
+    let texts: Vec<&str> = annotated
+        .iter()
+        .map(|(_, a)| node_text(*a, source))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if texts.is_empty() {
         return (None, None, None);
     }
+    let directive = texts.join(" ");
 
-    // Имя директивы без & и в нижнем регистре — для сопоставления с
+    // Имя аннотации без & и в нижнем регистре — для сопоставления с
     // русским/английским названием переопределения расширения.
-    let name_lower = directive.trim_start_matches('&').to_lowercase();
-    let override_type = match name_lower.as_str() {
+    let override_of = |text: &str| match text.trim_start_matches('&').to_lowercase().as_str() {
         "перед" | "before" => Some("Перед"),
         "после" | "after" => Some("После"),
         "вместо" | "around" => Some("Вместо"),
@@ -88,17 +113,17 @@ fn extract_directive(
         _ => None,
     };
 
-    match override_type {
-        Some(otype) => {
+    for (prev, annotation) in &annotated {
+        if let Some(otype) = override_of(node_text(*annotation, source)) {
             // Цель переопределения — string_content внутри string, лежащего
             // рядом с annotation в том же preprocessor.
-            let target = find_child_by_kind(prev, "string")
+            let target = find_child_by_kind(*prev, "string")
                 .and_then(|s| find_child_by_kind(s, "string_content"))
                 .map(|sc| node_text(sc, source).to_string());
-            (Some(directive), Some(otype.to_string()), target)
+            return (Some(directive), Some(otype.to_string()), target);
         }
-        None => (Some(directive), None, None),
     }
+    (Some(directive), None, None)
 }
 
 /// Контекст обхода AST BSL
@@ -161,11 +186,7 @@ fn visit_node(
 }
 
 /// Обработать procedure_definition или function_definition
-fn visit_proc_or_func(
-    node: tree_sitter::Node,
-    ctx: &mut VisitContext,
-    proc_type: &str,
-) {
+fn visit_proc_or_func(node: tree_sitter::Node, ctx: &mut VisitContext, proc_type: &str) {
     let source = ctx.source;
 
     let name = node
@@ -245,8 +266,11 @@ fn visit_proc_or_func(
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
-            "parameters" | "annotation" | "EXPORT_KEYWORD"
-            | "procedure_definition" | "function_definition" => {
+            "parameters"
+            | "annotation"
+            | "EXPORT_KEYWORD"
+            | "procedure_definition"
+            | "function_definition" => {
                 // Не рекурсируем в служебные узлы и вложенные определения
             }
             _ => {
@@ -295,44 +319,102 @@ fn visit_body_for_calls(
 /// ребёнка. Голый вызов `ГолыйВызов(2)` — method_call, чей родитель НЕ
 /// call_expression/access, либо родитель access с единственным именованным
 /// ребёнком (голова цепочки `Ф().Метод()`). caller — имя процедуры-контейнера.
-fn record_method_call(
-    node: tree_sitter::Node,
-    ctx: &mut VisitContext,
-    current_func: Option<&str>,
-) {
-    if let Some(ident) = find_child_by_kind(node, "identifier") {
-        let method = node_text(ident, ctx.source).to_string();
-        if method.is_empty() {
-            return;
-        }
-
-        let callee = match node.parent() {
-            Some(parent)
-                if matches!(parent.kind(), "call_expression" | "access")
-                    && parent.named_child_count() > 1 =>
-            {
-                let receiver = parent.named_child(0).expect("named_child_count() > 1");
-                let q = node_text(receiver, ctx.source);
-                // Квалификатор — только цепочка имён (`ОбщегоНазначения`,
-                // `Справочники.Номенклатура`). Получатель-выражение
-                // (`Ф(1).Метод()`, `Массив[0].Метод()`) в имя не идёт: там
-                // оказывался кусок исходника со скобками и переносами строк,
-                // который поиск по графу не находил никогда.
-                if is_plain_qualifier(q) {
-                    format!("{q}.{method}")
-                } else {
-                    method
-                }
-            }
-            _ => method,
-        };
-
+fn record_method_call(node: tree_sitter::Node, ctx: &mut VisitContext, current_func: Option<&str>) {
+    if let Some(callee) = callee_of(node, ctx.source) {
         ctx.calls.push(ParsedCall {
             caller: current_func.unwrap_or("<module>").to_string(),
             callee,
             line: node.start_position().row + 1,
         });
     }
+}
+
+/// Имя вызываемого из узла `method_call` — ровно то, что попадает в граф
+/// вызовов: голое имя либо `Квалификатор.Метод`, если вызов идёт через цепочку
+/// имён. Вынесено отдельно, потому что тем же правилом пользуется структурный
+/// разбор (`parse_structure`): имена в контексте вызовов обязаны совпадать с
+/// именами в графе, иначе контекст не найдётся.
+fn callee_of(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
+    let ident = find_child_by_kind(node, "identifier")?;
+    let method = node_text(ident, source).to_string();
+    if method.is_empty() {
+        return None;
+    }
+
+    let callee = match node.parent() {
+        Some(parent)
+            if matches!(parent.kind(), "call_expression" | "access")
+                && parent.named_child_count() > 1 =>
+        {
+            let receiver = parent.named_child(0).expect("named_child_count() > 1");
+            let q = node_text(receiver, source);
+            if is_plain_qualifier(q) {
+                format!("{q}.{method}")
+            } else if let Some(factory) = module_factory_receiver(receiver, source) {
+                format!("{RESULT_CALL_PREFIX}{factory}.{method}")
+            } else {
+                format!("{RESULT_CALL_PREFIX}{method}")
+            }
+        }
+        _ => method,
+    };
+    Some(callee)
+}
+
+/// Сохраняет только непосредственную фабрику с одним именем модуля в строке
+/// или с `"Вид.Имя"` модуля менеджера. Её объявление, отсутствие подмены
+/// квалификатора и вид проверяет граф BSL.
+fn module_factory_receiver(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
+    let (qualifier, call) = match node.named_child_count() {
+        1 => (None, node.named_child(0)?),
+        2 => {
+            let qualifier = node_text(node.named_child(0)?, source);
+            if qualifier.contains('.') || !is_plain_qualifier(qualifier) {
+                return None;
+            }
+            (Some(qualifier), node.named_child(1)?)
+        }
+        _ => return None,
+    };
+    if call.kind() != "method_call" {
+        return None;
+    }
+    let name = node_text(call.child_by_field_name("name")?, source);
+    let key: String = name.nfc().collect::<String>().to_lowercase();
+    if !matches!(key.as_str(), "общиймодуль" | "commonmodule") {
+        return None;
+    }
+    let arguments = call.child_by_field_name("arguments")?;
+    let expression = arguments.named_child(0)?;
+    let constant = expression.named_child(0)?;
+    let literal = constant.named_child(0)?;
+    if arguments.named_child_count() != 1
+        || expression.named_child_count() != 1
+        || constant.kind() != "const_expression"
+        || constant.named_child_count() != 1
+        || literal.kind() != "string"
+    {
+        return None;
+    }
+    let literal = node_text(literal, source);
+    let module: String = literal
+        .strip_prefix('"')?
+        .strip_suffix('"')?
+        .nfc()
+        .collect();
+    let word =
+        |part: &str| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let named = match module.split_once('.') {
+        Some((kind, object)) => word(kind) && word(object),
+        None => word(&module),
+    };
+    if !named {
+        return None;
+    }
+    Some(match qualifier {
+        Some(qualifier) => format!("{qualifier}.{name}({literal})"),
+        None => format!("{name}({literal})"),
+    })
 }
 
 /// Обработать var_definition — объявление переменной(ых) модуля.
@@ -398,7 +480,11 @@ fn parse_bsl(source: &str) -> Result<ParseResult> {
     // смещения узлов совпадают с оригиналом — тексты узлов ниже читаем из
     // ОРИГИНАЛЬНОГО source, а не из нормализованной копии. Без этой нормализации
     // имена рвутся (например, «СчётаУчёта» → «Сч») и часть объявлений теряется.
-    let for_parser = bsl_parse::normalize_for_parser(source);
+    // До нормализации затираются маркеры `#Вставка`/`#Удаление` и удаляемые строки
+    // (с сохранением позиций), как в сканере методов `bsl-parse`: грамматика их не
+    // знает, и маркер внутри многострочной строки под `#Если` ронял разбор модуля целиком.
+    let stripped = bsl_parse::strip_extension_directives(source);
+    let for_parser = bsl_parse::normalize_for_parser(&stripped);
 
     let tree = match ts_parser.parse(for_parser.as_ref(), None) {
         Some(t) => t,
@@ -407,7 +493,6 @@ fn parse_bsl(source: &str) -> Result<ParseResult> {
 
     let root = tree.root_node();
     let source_bytes = source.as_bytes();
-
 
     // Количество строк
     let lines_total = source.lines().count();
@@ -422,17 +507,377 @@ fn parse_bsl(source: &str) -> Result<ParseResult> {
     Ok(ParseResult {
         functions: ctx.functions,
         classes: Vec::new(), // BSL не имеет классов
-        imports: Vec::new(),  // BSL не имеет импортов
+        imports: Vec::new(), // BSL не имеет импортов
         calls: ctx.calls,
         variables: ctx.variables,
         lines_total,
     })
 }
 
+/// Вид структурного блока модуля.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BslBlockKind {
+    /// Цикл: `Для … По … Цикл`, `Для Каждого … Из … Цикл`, `Пока … Цикл`.
+    Loop,
+    /// `Попытка … Исключение … КонецПопытки` целиком, вместе с обработчиком.
+    Try,
+    /// `Если … Тогда … КонецЕсли` вместе со всеми `ИначеЕсли` и `Иначе`.
+    If,
+}
+
+/// Блок кода со своими границами и глубиной вложенности.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BslBlock {
+    pub kind: BslBlockKind,
+    /// Строки считаются от 1, границы включительные с обеих сторон.
+    pub line_start: usize,
+    pub line_end: usize,
+    /// 0 — тело процедуры или модуль верхнего уровня.
+    pub depth: u8,
+}
+
+/// Вызов вместе с контекстом: где именно он стоит в коде.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BslCallSite {
+    pub caller: String,
+    pub callee: String,
+    pub line: usize,
+    pub in_loop: bool,
+    pub in_exception: bool,
+    /// Глубина вложенности блоков на строке вызова.
+    pub depth: u8,
+}
+
+/// Объявленная переменная: локальная внутри процедуры или модульная.
+///
+/// Локальные переменные ядро при индексации не собирает (в таблицу `variables`
+/// попадают только модульные), поэтому «какие переменные объявлены в этой
+/// процедуре» до сих пор приходилось выяснять чтением модуля. Структурный разбор
+/// идёт по всему дереву, включая тела процедур, и может отдать их сразу.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BslVariable {
+    /// Процедура-владелец; `<module>` — объявление уровня модуля.
+    pub caller: String,
+    pub name: String,
+    pub line: usize,
+}
+
+/// Структурный разбор модуля: блоки, вызовы с контекстом и объявленные переменные.
+#[derive(Debug, Clone, Default)]
+pub struct BslStructure {
+    pub blocks: Vec<BslBlock>,
+    pub calls: Vec<BslCallSite>,
+    pub variables: Vec<BslVariable>,
+}
+
+impl BslStructure {
+    /// Контекст строки: попадает ли она в цикл, в `Попытку` и как глубоко
+    /// вложена. Берётся самый внутренний блок, содержащий строку.
+    pub fn context_at(&self, line: usize) -> (bool, bool, u8) {
+        let mut in_loop = false;
+        let mut in_exception = false;
+        let mut deepest: Option<u8> = None;
+        for b in &self.blocks {
+            if b.line_start <= line && line <= b.line_end {
+                match b.kind {
+                    BslBlockKind::Loop => in_loop = true,
+                    BslBlockKind::Try => in_exception = true,
+                    BslBlockKind::If => {}
+                }
+                deepest = Some(match deepest {
+                    Some(d) => d.max(b.depth),
+                    None => b.depth,
+                });
+            }
+        }
+        (in_loop, in_exception, deepest.map_or(0, |d| d + 1))
+    }
+}
+
+/// Разобрать структуру модуля BSL: блоки и контекст вызовов.
+///
+/// Отдельный публичный вход для структурных инструментов (`query_call_sites`,
+/// `get_node_structure`, `get_line_context`): они разбирают модуль по
+/// требованию, и им нужен и скелет блоков, и привязка вызовов к блокам. Разбор
+/// здесь ровно один — второй проход по тому же дереву стоил бы столько же,
+/// сколько первый, а модуль полигона разбирается за 7,4 мс.
+///
+/// Ничего не пишет и не кэширует: кэш — забота вызывающего.
+pub fn parse_structure(source: &str) -> BslStructure {
+    // Те же защиты, что и у индексации: двоичный модуль поставщика и дедлайн.
+    if looks_binary(source) {
+        return BslStructure::default();
+    }
+    let mut ts_parser = tree_sitter::Parser::new();
+    if ts_parser
+        .set_language(&tree_sitter_bsl::LANGUAGE.into())
+        .is_err()
+    {
+        return BslStructure::default();
+    }
+    #[allow(deprecated)]
+    ts_parser.set_timeout_micros(PARSE_TIMEOUT_MS * 1000);
+    let stripped = bsl_parse::strip_extension_directives(source);
+    let for_parser = bsl_parse::normalize_for_parser(&stripped);
+    let Some(tree) = ts_parser.parse(for_parser.as_ref(), None) else {
+        return BslStructure::default();
+    };
+
+    /// Кадр обхода: узел и накопленный контекст.
+    struct Frame<'a> {
+        node: tree_sitter::Node<'a>,
+        depth: u8,
+        proc: Option<String>,
+        loops: u32,
+        tries: u32,
+    }
+
+    let source_bytes = source.as_bytes();
+    let mut out = BslStructure::default();
+    let root = tree.root_node();
+
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut cursor = root.walk();
+    let top: Vec<Frame> = root
+        .children(&mut cursor)
+        .map(|node| Frame {
+            node,
+            depth: 0,
+            proc: None,
+            loops: 0,
+            tries: 0,
+        })
+        .collect();
+    stack.extend(top.into_iter().rev());
+
+    while let Some(frame) = stack.pop() {
+        let (mut depth, mut loops, mut tries) = (frame.depth, frame.loops, frame.tries);
+        let mut proc = frame.proc.clone();
+        let node = frame.node;
+        let start = node.start_position().row + 1;
+        let end = node.end_position().row + 1;
+
+        match node.kind() {
+            "procedure_definition" | "function_definition" => {
+                proc = node
+                    .child_by_field_name("name")
+                    .map(|n| node_text(n, source_bytes).to_string());
+            }
+            "for_statement" | "for_each_statement" | "while_statement" => {
+                out.blocks.push(BslBlock {
+                    kind: BslBlockKind::Loop,
+                    line_start: start,
+                    line_end: end,
+                    depth,
+                });
+                depth = depth.saturating_add(1);
+                loops += 1;
+            }
+            "try_statement" => {
+                out.blocks.push(BslBlock {
+                    kind: BslBlockKind::Try,
+                    line_start: start,
+                    line_end: end,
+                    depth,
+                });
+                depth = depth.saturating_add(1);
+                tries += 1;
+            }
+            "if_statement" => {
+                out.blocks.push(BslBlock {
+                    kind: BslBlockKind::If,
+                    line_start: start,
+                    line_end: end,
+                    depth,
+                });
+                depth = depth.saturating_add(1);
+            }
+            "var_statement" => {
+                // Локальное объявление внутри процедуры: грамматика даёт
+                // `var_statement` с идентификаторами напрямую — без
+                // `variable_spec`, который есть у модульного `var_definition`.
+                // Именно поэтому ядро при индексации локальные переменные не
+                // собирает: его обход смотрит только на `var_definition`.
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    if child.kind() != "identifier" {
+                        continue;
+                    }
+                    let name = node_text(child, source_bytes).to_string();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    out.variables.push(BslVariable {
+                        caller: proc.clone().unwrap_or_else(|| "<module>".to_string()),
+                        name,
+                        line: child.start_position().row + 1,
+                    });
+                }
+            }
+            "variable_spec" => {
+                // Ловим сам спецификатор, а не узел объявления: `Перем А, Б;`
+                // даёт один узел объявления с двумя `variable_spec`, но имя
+                // узла-объявления у модуля и у тела процедуры оказалось разным —
+                // а спецификатор один и тот же.
+                if let Some(name_node) = node.child_by_field_name("name") {
+                    let name = node_text(name_node, source_bytes).to_string();
+                    if !name.is_empty() {
+                        out.variables.push(BslVariable {
+                            caller: proc.clone().unwrap_or_else(|| "<module>".to_string()),
+                            name,
+                            line: name_node.start_position().row + 1,
+                        });
+                    }
+                }
+            }
+            "method_call" => {
+                if let Some(callee) = callee_of(node, source_bytes) {
+                    out.calls.push(BslCallSite {
+                        caller: proc.clone().unwrap_or_else(|| "<module>".to_string()),
+                        callee,
+                        line: start,
+                        in_loop: loops > 0,
+                        in_exception: tries > 0,
+                        depth,
+                    });
+                }
+            }
+            _ => {}
+        }
+
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.children(&mut cursor).collect();
+        for child in children.into_iter().rev() {
+            stack.push(Frame {
+                node: child,
+                depth,
+                proc: proc.clone(),
+                loops,
+                tries,
+            });
+        }
+    }
+
+    out.blocks.sort_by_key(|b| (b.line_start, b.line_end));
+    out.calls.sort_by_key(|c| c.line);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::parser::LanguageParser;
+
+    /// Структурный разбор: блоки, контекст вызовов и совпадение имён с графом.
+    #[test]
+    fn structure_reports_blocks_and_call_context() {
+        let source = "Процедура Тест()\n    Подготовить();\n    Попытка\n        Для Каждого Строка Из Товары Цикл\n            Обработать(Строка);\n        КонецЦикла;\n    Исключение\n        ЗаписатьОшибку();\n    КонецПопытки;\n    ОбщегоНазначения.Сообщить(\"готово\");\nКонецПроцедуры";
+        let s = parse_structure(source);
+
+        let try_block = s
+            .blocks
+            .iter()
+            .find(|b| b.kind == BslBlockKind::Try)
+            .expect("Попытка должна быть блоком");
+        assert_eq!(
+            (try_block.line_start, try_block.line_end, try_block.depth),
+            (3, 9, 0)
+        );
+        let loop_block = s
+            .blocks
+            .iter()
+            .find(|b| b.kind == BslBlockKind::Loop)
+            .expect("цикл должен быть блоком");
+        assert_eq!(
+            (loop_block.line_start, loop_block.line_end, loop_block.depth),
+            (4, 6, 1)
+        );
+
+        let call = |name: &str| {
+            s.calls
+                .iter()
+                .find(|c| c.callee == name)
+                .unwrap_or_else(|| panic!("нет вызова {name}"))
+        };
+
+        let plain = call("Подготовить");
+        assert_eq!(
+            (plain.line, plain.in_loop, plain.in_exception, plain.depth),
+            (2, false, false, 0)
+        );
+
+        let in_both = call("Обработать");
+        assert_eq!(
+            (
+                in_both.line,
+                in_both.in_loop,
+                in_both.in_exception,
+                in_both.depth
+            ),
+            (5, true, true, 2)
+        );
+
+        let in_catch = call("ЗаписатьОшибку");
+        assert_eq!(
+            (
+                in_catch.line,
+                in_catch.in_loop,
+                in_catch.in_exception,
+                in_catch.depth
+            ),
+            (8, false, true, 1)
+        );
+
+        // Квалифицированный вызов остаётся таким же, как в графе вызовов.
+        let qualified = call("ОбщегоНазначения.Сообщить");
+        assert_eq!(qualified.depth, 0);
+        assert!(!qualified.in_loop && !qualified.in_exception);
+
+        // Вызыватель — процедура-контейнер, у всех вызовов одна.
+        assert!(s.calls.iter().all(|c| c.caller == "Тест"));
+    }
+
+    /// Контекст строки: самый внутренний блок и признаки цикла и `Попытки`.
+    #[test]
+    fn structure_context_at_line() {
+        // `Попытка` без `Исключение` — невалидный BSL: грамматика такой блок не
+        // собирает, и тест на нём проверял бы не то, что задумано.
+        let source = "Процедура Тест()\n    Для Каждого Строка Из Товары Цикл\n        Попытка\n            Обработать(Строка);\n        Исключение\n            ЗаписатьОшибку();\n        КонецПопытки;\n    КонецЦикла;\nКонецПроцедуры";
+        let s = parse_structure(source);
+        assert_eq!(s.context_at(1), (false, false, 0));
+        assert_eq!(s.context_at(2), (true, false, 1));
+        assert_eq!(s.context_at(4), (true, true, 2));
+        assert_eq!(s.context_at(9), (false, false, 0));
+    }
+
+    /// Двоичный модуль поставщика не разбирается — как и при индексации.
+    #[test]
+    fn structure_skips_binary_module() {
+        let s = parse_structure("\u{0}\u{1}\u{2}бинарный");
+        assert!(s.blocks.is_empty());
+        assert!(s.calls.is_empty());
+    }
+
+    /// Переменные: модульная и локальные, с владельцем и строкой объявления.
+    #[test]
+    fn structure_collects_variables_with_scope() {
+        let source =
+            "Перем Модульная;\nПроцедура Тест()\n    Перем А, Б;\n    А = 1;\nКонецПроцедуры";
+        let s = parse_structure(source);
+        let got: Vec<(&str, &str, usize)> = s
+            .variables
+            .iter()
+            .map(|v| (v.caller.as_str(), v.name.as_str(), v.line))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("<module>", "Модульная", 1),
+                ("Тест", "А", 3),
+                ("Тест", "Б", 3),
+            ]
+        );
+    }
 
     #[test]
     fn test_parse_bsl_procedure() {
@@ -468,21 +913,37 @@ mod tests {
         let result = parser.parse(source, "test.bsl").unwrap();
         let names: Vec<&str> = result.calls.iter().map(|c| c.callee.as_str()).collect();
         // Неквалифицированный вызов-оператор — остаётся голым именем (точки нет).
-        assert!(names.contains(&"Сообщить"), "Сообщить не найден: {:?}", names);
+        assert!(
+            names.contains(&"Сообщить"),
+            "Сообщить не найден: {:?}",
+            names
+        );
         // Главный кейс: вызов ФУНКЦИИ в ВЫРАЖЕНИИ через общий модуль —
         // квалификатор приклеен: `ОбщегоНазначения.ЗначениеРеквизита`.
-        assert!(names.contains(&"ОбщегоНазначения.ЗначениеРеквизита"),
-            "склеенный вызов функции в выражении не найден: {:?}", names);
+        assert!(
+            names.contains(&"ОбщегоНазначения.ЗначениеРеквизита"),
+            "склеенный вызов функции в выражении не найден: {:?}",
+            names
+        );
         // Квалифицированный вызов-процедура (call_statement) — тоже склеен.
-        assert!(names.contains(&"ОбщийМодуль.МетодМодуля"),
-            "склеенный МетодМодуля не найден: {:?}", names);
+        assert!(
+            names.contains(&"ОбщийМодуль.МетодМодуля"),
+            "склеенный МетодМодуля не найден: {:?}",
+            names
+        );
         // Голый метод без модуля не должен появляться отдельно для
         // квалифицированных вызовов (квалификатор приклеен).
-        assert!(!names.contains(&"ЗначениеРеквизита") && !names.contains(&"МетодМодуля"),
-            "квалифицированный вызов попал в callee голым: {:?}", names);
+        assert!(
+            !names.contains(&"ЗначениеРеквизита") && !names.contains(&"МетодМодуля"),
+            "квалифицированный вызов попал в callee голым: {:?}",
+            names
+        );
         // Имена модулей-приёмников не должны попадать в callee как отдельные «вызовы».
-        assert!(!names.contains(&"ОбщегоНазначения") && !names.contains(&"ОбщийМодуль"),
-            "имя модуля ошибочно записано как отдельный вызов: {:?}", names);
+        assert!(
+            !names.contains(&"ОбщегоНазначения") && !names.contains(&"ОбщийМодуль"),
+            "имя модуля ошибочно записано как отдельный вызов: {:?}",
+            names
+        );
     }
 
     #[test]
@@ -490,29 +951,83 @@ mod tests {
         // Простейший прямой случай из плана миграции: один квалифицированный
         // и один голый вызов, оба операторы верхнего уровня тела процедуры.
         let parser = BslParser::new();
-        let source = "Процедура Тест()\n    ОбщийМодуль.Метод(1);\n    ГолыйВызов(2);\nКонецПроцедуры";
+        let source =
+            "Процедура Тест()\n    ОбщийМодуль.Метод(1);\n    ГолыйВызов(2);\nКонецПроцедуры";
         let result = parser.parse(source, "test.bsl").unwrap();
         let names: Vec<&str> = result.calls.iter().map(|c| c.callee.as_str()).collect();
         assert!(names.contains(&"ОбщийМодуль.Метод"), "callee: {:?}", names);
         assert!(names.contains(&"ГолыйВызов"), "callee: {:?}", names);
     }
 
-    /// Квалификатор приклеивается только когда получатель — имя. Получатель-
-    /// выражение (`Ф(1).Метод()`) прежде давал callee `Ф(1).Метод` — кусок
-    /// исходника, который поиск по графу не находил.
+    /// Методы результата выражения остаются видимы без ложного локального адреса.
     #[test]
-    fn test_parse_bsl_calls_receiver_expression_not_qualified() {
+    fn test_parse_bsl_calls_receiver_expression() {
         let parser = BslParser::new();
         let source = "Процедура Тест()\n    Ф(1).Метод();\n    Массив[0].Другой();\nКонецПроцедуры";
         let result = parser.parse(source, "test.bsl").unwrap();
         let names: Vec<&str> = result.calls.iter().map(|c| c.callee.as_str()).collect();
 
-        assert!(names.contains(&"Метод"), "callee: {names:?}");
-        assert!(names.contains(&"Другой"), "callee: {names:?}");
-        assert!(
-            !names.iter().any(|n| n.contains('(') || n.contains('[')),
-            "в callee попал текст выражения: {names:?}"
-        );
+        assert_eq!(names, ["Ф", "().Метод", "().Другой"]);
+    }
+
+    #[test]
+    fn test_parse_bsl_immediate_module_factory_receivers() {
+        let source = r#"Процедура Тест()
+    Возврат Основные.ОбщийМодуль("Справка").Открыть();
+    CommonModule("Help").Open();
+    Query.Execute().Unload();
+    Основные.ОбщийМодуль(Имя).Другой();
+КонецПроцедуры"#;
+        let result = BslParser::new().parse(source, "test.bsl").unwrap();
+        let expected = [
+            "Основные.ОбщийМодуль",
+            "().Основные.ОбщийМодуль(\"Справка\").Открыть",
+            "CommonModule",
+            "().CommonModule(\"Help\").Open",
+            "Query.Execute",
+            "().Unload",
+            "Основные.ОбщийМодуль",
+            "().Другой",
+        ];
+        let names: Vec<_> = result.calls.iter().map(|c| c.callee.as_str()).collect();
+        assert_eq!(names, expected);
+        let structure = parse_structure(source);
+        let names: Vec<_> = structure.calls.iter().map(|c| c.callee.as_str()).collect();
+        assert_eq!(names, expected);
+    }
+
+    /// Фабрика с `"Вид.Имя"` модуля менеджера сохраняется так же; строка из
+    /// пустой части, из трёх частей или с пробелом в части — нет.
+    #[test]
+    fn test_parse_bsl_manager_module_factory_receivers() {
+        let source = r#"Процедура Тест()
+    Основные.ОбщийМодуль("Справочники.Организации").Открыть();
+    CommonModule("Catalogs.Items").Open();
+    ОбщийМодуль("Справочники.").Пустой();
+    ОбщийМодуль("Справочники.Организации.Открыть").Лишний();
+    ОбщийМодуль(".Организации").БезВида();
+    ОбщийМодуль("Справочники.Имя Объекта").СПробелом();
+КонецПроцедуры"#;
+        let expected = [
+            "Основные.ОбщийМодуль",
+            "().Основные.ОбщийМодуль(\"Справочники.Организации\").Открыть",
+            "CommonModule",
+            "().CommonModule(\"Catalogs.Items\").Open",
+            "ОбщийМодуль",
+            "().Пустой",
+            "ОбщийМодуль",
+            "().Лишний",
+            "ОбщийМодуль",
+            "().БезВида",
+            "ОбщийМодуль",
+            "().СПробелом",
+        ];
+        let result = BslParser::new().parse(source, "test.bsl").unwrap();
+        let names: Vec<_> = result.calls.iter().map(|c| c.callee.as_str()).collect();
+        assert_eq!(names, expected);
+        let structure = parse_structure(source);
+        let names: Vec<_> = structure.calls.iter().map(|c| c.callee.as_str()).collect();
+        assert_eq!(names, expected);
     }
 
     #[test]
@@ -624,6 +1139,60 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_bsl_adjacent_literals_keep_next_method() {
+        // `Формат(Ч, "" "ЧГ=")` в аргументах вызова: без нормализации процедура
+        // «растягивалась» до конца модуля и следующая пропадала из индекса.
+        let parser = BslParser::new();
+        let source = "&НаКлиенте\r\nПроцедура А()\r\n\tТ = Формат(1, \"\" \"ЧГ=\");\r\nКонецПроцедуры\r\n\r\n&НаКлиенте\r\nПроцедура Б()\r\n\tЛог();\r\nКонецПроцедуры";
+        let result = parser.parse(source, "Module.bsl").unwrap();
+        let spans: Vec<(&str, usize, usize)> = result
+            .functions
+            .iter()
+            .map(|f| (f.name.as_str(), f.line_start, f.line_end))
+            .collect();
+        assert_eq!(spans, [("А", 2, 4), ("Б", 7, 9)]);
+    }
+
+    #[test]
+    fn test_parse_bsl_directive_and_annotation_together() {
+        // Директива и аннотация в любом порядке, комментарий после аннотации:
+        // переопределение распознаётся, директива компиляции не теряется.
+        let parser = BslParser::new();
+        let cases = [
+            (
+                "&НаКлиенте\n&Перед(\"ПриОткрытии\")\nПроцедура Расш_ПриОткрытии(Отказ)\nКонецПроцедуры",
+                "Перед",
+                "ПриОткрытии",
+                "&НаКлиенте",
+            ),
+            (
+                "&Вместо(\"ПриЗаписи\")\n&НаСервере\nПроцедура Расш_ПриЗаписи(Отказ)\nКонецПроцедуры",
+                "Вместо",
+                "ПриЗаписи",
+                "&НаСервере",
+            ),
+            (
+                "&After(\"BeforeWrite\") // note\nProcedure Ext_BeforeWrite(Cancel)\nEndProcedure",
+                "После",
+                "BeforeWrite",
+                "&After",
+            ),
+        ];
+        for (source, otype, target, directive) in cases {
+            let result = parser.parse(source, "test.bsl").unwrap();
+            assert_eq!(result.functions.len(), 1, "{source}");
+            let f = &result.functions[0];
+            assert_eq!(f.override_type.as_deref(), Some(otype), "{source}");
+            assert_eq!(f.override_target.as_deref(), Some(target), "{source}");
+            assert!(
+                f.docstring.as_deref().unwrap_or("").contains(directive),
+                "{source}: {:?}",
+                f.docstring
+            );
+        }
+    }
+
+    #[test]
     fn test_parse_bsl_override_after() {
         let parser = BslParser::new();
         let source = "&После(\"ПриЗаписи\")\nПроцедура Ext_ПриЗаписи()\nКонецПроцедуры";
@@ -658,8 +1227,51 @@ mod tests {
         let parser = BslParser::new();
         let source = "Процедура СчётаУчёта()\nКонецПроцедуры";
         let result = parser.parse(source, "test.bsl").unwrap();
-        assert_eq!(result.functions.len(), 1, "функция не найдена: {:?}", result.functions);
+        assert_eq!(
+            result.functions.len(),
+            1,
+            "функция не найдена: {:?}",
+            result.functions
+        );
         assert_eq!(result.functions[0].name, "СчётаУчёта");
+    }
+
+    #[test]
+    fn test_extension_markers_inside_multiline_string() {
+        // В теле `&ИзменениеИКонтроль` маркеры `#Удаление`/`#Вставка` стоят и между
+        // строками многострочного текста запроса — платформа это допускает. Без
+        // затирания маркеров грамматика рвала строковый литерал: текст запроса шёл
+        // в вызовы (`ЗНАЧЕНИЕ`, `О`), а под `#Если` терялся весь метод.
+        let parser = BslParser::new();
+        let method = [
+            "&ИзменениеИКонтроль(\"ТекстЗапроса\")",
+            "Функция Расш_ТекстЗапроса()",
+            "\tТекст = \"",
+            "\t|ВЫБРАТЬ",
+            "\t#Удаление",
+            "\t|\tЛОЖЬ КАК Флаг,",
+            "\t#КонецУдаления",
+            "\t#Вставка",
+            "\t|\t\tКОГДА Т.Вид = \"\"О\"\"",
+            "\t| \t\t\tИЛИ НЕ(&Элемент = НЕОПРЕДЕЛЕНО ИЛИ &Элемент = ЗНАЧЕНИЕ(Справочник.Элементы.ПустаяСсылка))",
+            "\t#КонецВставки",
+            "\t|\";",
+            "\tПосле();",
+            "\tВозврат Текст;",
+            "КонецФункции",
+        ];
+        let plain = method.join("\r\n");
+        let wrapped = format!("#Если Сервер Тогда\r\n{plain}\r\n#КонецЕсли");
+        for source in [plain.as_str(), wrapped.as_str()] {
+            let result = parser.parse(source, "ManagerModule.bsl").unwrap();
+            assert_eq!(result.functions.len(), 1, "метод потерян: {source}");
+            assert_eq!(
+                result.functions[0].override_type.as_deref(),
+                Some("ИзменениеИКонтроль")
+            );
+            let callees: Vec<&str> = result.calls.iter().map(|c| c.callee.as_str()).collect();
+            assert_eq!(callees, ["После"], "текст запроса разобран как код");
+        }
     }
 
     #[test]
@@ -671,5 +1283,4 @@ mod tests {
         let result = parser.parse(binary, "ObjectModule.bsl").unwrap();
         assert_eq!(result.functions.len(), 0);
     }
-
 }
