@@ -22,6 +22,21 @@ Versioning — [SemVer](https://semver.org/).
 - **Resumable XML phases.** Form references are written in the «forms» phase over the single `RepoScan` walk; `EXTRAS_PHASES_VERSION` is 5 so phases rebuild on databases of the previous binary.
 - **`exclude_dirs` from the index directory.** The author's extension walks and `list_files` read `config.json` from `<root>/.code-index`, losing custom exclusions when `index_dir` lives outside the sources; they now read the worker's index directory.
 
+### Fixed after the live KA check
+
+- **The role rights phase on KA ran over 20 minutes and bloated the database.** Since v1.19.3 the extension writes every `<value>false</value>` of `Rights.xml` into `role_rights_details`, and the Designer emits `false` for every right of every listed object: on KA (4642 roles, 3.2 GB of `Rights.xml`) that is 20M rows against 106K grants, the WAL reached 16 GB and the phase did not finish in 20 minutes. A denial overrides a right only in a role with `setForNewObjects = true`; elsewhere it equals the absence of a right, so `parse_role_access_xml` drops such rows (RLS rows always stay). KA keeps 10,949 denials, the phase takes 21 s.
+- **The grep `scope` was lost.** Upstream runs `grep_code`/`grep_text` through the shared repository search path (`multi_repo::execute_single_search`), not the tool methods where `scope` had been merged: `scope="all"` answered like plain `grep_code`. `scope` handling moved into that path; `grep_all` checks the text readiness stage like the other greps.
+
+### Live KA check
+
+New `bsl-indexer` in a separate `CODE_INDEX_HOME` (index in scratch, the contour daemon and serve untouched) against the contour binary `1.0.1` on its `ka-upr-ka-upr-repo-1` index:
+
+- Full index from scratch in 8 min 17 s (core 217 s, extension ~4 min), database 11.5 GB; the daemon starts on a ready index in 5.7 s without reindexing.
+- Call graph matches: qualified `get_callers` 1 and 2, bare name 2, `get_callees` 3, `find_path` with qualified ends finds the path; `get_call_tree` up two levels gives 14 edges (2 in the contour).
+- `grep_code(scope="all")` — `by_category` code 10 / text 7, same as separate calls; the contour binary's `grep_code` fails with «unable to open database file» on this index.
+- KA layers present: 26,962 form edges, 8001 `form_query`, 213 `common_attribute_content`, 184 tagged procedures; `find_references` shows the composition-schema link as `dcs_query` edges (26) instead of `dcs_query` rows (63).
+- Upstream additions answer on KA: `posting_map`, `query_call_sites`, `get_role_rights`, `metadata_property` (543), `dcs_schemas` (1277), `data_version` 12.
+
 ### Removed
 
 - **Our `dcs_query` rows in `metadata_code_usages`.** The author parses composition schemas fully (`dcs_schemas`, `dcs_datasets`, `data_links` edges of kind `dcs_query`), so `find_references` would show the same link twice. Only the query line inside `Template.xml` is lost. Dynamic list manual queries (`form_query`) stay, and the author's code-usage rebuilds no longer erase them.

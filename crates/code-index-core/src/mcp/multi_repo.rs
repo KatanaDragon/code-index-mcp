@@ -391,20 +391,65 @@ impl CodeIndexServer {
                     return json!({"error": "grep_code: укажите regex либо pattern"});
                 };
                 let glob = super::path_glob_from_params(p.path_glob.clone(), p.glob.clone());
+                // `scope` (сборка КА): code — по умолчанию, text — вторая
+                // категория хранения, all — обе одним вызовом.
+                let scope = match tools::grep_scope_from_param(p.scope.as_deref(), "code") {
+                    Ok(s) => s,
+                    Err(e) => return decode(e),
+                };
                 if entry.is_local {
                     let hint = super::grep_pattern_meta_hint(&p);
-                    return decode(
-                        tools::grep_code(
-                            entry,
-                            regex,
-                            glob,
-                            p.language,
-                            p.limit,
-                            p.context_lines,
-                            hint,
-                        )
-                        .await,
-                    );
+                    let body = match scope {
+                        "all" => {
+                            tools::grep_all(
+                                entry,
+                                regex,
+                                glob,
+                                p.language,
+                                p.limit,
+                                p.context_lines,
+                            )
+                            .await
+                        }
+                        "text" => {
+                            tools::grep_text(
+                                entry,
+                                regex,
+                                glob,
+                                p.language,
+                                p.limit,
+                                p.context_lines,
+                            )
+                            .await
+                        }
+                        _ => {
+                            tools::grep_code(
+                                entry,
+                                regex,
+                                glob,
+                                p.language,
+                                p.limit,
+                                p.context_lines,
+                                hint,
+                            )
+                            .await
+                        }
+                    };
+                    return decode(body);
+                }
+                if scope != "code" {
+                    // Узел прежней сборки `scope` не знает: всё, кроме кода,
+                    // сводится здесь из обычных вызовов (`dispatch_grep_remote`).
+                    let hint = super::grep_pattern_meta_hint(&p);
+                    let mut q = p;
+                    q.regex = Some(regex);
+                    q.query = None;
+                    q.pattern = None;
+                    q.path_glob = glob;
+                    q.glob = None;
+                    q.scope = None;
+                    let body = self.dispatch_grep_remote(entry, scope, q).await;
+                    return decode(super::inject_empty_grep_hint(body, hint));
                 }
                 remote_empty_hint = super::grep_pattern_meta_hint(&p);
                 args["regex"] = json!(regex);
@@ -426,11 +471,63 @@ impl CodeIndexServer {
                     return json!({"error": "grep_text: укажите regex либо pattern"});
                 };
                 let glob = super::path_glob_from_params(p.path_glob.clone(), p.glob.clone());
+                let scope = match tools::grep_scope_from_param(p.scope.as_deref(), "text") {
+                    Ok(s) => s,
+                    Err(e) => return decode(e),
+                };
                 if entry.is_local {
-                    return decode(
-                        tools::grep_text(entry, regex, glob, p.language, p.limit, p.context_lines)
-                            .await,
-                    );
+                    let body = match scope {
+                        "all" => {
+                            tools::grep_all(
+                                entry,
+                                regex,
+                                glob,
+                                p.language,
+                                p.limit,
+                                p.context_lines,
+                            )
+                            .await
+                        }
+                        "code" => {
+                            tools::grep_code(
+                                entry,
+                                regex,
+                                glob,
+                                p.language,
+                                p.limit,
+                                p.context_lines,
+                                None,
+                            )
+                            .await
+                        }
+                        _ => {
+                            tools::grep_text(
+                                entry,
+                                regex,
+                                glob,
+                                p.language,
+                                p.limit,
+                                p.context_lines,
+                            )
+                            .await
+                        }
+                    };
+                    return decode(body);
+                }
+                if scope != "text" {
+                    let q = GrepCodeParams {
+                        repo: p.repo.clone(),
+                        regex: Some(regex),
+                        query: None,
+                        pattern: None,
+                        path_glob: glob,
+                        glob: None,
+                        language: p.language.clone(),
+                        limit: p.limit,
+                        context_lines: p.context_lines,
+                        scope: None,
+                    };
+                    return decode(self.dispatch_grep_remote(entry, scope, q).await);
                 }
                 args["regex"] = json!(regex);
                 args["path_glob"] = json!(glob);

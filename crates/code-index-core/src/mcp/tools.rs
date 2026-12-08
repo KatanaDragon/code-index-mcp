@@ -4064,8 +4064,10 @@ pub async fn grep_all(
     limit: Option<usize>,
     context_lines: Option<usize>,
 ) -> String {
-    bail_if_not_ready!(entry);
-    let storage = acquire_storage!(entry);
+    // Как grep_code/grep_text: тексту хватает зафиксированного ядра, надстройку
+    // не ждём.
+    bail_if_text_not_ready!(entry);
+    let storage = acquire_storage!(entry, path_glob.as_deref());
     let want = limit.unwrap_or(GREP_CODE_DEFAULT_LIMIT);
     match grep_all_in_storage(
         &storage,
