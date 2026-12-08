@@ -448,6 +448,14 @@ pub(crate) struct RoleAccess {
 }
 
 /// Прочитать настройки роли и явные права, сохраняя только признак RLS.
+///
+/// Явный отказ (`<value>false</value>`) хранится, только если роль выдаёт права
+/// новым объектам по умолчанию (`setForNewObjects`): лишь там он отменяет
+/// право. В остальных ролях отказ совпадает с отсутствием права — Конфигуратор
+/// пишет `false` по каждому праву каждого упомянутого объекта, и на выгрузке
+/// КА (4642 роли, 3,2 ГБ `Rights.xml`) это 20 млн строк против 106 тыс.
+/// разрешений: фаза прав шла десятки минут и раздувала базу на десятки ГБ.
+/// Строки с RLS (`restrictionByCondition`) остаются всегда.
 fn parse_role_access_xml(content: &str) -> Result<RoleAccess> {
     let mut reader = Reader::from_str(content);
     // Текст вокруг XML-сущности приходит частями, поэтому обрезаем его
@@ -587,6 +595,11 @@ fn parse_role_access_xml(content: &str) -> Result<RoleAccess> {
             _ => {}
         }
         buf.clear();
+    }
+    // Флаг роли стоит в начале файла, но порядок элементов не гарантирован —
+    // отсев делаем после разбора.
+    if !out.set_for_new_objects {
+        out.rights.retain(|r| r.granted || r.restricted);
     }
     Ok(out)
 }
@@ -949,6 +962,46 @@ mod tests {
         let xml = r#"<MetaDataObject><FunctionalOption><Properties>
           <Location/></Properties></FunctionalOption></MetaDataObject>"#;
         assert!(parse_functional_option_location_xml(xml).unwrap().is_none());
+    }
+
+    #[test]
+    fn role_access_keeps_denials_only_when_new_objects_get_rights() {
+        let body = r#"
+  <object>
+    <name>Document.Заказ</name>
+    <right><name>Read</name><value>true</value></right>
+    <right><name>Insert</name><value>false</value></right>
+    <right><name>Update</name><value>false</value><restrictionByCondition><condition>x</condition></restrictionByCondition></right>
+  </object>"#;
+        let rights = |flag: &str| -> Vec<(String, bool, bool)> {
+            let xml = format!(
+                r#"<Rights xmlns="r"><setForNewObjects>{flag}</setForNewObjects>{body}</Rights>"#
+            );
+            parse_role_access_xml(&xml)
+                .unwrap()
+                .rights
+                .into_iter()
+                .map(|r| (r.right_name, r.granted, r.restricted))
+                .collect()
+        };
+        // Права новым объектам не выдаются: отказ Insert совпадает с отсутствием
+        // права и не хранится; отказ с RLS остаётся.
+        assert_eq!(
+            rights("false"),
+            vec![
+                ("Read".to_string(), true, false),
+                ("Update".to_string(), false, true),
+            ]
+        );
+        // Права новым объектам выдаются: отказ отменяет право и хранится.
+        assert_eq!(
+            rights("true"),
+            vec![
+                ("Read".to_string(), true, false),
+                ("Insert".to_string(), false, false),
+                ("Update".to_string(), false, true),
+            ]
+        );
     }
 
     #[test]
